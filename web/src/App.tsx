@@ -11,9 +11,7 @@ function UplotView({ data, height = 190 }: { data: any[] | null; height?: number
   useEffect(() => {
     if (!ref.current || !data) return;
     const u = new uPlot(
-      { width: ref.current.clientWidth || 800, height, legend: { show: false }, scales: { x: { time: false } },
-        axes: [{ stroke: "var(--muted)" }, { stroke: "var(--muted)" }],
-        series: [{}, { stroke: "var(--ch1)", width: 1.5 }, { stroke: "var(--ch2)", width: 1.5 }] },
+      (() => { const cs = getComputedStyle(document.documentElement); const c1 = cs.getPropertyValue("--ch1").trim() || "#facc15"; const c2 = cs.getPropertyValue("--ch2").trim() || "#22d3ee"; return { width: ref.current!.clientWidth || 800, height, legend: { show: false }, scales: { x: { time: false } }, axes: [{ stroke: cs.getPropertyValue("--muted").trim() || "#888" }, { stroke: cs.getPropertyValue("--muted").trim() || "#888" }], series: [{}, ...data.slice(1).map((_, i) => ({ stroke: i === 0 ? c1 : c2, width: 1.5 }))] }; })() as any,
       data as any, ref.current);
     return () => u.destroy();
   }, [data, height]);
@@ -77,11 +75,11 @@ export default function App() {
   }
   const waveData = useMemo(() => {
     const w = pop?.waveform; if (!w?.t) return null;
-    return [w.t, w.vout, w.il] as any[];
+    return [w.t.map((x: number) => x * 1e6), w.vout, w.il] as any[];
   }, [pop]);
   const bodeData = useMemo(() => {
     if (!ac?.points?.length) return null;
-    return [ac.points.map((p: any) => p.freqHz), ac.points.map((p: any) => p.magDb), ac.points.map((p: any) => p.phaseDeg)] as any[];
+    return [ac.points.map((p: any) => Math.log10(p.freqHz)), ac.points.map((p: any) => p.magDb)] as any[];
   }, [ac]);
 
   return (

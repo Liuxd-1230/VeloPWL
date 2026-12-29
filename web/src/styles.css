@@ -44,3 +44,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-mono); 
 .muted { color: var(--muted); font-size: 11px; }
 .get-started { padding: 24px; max-width: 720px; }
 code, pre { font-family: var(--font-mono); }
+
+#root > div { height: 100%; }
+
+.react-flow__node.node { background: var(--panel) !important; border: 1.5px solid var(--ink) !important; border-radius: 8px; color: var(--ink) !important; padding: 8px 10px; min-width: 92px; font-size: 12px; box-shadow:none; }
+.react-flow__node.node.selected { border-color: var(--ch2) !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--ch2) 25%, transparent); }
