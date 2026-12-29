@@ -258,17 +258,11 @@ pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) 
             im: g.im,
         });
     }
-    // phase unwrap (start at 0 deg at low frequency)
+    // phase unwrap: keep real atan2 start (first point in (-180, 180]), unwrap subsequent points
     let mut prev = 0.0_f64;
     for i in 0..pts.len() {
         let mut a = pts[i].im.atan2(pts[i].re).to_degrees();
         if i == 0 {
-            while a > 90.0 {
-                a -= 360.0;
-            }
-            while a < -90.0 {
-                a += 360.0;
-            }
             prev = a;
             pts[i].phase_deg = a;
             continue;
@@ -282,12 +276,6 @@ pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) 
         prev = a;
         pts[i].phase_deg = a;
     }
-    if let Some(p0) = pts.first() {
-        let off = p0.phase_deg;
-        for p in &mut pts {
-            p.phase_deg -= off;
-        }
-    } // low-frequency phase normalized to 0
     let dc_gain_db = pts.first().map(|p| p.mag_db).unwrap_or(0.0);
     let max_mag_db = pts.iter().map(|p| p.mag_db).fold(f64::NEG_INFINITY, f64::max);
     let resonant_peak_hz = pts

@@ -4,6 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "velopwl_mcp"
+path = "src/lib.rs"
+
 [[bin]]
 name = "velopwl-mcp"
 path = "src/main.rs"
+
+[dependencies]
+velopwl-ir = { path = "../velopwl-ir" }
+velopwl-core = { path = "../velopwl-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = "1.10"

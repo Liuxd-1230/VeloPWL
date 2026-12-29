@@ -2,7 +2,7 @@
 
 - status: **PASS**
 - generated_by: cargo xtask gate m2
-- epoch_secs: 1798550362
+- epoch_secs: 1798550774
 
 ## G1/G2 POP (compare with M1 long transient)
 
@@ -25,8 +25,8 @@
 
 ## POP speed
 
-- CCM: M1 long transient 65.9 ms -> POP 0.38 ms, speedup 173.5x
-- DCM: M1 long transient 234.2 ms -> POP 0.90 ms, speedup 261.0x
+- CCM: M1 long transient 57.7 ms -> POP 0.38 ms, speedup 153.1x
+- DCM: M1 long transient 199.1 ms -> POP 1.00 ms, speedup 198.6x
 
 ## G3 CCM Gvd(s) 10 Hz-50 kHz (223 pts)
 
@@ -35,15 +35,15 @@
 | dc_gain_db @10Hz | 21.723 | 21.72 (+-0.2) |
 | f0 resonant peak Hz | 1584.9 | 1565 (+-2%) |
 | fc Hz | 5697.3 | 5000-6000 |
-| phase_margin_deg | -1.431 | extracted |
-| gain_margin_db | Some(-3.5898169508941518) | extracted if exists |
+| phase_margin_deg | -1.497 | extracted |
+| gain_margin_db | Some(-3.7554137397714378) | extracted if exists |
 | max_mag_db | 37.38 | |
 
 ## G4 DCM Gvd(s) features
 
 - dc_gain_db 19.434 vs 19.676 (+-0.5)
 - max_mag_db 19.434; max-dc 0.000 (<=1.0)
-- min phase -121.6 deg; no -180 collapse
-- fc Some(399.5347357370709), PM Some(109.09518151713802)
+- min phase -135.1 deg; no -180 collapse
+- fc Some(399.5347357370709), PM Some(95.59772287548677)
 
 All: gate m0 PASS, gate m1 PASS, gate m2 PASS.
