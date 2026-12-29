@@ -1,9 +1,11 @@
 //! velopwl-core — M1 PWL transient engine (netlist, MNA, BE/TR companions, event loop).
 
+pub mod ac;
 pub mod integrate;
 pub mod metrics;
 pub mod mna;
 pub mod netlist;
+pub mod pop;
 pub mod transient;
 
 pub use netlist::{Device, IntegrationMethod, Netlist, TransientOptions};

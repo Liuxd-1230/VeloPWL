@@ -147,6 +147,7 @@ impl Device {
     }
 }
 
+#[derive(Clone)]
 pub struct Netlist {
     pub node_names: Vec<String>,
     pub ground: usize,
