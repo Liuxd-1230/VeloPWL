@@ -7,3 +7,18 @@ license.workspace = true
 [lib]
 name = "velopwl_server"
 path = "src/lib.rs"
+
+[[bin]]
+name = "velopwl-server"
+path = "src/main.rs"
+
+[dependencies]
+velopwl-ir = { path = "../velopwl-ir" }
+velopwl-core = { path = "../velopwl-core" }
+velopwl-importer = { path = "../velopwl-importer" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = "1.10"
