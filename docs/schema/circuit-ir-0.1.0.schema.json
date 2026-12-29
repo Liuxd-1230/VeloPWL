@@ -1,0 +1,969 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "Analysis": {
+      "oneOf": [
+        {
+          "properties": {
+            "hInit": {
+              "default": 1e-9,
+              "format": "double",
+              "type": "number"
+            },
+            "hMax": {
+              "default": 2e-8,
+              "format": "double",
+              "type": "number"
+            },
+            "hMin": {
+              "default": 1e-12,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "default": "",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "transient"
+              ],
+              "type": "string"
+            },
+            "metricsWindowCycles": {
+              "default": 4,
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "probes": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "tEnd": {
+              "format": "double",
+              "type": "number"
+            },
+            "tStart": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "tEnd"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "default": "",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "pop"
+              ],
+              "type": "string"
+            },
+            "maxIter": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "period": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fStart": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "fStop": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "default": "",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "ac"
+              ],
+              "type": "string"
+            },
+            "pointsPerDecade": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Element": {
+      "oneOf": [
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "resistor"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            },
+            "r": {
+              "$ref": "#/definitions/NumExpr"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "n",
+            "p",
+            "r"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "c": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "ic": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "capacitor"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "c",
+            "id",
+            "kind",
+            "n",
+            "p"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ic": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "inductor"
+              ],
+              "type": "string"
+            },
+            "l": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "l",
+            "n",
+            "p"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "vsource"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            },
+            "waveform": {
+              "$ref": "#/definitions/Waveform"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "n",
+            "p",
+            "waveform"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "isource"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            },
+            "waveform": {
+              "$ref": "#/definitions/Waveform"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "n",
+            "p",
+            "waveform"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "anode": {
+              "type": "string"
+            },
+            "cathode": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "diode"
+              ],
+              "type": "string"
+            },
+            "roff": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "ron": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "vf": {
+              "$ref": "#/definitions/NumExpr"
+            }
+          },
+          "required": [
+            "anode",
+            "cathode",
+            "id",
+            "kind",
+            "roff",
+            "ron",
+            "vf"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "control": {
+              "$ref": "#/definitions/SwitchControl"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "pwl_switch"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "off": {
+              "$ref": "#/definitions/OnOff"
+            },
+            "on": {
+              "$ref": "#/definitions/OnOff"
+            },
+            "p": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "control",
+            "id",
+            "kind",
+            "n",
+            "off",
+            "on",
+            "p"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cn": {
+              "type": "string"
+            },
+            "cp": {
+              "type": "string"
+            },
+            "gain": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "vcvs"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cn",
+            "cp",
+            "gain",
+            "id",
+            "kind",
+            "n",
+            "p"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cn": {
+              "type": "string"
+            },
+            "cp": {
+              "type": "string"
+            },
+            "gain": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "vccs"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cn",
+            "cp",
+            "gain",
+            "id",
+            "kind",
+            "n",
+            "p"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hyst": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "inn": {
+              "type": "string"
+            },
+            "inp": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "comparator"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "inn",
+            "inp",
+            "kind",
+            "out",
+            "voh",
+            "vol"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "amp": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "freq": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "sawtooth"
+              ],
+              "type": "string"
+            },
+            "offset": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "out": {
+              "type": "string"
+            },
+            "phase_deg": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "amp",
+            "freq",
+            "id",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "in": {
+              "type": "string"
+            },
+            "k": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "kind": {
+              "enum": [
+                "gain"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "in",
+            "k",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hi": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "id": {
+              "type": "string"
+            },
+            "in": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "limiter"
+              ],
+              "type": "string"
+            },
+            "lo": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "out": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "hi",
+            "id",
+            "in",
+            "kind",
+            "lo",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ic": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "in": {
+              "type": "string"
+            },
+            "k": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "kind": {
+              "enum": [
+                "integrator"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "in",
+            "k",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "ins": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "summer"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "weights": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "ins",
+            "kind",
+            "out",
+            "weights"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Meta": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "NumExpr": {
+      "anyOf": [
+        {
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "OnOff": {
+      "properties": {
+        "r": {
+          "$ref": "#/definitions/NumExpr"
+        }
+      },
+      "required": [
+        "r"
+      ],
+      "type": "object"
+    },
+    "PwlPoint": {
+      "properties": {
+        "x": {
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "SwitchControl": {
+      "oneOf": [
+        {
+          "properties": {
+            "duty": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "freq": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "phase_deg": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "clock"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "duty",
+            "freq",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "signal": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "signal"
+              ],
+              "type": "string"
+            },
+            "vth": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "signal",
+            "type",
+            "vth"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Waveform": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "dc"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/definitions/NumExpr"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "points": {
+              "items": {
+                "$ref": "#/definitions/PwlPoint"
+              },
+              "type": "array"
+            },
+            "repeat": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "pwl"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "points",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "amplitude": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "freq": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "offset": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "phase_deg": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "sin"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "amplitude",
+            "freq",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delay": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "fall": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "period": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "rise": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "enum": [
+                "pulse"
+              ],
+              "type": "string"
+            },
+            "v1": {
+              "format": "double",
+              "type": "number"
+            },
+            "v2": {
+              "format": "double",
+              "type": "number"
+            },
+            "width": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "period",
+            "type",
+            "v1",
+            "v2"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "properties": {
+    "analyses": {
+      "items": {
+        "$ref": "#/definitions/Analysis"
+      },
+      "type": "array"
+    },
+    "elements": {
+      "items": {
+        "$ref": "#/definitions/Element"
+      },
+      "type": "array"
+    },
+    "ground": {
+      "type": "string"
+    },
+    "meta": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/Meta"
+        }
+      ],
+      "default": {
+        "description": "",
+        "name": "",
+        "tags": []
+      }
+    },
+    "nodes": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "parameters": {
+      "additionalProperties": {
+        "format": "double",
+        "type": "number"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "schemaVersion": {
+      "type": "string"
+    },
+    "signals": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "analyses",
+    "elements",
+    "ground",
+    "nodes",
+    "schemaVersion"
+  ],
+  "title": "CircuitIR",
+  "type": "object"
+}

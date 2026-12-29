@@ -1,0 +1,404 @@
+//! Structural / topological validation for CircuitIR 0.1.0.
+//!
+//! Codes follow docs/design/00-architecture-m0-m1.md §2.6.  validate() is pure:
+//! it never mutates the IR.  An empty Vec means the IR is eligible for the solver.
+
+use crate::diagnostics::Diagnostic;
+use crate::model::{Analysis, CircuitIR, Element};
+use crate::params::NumExpr;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Dsu {
+    p: Vec<usize>,
+}
+
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Self { p: (0..n).collect() }
+    }
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.p[x] != x {
+            self.p[x] = self.p[self.p[x]];
+            x = self.p[x];
+        }
+        x
+    }
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            false
+        } else {
+            self.p[ra] = rb;
+            true
+        }
+    }
+}
+
+fn node_terms(e: &Element) -> Vec<&str> {
+    match e {
+        Element::Resistor { p, n, .. }
+        | Element::Capacitor { p, n, .. }
+        | Element::Inductor { p, n, .. }
+        | Element::Vsource { p, n, .. }
+        | Element::Isource { p, n, .. }
+        | Element::PwlSwitch { p, n, .. } => vec![p, n],
+        Element::Diode { anode, cathode, .. } => vec![anode, cathode],
+        Element::Vcvs { cp, cn, p, n, .. } | Element::Vccs { cp, cn, p, n, .. } => {
+            vec![cp, cn, p, n]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn signal_terms(e: &Element) -> Vec<&str> {
+    match e {
+        Element::Comparator { out, inp, inn, .. } => vec![out, inp, inn],
+        Element::Sawtooth { out, .. } => vec![out],
+        Element::Gain { out, input, .. }
+        | Element::Limiter { out, input, .. }
+        | Element::Integrator { out, input, .. } => vec![out, input],
+        Element::Summer { out, ins, .. } => {
+            let mut v = vec![out.as_str()];
+            v.extend(ins.iter().map(|s| s.as_str()));
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn pair_of(e: &Element) -> Option<(&str, &str)> {
+    match e {
+        Element::Resistor { p, n, .. }
+        | Element::Capacitor { p, n, .. }
+        | Element::Inductor { p, n, .. }
+        | Element::Vsource { p, n, .. }
+        | Element::Isource { p, n, .. }
+        | Element::PwlSwitch { p, n, .. } => Some((p, n)),
+        Element::Diode { anode, cathode, .. } => Some((anode, cathode)),
+        Element::Vcvs { p, n, .. } | Element::Vccs { p, n, .. } => Some((p, n)),
+        _ => None,
+    }
+}
+
+fn is_voltage_constraint(e: &Element) -> bool {
+    matches!(e, Element::Vsource { .. } | Element::Vcvs { .. })
+}
+fn is_inductor_or_isource(e: &Element) -> bool {
+    matches!(e, Element::Inductor { .. } | Element::Isource { .. })
+}
+fn is_dc_conductive(e: &Element) -> bool {
+    matches!(
+        e,
+        Element::Resistor { .. }
+            | Element::Inductor { .. }
+            | Element::Vsource { .. }
+            | Element::PwlSwitch { .. }
+            | Element::Diode { .. }
+            | Element::Vcvs { .. }
+    )
+}
+
+fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
+    match e {
+        Element::Resistor { r, .. } => vec![r],
+        Element::Capacitor { c, .. } => vec![c],
+        Element::Inductor { l, .. } => vec![l],
+        Element::Diode { vf, ron, roff, .. } => vec![vf, ron, roff],
+        Element::PwlSwitch { on, off, control, .. } => {
+            let mut v = vec![&on.r, &off.r];
+            if let crate::model::SwitchControl::Clock { freq, duty, .. } = control {
+                v.push(freq);
+                v.push(duty);
+            }
+            v
+        }
+        Element::Vcvs { gain, .. } | Element::Vccs { gain, .. } => vec![gain],
+        Element::Sawtooth { freq, amp, .. } => vec![freq, amp],
+        Element::Gain { k, .. } => vec![k],
+        Element::Limiter { lo, hi, .. } => vec![lo, hi],
+        Element::Integrator { k, .. } => vec![k],
+        _ => Vec::new(),
+    }
+}
+
+pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = Vec::new();
+
+    if ir.schema_version != "0.1.0" {
+        out.push(Diagnostic::error(
+            "IR-E000",
+            format!("unsupported schemaVersion: {}", ir.schema_version),
+        ));
+    }
+
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for n in &ir.nodes {
+        if !seen.insert(n.as_str()) {
+            out.push(Diagnostic::error("IR-E001", format!("duplicate node name: {n}")));
+        }
+    }
+    if !seen.contains(ir.ground.as_str()) {
+        out.push(Diagnostic::error(
+            "IR-E003",
+            format!("ground '{}' is not in nodes", ir.ground),
+        ));
+    }
+
+    let node_idx: BTreeMap<&str, usize> = ir
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let sig_set: BTreeSet<&str> = ir.signals.iter().map(|s| s.as_str()).collect();
+
+    let mut eid: BTreeSet<&str> = BTreeSet::new();
+    for e in &ir.elements {
+        if !eid.insert(e.id()) {
+            out.push(Diagnostic::error(
+                "IR-E012",
+                format!("duplicate element id: {}", e.id()),
+            ));
+        }
+    }
+
+    for e in &ir.elements {
+        for t in node_terms(e) {
+            if !node_idx.contains_key(t) {
+                out.push(
+                    Diagnostic::error("IR-E002", format!("{}: unknown node '{}'", e.id(), t))
+                        .at(json!({"element": e.id(), "node": t})),
+                );
+            }
+        }
+        for s in signal_terms(e) {
+            if !sig_set.contains(s) {
+                out.push(Diagnostic::error(
+                    "IR-E002",
+                    format!("{}: unknown signal '{}'", e.id(), s),
+                ));
+            }
+        }
+        if let Some((a, b)) = pair_of(e) {
+            if a == b {
+                out.push(Diagnostic::error(
+                    "IR-E002",
+                    format!("{}: self loop on node '{}'", e.id(), a),
+                ));
+            }
+        }
+    }
+
+    let mut referenced: BTreeSet<&str> = BTreeSet::new();
+    for e in &ir.elements {
+        for t in node_terms(e) {
+            referenced.insert(t);
+        }
+    }
+    for n in &ir.nodes {
+        if !referenced.contains(n.as_str()) {
+            out.push(Diagnostic::error("IR-E004", format!("orphan node: {n}")));
+        }
+    }
+
+    if let Some(&gidx) = node_idx.get(ir.ground.as_str()) {
+        let mut d = Dsu::new(ir.nodes.len());
+        for e in &ir.elements {
+            if !is_dc_conductive(e) {
+                continue;
+            }
+            let tt = node_terms(e);
+            for w in tt.windows(2) {
+                if let (Some(&a), Some(&b)) = (node_idx.get(w[0]), node_idx.get(w[1])) {
+                    d.union(a, b);
+                }
+            }
+        }
+        let g_root = d.find(gidx);
+        let mut groups: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        for (i, n) in ir.nodes.iter().enumerate() {
+            groups.entry(d.find(i)).or_default().push(n.as_str());
+        }
+        for (root, names) in groups {
+            if root != g_root {
+                out.push(
+                    Diagnostic::error(
+                        "IR-E005",
+                        format!(
+                            "floating node component (no DC path to ground): {}",
+                            names.join(", ")
+                        ),
+                    )
+                    .with_evidence(json!({"nodes": names})),
+                );
+            }
+        }
+    }
+
+    {
+        let mut d = Dsu::new(ir.nodes.len());
+        for e in &ir.elements {
+            if !is_voltage_constraint(e) {
+                continue;
+            }
+            if let Some((a, b)) = pair_of(e) {
+                if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
+                    if !d.union(ia, ib) {
+                        out.push(
+                            Diagnostic::error("IR-E006", format!("voltage source loop involving {}", e.id()))
+                                .with_evidence(json!({"elements": [e.id()]})),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let mut d = Dsu::new(ir.nodes.len());
+        for e in &ir.elements {
+            if is_voltage_constraint(e) {
+                if let Some((a, b)) = pair_of(e) {
+                    if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
+                        d.union(ia, ib);
+                    }
+                }
+            }
+        }
+        for e in &ir.elements {
+            if let Element::Capacitor { .. } = e {
+                if let Some((a, b)) = pair_of(e) {
+                    if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
+                        if !d.union(ia, ib) {
+                            out.push(
+                                Diagnostic::error(
+                                    "IR-E007",
+                                    format!("capacitor loop (redundant state) involving {}", e.id()),
+                                )
+                                .with_evidence(json!({"elements": [e.id()]})),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let mut d = Dsu::new(ir.nodes.len());
+        for e in &ir.elements {
+            if is_inductor_or_isource(e) {
+                continue;
+            }
+            if let Some((a, b)) = pair_of(e) {
+                if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
+                    d.union(ia, ib);
+                }
+            }
+        }
+        let mut cut: Vec<&str> = Vec::new();
+        for e in &ir.elements {
+            if is_inductor_or_isource(e) {
+                if let Some((a, b)) = pair_of(e) {
+                    if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
+                        if d.find(ia) != d.find(ib) {
+                            cut.push(e.id());
+                        }
+                    }
+                }
+            }
+        }
+        if !cut.is_empty() {
+            out.push(
+                Diagnostic::error(
+                    "IR-E008",
+                    format!("inductor/current-source cutset: {}", cut.join(", ")),
+                )
+                .with_evidence(json!({"elements": cut})),
+            );
+        }
+    }
+
+    for e in &ir.elements {
+        for ex in numeric_exprs(e) {
+            if let Err(msg) = ex.eval(&ir.parameters) {
+                out.push(Diagnostic::error("IR-E011", format!("{}: {}", e.id(), msg)));
+            }
+        }
+        match e {
+            Element::Resistor { id, r, .. } => {
+                if let Ok(v) = r.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: r must be > 0")));
+                    }
+                }
+            }
+            Element::Capacitor { id, c, .. } => {
+                if let Ok(v) = c.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: c must be > 0")));
+                    }
+                }
+            }
+            Element::Inductor { id, l, .. } => {
+                if let Ok(v) = l.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: l must be > 0")));
+                    }
+                }
+            }
+            Element::Diode { id, ron, roff, .. } => {
+                if let Ok(v) = ron.eval(&ir.parameters) {
+                    if v < 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: ron must be >= 0")));
+                    }
+                }
+                if let Ok(v) = roff.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: roff must be > 0")));
+                    }
+                }
+            }
+            Element::PwlSwitch { id, on, off, .. } => {
+                if let Ok(v) = on.r.eval(&ir.parameters) {
+                    if v < 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: on.r must be >= 0")));
+                    }
+                }
+                if let Ok(v) = off.r.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: off.r must be > 0")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for a in &ir.analyses {
+        if let Analysis::Transient(t) = a {
+            if t.t_end <= 0.0 {
+                out.push(Diagnostic::error("IR-E010", "transient.tEnd must be > 0"));
+            }
+            if t.h_min <= 0.0 || t.h_max <= 0.0 {
+                out.push(Diagnostic::error("IR-E010", "transient.hMin/hMax must be > 0"));
+            }
+            if t.h_min > t.h_max {
+                out.push(Diagnostic::error("IR-E010", "transient.hMin > hMax"));
+            }
+            if t.t_end < t.h_min {
+                out.push(Diagnostic::error("IR-E010", "transient.tEnd < hMin"));
+            }
+            if t.metrics_window_cycles == 0 {
+                out.push(Diagnostic::error(
+                    "IR-E010",
+                    "transient.metricsWindowCycles must be >= 1",
+                ));
+            }
+        }
+    }
+
+    out
+}

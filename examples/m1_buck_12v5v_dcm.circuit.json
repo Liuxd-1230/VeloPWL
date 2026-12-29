@@ -1,0 +1,103 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "m1-buck-12v5v-dcm",
+    "tags": [
+      "M1",
+      "acceptance"
+    ]
+  },
+  "parameters": {
+    "Vin": 12,
+    "D": 0.4166666666666667,
+    "fsw": 200000,
+    "L": 0.000047,
+    "C": 0.00022,
+    "Rload": 50
+  },
+  "nodes": [
+    "gnd",
+    "vin",
+    "sw",
+    "vout"
+  ],
+  "ground": "gnd",
+  "elements": [
+    {
+      "id": "V1",
+      "kind": "vsource",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
+    },
+    {
+      "id": "S1",
+      "kind": "pwl_switch",
+      "p": "vin",
+      "n": "sw",
+      "on": {
+        "r": 0.05
+      },
+      "off": {
+        "r": 10000000
+      },
+      "control": {
+        "type": "clock",
+        "freq": "$fsw",
+        "duty": "$D",
+        "phaseDeg": 0
+      }
+    },
+    {
+      "id": "D1",
+      "kind": "diode",
+      "anode": "gnd",
+      "cathode": "sw",
+      "vf": 0.3,
+      "ron": 0.02,
+      "roff": 100000000
+    },
+    {
+      "id": "L1",
+      "kind": "inductor",
+      "p": "sw",
+      "n": "vout",
+      "l": "$L",
+      "ic": 0
+    },
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "ic": 0
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tEnd": 0.04,
+      "hInit": 1e-9,
+      "hMin": 1e-12,
+      "hMax": 2e-8,
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "v(sw)"
+      ],
+      "metricsWindowCycles": 4
+    }
+  ]
+}

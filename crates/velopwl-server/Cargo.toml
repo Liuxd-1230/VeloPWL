@@ -1,0 +1,9 @@
+[package]
+name = "velopwl-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "velopwl_server"
+path = "src/lib.rs"
