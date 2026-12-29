@@ -346,7 +346,11 @@ fn ws_run(msg: &Value) -> Value {
         apply_overrides(&mut ir, msg.get("overrides"));
         let net = make_net(&ir)?;
         let p = pop_auto(&net);
-        let mut v = json!({"type": "result", "pop": pop_response(&net, &p, false)});
+        let inc = msg
+            .get("includeOneCycle")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let mut v = json!({"type": "result", "pop": pop_response(&net, &p, inc)});
         let run_ac = msg.get("runAc").and_then(|x| x.as_bool()).unwrap_or(false);
         if run_ac {
             let chosen = if has_control(&ir) { "gvr" } else { "gvd" };
