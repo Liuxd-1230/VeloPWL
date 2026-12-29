@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 serde_json = { workspace = true }
 velopwl-ir = { path = "../crates/velopwl-ir" }
+velopwl-core = { path = "../crates/velopwl-core" }

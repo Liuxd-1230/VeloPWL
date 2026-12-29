@@ -91,7 +91,7 @@
       "tEnd": 0.015,
       "hInit": 1e-9,
       "hMin": 1e-12,
-      "hMax": 2e-8,
+      "hMax": 1e-7,
       "probes": [
         "v(vout)",
         "i(L1)",

@@ -1,3 +1,4 @@
+mod m1;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -119,8 +120,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
         ["gate", "m0"] => gate_m0(),
+        ["gate", "m1"] => m1::gate_m1(),
         ["schema"] => gen_schema(),
-        _ => Err("usage: cargo xtask gate m0 | cargo xtask schema".to_string()),
+        _ => Err("usage: cargo xtask gate m0 | gate m1 | schema".to_string()),
     };
     if let Err(e) = res {
         eprintln!("ERROR: {e}");

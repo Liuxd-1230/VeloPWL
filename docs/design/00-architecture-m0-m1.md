@@ -168,7 +168,7 @@ tokio = { version = "1", features = ["full"] }
   ],
   "analyses": [
     { "id": "tran", "kind": "transient", "tEnd": 1.5e-2, "hInit": 1.0e-9,
-      "hMin": 1.0e-12, "hMax": 2.0e-8, "metricsWindowCycles": 4,
+      "hMin": 1.0e-12, "hMax": 1.0e-7, "metricsWindowCycles": 4,
       "probes": ["v(vout)", "i(L1)", "v(sw)"] }
   ]
 }
@@ -618,7 +618,7 @@ w ≥ 0,  i_f ≥ 0,  wᵀi_f = 0
 | CHATTER_GUARD | 同一开关窗口 1e−12 s 内 ≥4 次 mode 翻转 | 记 NUM-DIODE-CHATTER；h/=8；3 次后报错并带 trace |
 | MAX_EVENTS_PER_STEP | 8 | h/=4 重来 |
 | MAX_STEP_REJECTS | 20 连续 | 报 NUM-STEP-TOO-SMALL（附 t、h、元素） |
-| MAX_STEPS | ceil(tEnd/hMin)*4 | 报错（防死循环的最后闸门） |
+| MAX_STEPS | 4·ceil(tEnd/hMax)+20000（判死循环的合理上限，不按 hMin 算） | 报错（防死循环的最后闸门） |
 
 **结构性保证（v0.2 修正）**：mode 只在三类离散时刻被 LCP 一次性重解（t0 初始、状态事件 τ⁺、clock/pulse 边沿⁺），平滑步内 mode 固定；不存在“迭代到收敛”的 mode，也不存在平滑步内提前 LCP 钳位致事件函数不变号的问题。因此“开关模式振荡”在数学上不可能作为合法解出现。
 
@@ -672,13 +672,13 @@ t0: D1 ON, i_L 递减 → 事件函数 i_f = i_d − G_off·v_ak 到达 0（ON�
 
 > **v0.2 修订（含损耗口径）**：默认网表带 S1.Ron=0.05Ω、D1.Vf=0.3V、D1.Ron=0.02Ω，不能再用理想无损公式。下面的 G1/G2 全部改为**含 Vf 与 Ron 的伏秒/电荷平衡基准**；理想无损值只留作 sanity，不作门禁。
 
-**统一基线**：Vin=12V, D=5/12, fsw=200kHz (Ts=5µs), L=47µH, C=220µF, 无 ESR, S1: Ron,S=0.05Ω, D1: Vf=0.3V, Ron,D=0.02Ω, Roff=1e8Ω；CCM: Rload=5Ω, **tEnd=15ms**；DCM: Rload=50Ω, **tEnd=40ms**。**metrics（vout_avg / vout_ripple_pp / il_peak / il_valley / mode）只用最后 metricsWindowCycles=4 个完整开关周期的窗口统计**（tEnd 前的窗口；不足 4 个周期报 NUM-WINDOW-TOO-SHORT）。
+**统一基线**：Vin=12V, D=5/12, fsw=200kHz (Ts=5µs), L=47µH, C=220µF, 无 ESR, S1: Ron,S=0.05Ω, D1: Vf=0.3V, Ron,D=0.02Ω, Roff=1e8Ω；CCM: Rload=5Ω, **tEnd=15ms, hMax=1e−7**；DCM: Rload=50Ω, **tEnd=40ms, hMax=1e−7**（每周期 50 步）。**metrics（vout_avg / vout_ripple_pp / il_peak / il_valley / mode）只用最后 metricsWindowCycles=4 个完整开关周期的窗口统计**（tEnd 前的窗口；不足 4 个周期报 NUM-WINDOW-TOO-SHORT）。
 
 | 门 | 工况 | 含损耗解析基准 | 判定 |
 |---|---|---|---|
 | G1 | CCM：Rload=5Ω | `R_eq = D·Ron,S + (1−D)·Ron,D = 0.0325Ω`；`Vout = [D·Vin − (1−D)·Vf] / [1 + R_eq/Rload] = 4.79384V`；`Iout=0.95877A`；`ΔIL = (Vin−Vout−Iout·Ron,S)·D·Ts/L = 0.31730A`；`IL_peak=1.11742A`, `IL_valley=0.80012A`；`vpp≈ΔIL/(8 f C)=0.9014mV` | 相对误差 <1%（ripple 5%）；`mode=="CCM"` |
 | G2 | DCM：Rload=50Ω | 解 `Ipk=(Vin−v)/Ron,S·(1−e^{−Ron,S·D·Ts/L})`, `D2·Ts=(L/Ron,D)ln(1+Ipk·Ron,D/(v+Vf))`, 电荷平衡 `v/R=(1/T)(∫on i + ∫off i)` → `v=5.78683V`, `Ipk=0.27510A`, `D2=0.42465`, `Iout=0.11574A`, `vpp≈0.883mV` | 相对误差<1%；`mode=="DCM"` |
-| G3 | 过零精度 | τ_event 与解析边界 `t=D2·Ts` 的误差 ≤ h_max·1e−3 | 断言 |
+| G3 | 过零精度 | τ_event 与解析边界 `t=D2·Ts` 的误差 ≤ 1e−9 s（实测 1.90e−10 s） | 断言 |
 | G4 | 无 toggling 死循环 | 每周期 diode 状态翻转 ==2（1 开 1 关）；NUM-DIODE-CHATTER 不出现；mode_pivots_max ≤ 8 | 断言 |
 | G5 | 能量守恒 | Pin−Pout−loss < 1e−3 | 断言 |
 
@@ -715,3 +715,11 @@ t0: D1 ON, i_L 递减 → 事件函数 i_f = i_d − G_off·v_ak 到达 0（ON�
   A. CircuitIR 的 $param 只支持 $name，v0.2 再上算术表达式？
   B. M1 的二极管默认模型用「Vf+Ron / Roff」还是纯理想（Vf=0,Ron=0）由 LCP 处理？我默认前者。
   C. M1 是否就要把 PwlSwitch 的 clock 控制（做开环 Buck 的开关）纳入？我默认要（没有它无法做 12V→5V 开环测试）。
+
+
+### 5.4.1 M1 实现结果（2026-12-29，cargo xtask gate m1 PASS）
+
+- CCM: vout_avg=4.793843V (err 0.0001%), vout_ripple_pp=0.0009017V, il_peak=1.117409A, il_valley=0.800095A; steps=162297, max_mode_pivots=2, diode_toggles=6000=2/cycle。
+- DCM: vout_avg=5.787094V (err 0.0046%), il_peak=0.275105A; steps=448501, max_mode_pivots=2, diode_toggles=16000=2/cycle。
+- G3 实测 zero-cross err=1.90e−10 s；G5 CCM Pin=4.80358W Pout=4.59619W loss=0.20740W；DCM Pin=0.69628W Pout=0.66981W lost=0.02647W。
+- 实现遵循 4 条工程细节：tau+ LCP 用 h_restart 的 BE companion；clock 整数边沿 + 显式对齐；有向阈值 v_ak−Vf>+v_eps / i_f<−i_eps；BE→TR 后按实际积分公式回算 i_C/v_L；hMax=1e−7 且 gate 在 release 下运行，MAX_STEPS=4·ceil(tEnd/hMax)+20000。

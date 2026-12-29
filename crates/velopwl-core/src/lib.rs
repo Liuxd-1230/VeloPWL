@@ -1,9 +1,10 @@
-//! velopwl-core — numerical engine (M0: skeleton only; M1 will add MNA/PWL transient).
-//! This crate intentionally has no GUI or I/O dependencies.
+//! velopwl-core — M1 PWL transient engine (netlist, MNA, BE/TR companions, event loop).
 
-pub use velopwl_ir::{validate, CircuitIR, Diagnostic};
+pub mod integrate;
+pub mod metrics;
+pub mod mna;
+pub mod netlist;
+pub mod transient;
 
-/// M0 placeholder so downstream crates can already depend on the engine package.
-pub fn engine_status() -> &'static str {
-    "M0 skeleton: transient solver lands in M1"
-}
+pub use netlist::{Device, IntegrationMethod, Netlist, TransientOptions};
+pub use transient::{run_transient, TransientResult};
