@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 fn usage() -> &'static str {
-    "velopwl-mcp — MCP stdio server / headless CLI\n\n  velopwl-mcp [serve]                  MCP JSON-RPC 2.0 stdio server\n  velopwl-mcp validate <file.json>\n  velopwl-mcp transient <file.json> [--max-points N]\n  velopwl-mcp pop <file.json>\n  velopwl-mcp ac <file.json> [--f-start F --f-stop F --ppd N]\n  velopwl-mcp sweep <file.json> --param NAME --values v1,v2,... [--analysis pop|ac]\n"
+    "velopwl-mcp — MCP stdio server / headless CLI\n\n  velopwl-mcp [serve]                  MCP JSON-RPC 2.0 stdio server\n  velopwl-mcp validate <file.json>\n  velopwl-mcp transient <file.json> [--max-points N]\n  velopwl-mcp pop <file.json>\n  velopwl-mcp ac <file.json> [--f-start F --f-stop F --ppd N]\n  velopwl-mcp sweep <file.json> --param NAME --values v1,v2,... [--analysis pop|ac]\n  velopwl-mcp import --mode spice --path FILE | --text TEXT | --mode datasheet --spec JSON\n"
 }
 
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -149,6 +149,36 @@ fn main() {
                     Ok(v) => emit(&v),
                     Err(e) => fail(&e),
                 }
+            }
+        }
+        "import" => {
+            let mode = opt(&args, "--mode").unwrap_or("spice");
+            let mut a = json!({"mode": mode});
+            if let Some(t) = opt(&args, "--text") {
+                a["text"] = json!(t);
+            }
+            if let Some(pp) = opt(&args, "--path") {
+                a["path"] = json!(pp);
+            }
+            if let Some(sp) = opt(&args, "--spec") {
+                match serde_json::from_str::<Value>(sp) {
+                    Ok(v) => a["spec"] = v,
+                    Err(e) => {
+                        eprintln!("bad --spec: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if args.len() >= 2
+                && !args[1].starts_with("--")
+                && a.get("path").is_none()
+                && a.get("text").is_none()
+            {
+                a["path"] = json!(args[1]);
+            }
+            match velopwl_mcp::tools::execute("import_model", &a) {
+                Ok(v) => emit(&v),
+                Err(e) => fail(&e),
             }
         }
         _ => fail(&format!("unknown command: {cmd}\n{}", usage())),

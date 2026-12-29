@@ -1,6 +1,7 @@
 mod m1;
 mod m2;
 mod m3a;
+mod m3b;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -125,8 +126,9 @@ fn main() {
         ["gate", "m1"] => m1::gate_m1(),
         ["gate", "m2"] => m2::gate_m2(),
         ["gate", "m3a"] => m3a::gate_m3a(),
+        ["gate", "m3b"] => m3b::gate_m3b(),
         ["schema"] => gen_schema(),
-        _ => Err("usage: cargo xtask gate m0 | gate m1 | gate m2 | gate m3a | schema".to_string()),
+        _ => Err("usage: cargo xtask gate m0 | gate m1 | gate m2 | gate m3a | gate m3b | schema".to_string()),
     };
     if let Err(e) = res {
         eprintln!("ERROR: {e}");

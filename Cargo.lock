@@ -207,6 +207,9 @@ dependencies = [
 name = "velopwl-importer"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "velopwl-core",
  "velopwl-ir",
 ]
 
@@ -227,6 +230,7 @@ dependencies = [
  "serde",
  "serde_json",
  "velopwl-core",
+ "velopwl-importer",
  "velopwl-ir",
 ]
 
@@ -240,6 +244,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "velopwl-core",
+ "velopwl-importer",
  "velopwl-ir",
 ]
 

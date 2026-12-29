@@ -3,7 +3,7 @@
 use crate::integrate::{cap_companion, cap_current, ind_branch_terms};
 use crate::metrics::{self, Metrics, Sample};
 use crate::mna::{stamp_conductance, MnaSystem};
-use crate::netlist::{Device, IntegrationMethod, Netlist};
+use crate::netlist::{ControlBlock, Device, IntegrationMethod, Netlist, SwitchControlSpec};
 use velopwl_ir::Diagnostic;
 
 #[derive(Clone, Debug)]
@@ -14,6 +14,8 @@ pub struct State {
     pub switch_on: Vec<bool>,
     pub cap_i: Vec<f64>,
     pub ind_v: Vec<f64>,
+    pub integrator_y: Vec<f64>,
+    pub comp_high: Vec<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,20 +74,103 @@ pub fn initial_state(net: &Netlist) -> State {
             }
         }
     }
-    let mut switch_on = vec![false; net.devices.len()];
-    for (i, d) in net.devices.iter().enumerate() {
-        if let Device::PwlSwitch { clock, .. } = d {
-            switch_on[i] = clock.is_on_after(net.options.t_start);
+    let mut integrator_y = vec![0.0; net.controls.len()];
+    for (i, c) in net.controls.iter().enumerate() {
+        if let ControlBlock::Integrator { ic, .. } = c {
+            integrator_y[i] = *ic;
         }
     }
-    State {
+    let mut st = State {
         t: net.options.t_start,
         x,
         diode_on: vec![false; net.devices.len()],
-        switch_on,
+        switch_on: vec![false; net.devices.len()],
         cap_i: vec![0.0; net.devices.len()],
         ind_v: vec![0.0; net.devices.len()],
+        integrator_y,
+        comp_high: vec![false; net.controls.len()],
+    };
+    initialize_control_state(net, &mut st);
+    st
+}
+
+/// Recompute comparator discrete outputs from algebraic signals (init/timing-edge helpers),
+/// then propagate the comparator output signals into all SwitchControl::Signal switches.
+pub fn initialize_control_state(net: &Netlist, st: &mut State) {
+    for (i, d) in net.devices.iter().enumerate() {
+        if let Device::PwlSwitch {
+            control: SwitchControlSpec::Clock(clock),
+            ..
+        } = d
+        {
+            st.switch_on[i] = clock.is_on_after(st.t);
+        }
     }
+    for _ in 0..2 {
+        let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+        for bi in net.comparator_indices() {
+            if let ControlBlock::Comparator { inp, inn, hyst, .. } = &net.controls[bi] {
+                let diff = net.signal_ref_value(*inp, &st.x, &y) - net.signal_ref_value(*inn, &st.x, &y);
+                st.comp_high[bi] = diff > *hyst * 0.5;
+            }
+        }
+    }
+    sync_signal_switches(net, st);
+}
+
+pub fn sync_signal_switches(net: &Netlist, st: &mut State) {
+    let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+    for (i, d) in net.devices.iter().enumerate() {
+        if let Device::PwlSwitch {
+            control: SwitchControlSpec::Signal { signal, vth },
+            ..
+        } = d
+        {
+            st.switch_on[i] = y.get(*signal).copied().unwrap_or(f64::NAN) > *vth;
+        }
+    }
+}
+
+/// Comparator state after a timing edge (sawtooth reset / clock edge): hysteresis-aware.
+pub fn refresh_comparators_after_edge(net: &Netlist, st: &mut State) {
+    let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+    for bi in net.comparator_indices() {
+        if let ControlBlock::Comparator { inp, inn, hyst, .. } = &net.controls[bi] {
+            let diff = net.signal_ref_value(*inp, &st.x, &y) - net.signal_ref_value(*inn, &st.x, &y);
+            if st.comp_high[bi] {
+                if diff < -*hyst * 0.5 {
+                    st.comp_high[bi] = false;
+                }
+            } else if diff > *hyst * 0.5 {
+                st.comp_high[bi] = true;
+            }
+        }
+    }
+    sync_signal_switches(net, st);
+}
+
+fn next_integrator_y(
+    net: &Netlist,
+    st: &State,
+    xnew: &[f64],
+    tnew: f64,
+    h: f64,
+    method: IntegrationMethod,
+) -> Vec<f64> {
+    let mut iy = st.integrator_y.clone();
+    let sy0 = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+    let sy1 = net.eval_signals(xnew, tnew, &st.integrator_y, &st.comp_high);
+    for (bi, c) in net.controls.iter().enumerate() {
+        if let ControlBlock::Integrator { inp, k, .. } = c {
+            let u0 = net.signal_ref_value(*inp, &st.x, &sy0);
+            let u1 = net.signal_ref_value(*inp, xnew, &sy1);
+            iy[bi] = match method {
+                IntegrationMethod::BackwardEuler => st.integrator_y[bi] + h * *k * u1,
+                IntegrationMethod::Trapezoidal => st.integrator_y[bi] + 0.5 * h * *k * (u0 + u1),
+            };
+        }
+    }
+    iy
 }
 
 fn diode_value(net: &Netlist, x: &[f64], idx: usize, on: bool) -> f64 {
@@ -213,6 +298,8 @@ fn commit_step(net: &Netlist, st: &mut State, xnew: &[f64], t_new: f64, h: f64, 
             st.ind_v[idx] = volt(net, xnew, *a) - volt(net, xnew, *b);
         }
     }
+    let iy_new = next_integrator_y(net, st, xnew, t_new, h, method);
+    st.integrator_y = iy_new;
     st.x = xnew.to_vec();
     st.t = t_new;
 }
@@ -303,6 +390,75 @@ fn bracket_cross_h(
             break;
         };
         let gh = diode_value(net, &xh, dev, on);
+        if gh.abs() < bestabs {
+            bestabs = gh.abs();
+            best = h;
+        }
+        if gh.abs() <= 1e-14 {
+            return h;
+        }
+        if (gh > 0.0) == (glo > 0.0) {
+            lo = h;
+            glo = gh;
+        } else {
+            hi = h;
+            ghi = gh;
+        }
+    }
+    if bestabs.is_finite() {
+        best
+    } else {
+        lo + 0.5 * (hi - lo)
+    }
+}
+
+fn comparator_gap_at(net: &Netlist, st: &State, bi: usize, high: bool, x: &[f64], t: f64, iy: &[f64]) -> f64 {
+    if let ControlBlock::Comparator { inp, inn, hyst, .. } = &net.controls[bi] {
+        let y = net.eval_signals(x, t, iy, &st.comp_high);
+        let d = net.signal_ref_value(*inp, x, &y) - net.signal_ref_value(*inn, x, &y);
+        let thr = if high { -*hyst * 0.5 } else { *hyst * 0.5 };
+        d - thr
+    } else {
+        0.0
+    }
+}
+
+fn bracket_comp_h(
+    net: &Netlist,
+    st: &State,
+    bi: usize,
+    high: bool,
+    g0: f64,
+    g1: f64,
+    hstep: f64,
+    method: IntegrationMethod,
+) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = hstep;
+    let mut glo = g0;
+    let mut ghi = g1;
+    let mut best = hstep;
+    let mut bestabs = f64::INFINITY;
+    for _ in 0..30 {
+        let len = hi - lo;
+        if len <= 1e-18 {
+            break;
+        }
+        let denom = glo - ghi;
+        let mut h = if denom.abs() > 0.0 {
+            lo + len * glo / denom
+        } else {
+            lo + 0.5 * len
+        };
+        if !h.is_finite() || h <= lo + 0.05 * len || h >= hi - 0.05 * len {
+            h = lo + 0.5 * len;
+        }
+        let xh = match solve_linear(net, st, h, method) {
+            Some(x) => x,
+            None => break,
+        };
+        let iy1 = next_integrator_y(net, st, &xh, st.t + h, h, method);
+        let gh = comparator_gap_at(net, st, bi, high, &xh, st.t + h, &iy1);
         if gh.abs() < bestabs {
             bestabs = gh.abs();
             best = h;
@@ -449,6 +605,97 @@ pub fn run_transient_from(
             }
         }
 
+        let mut best_comp: Option<(f64, usize, bool, f64)> = None;
+        let comps = net.comparator_indices();
+        if !comps.is_empty() {
+            let iy1 = next_integrator_y(net, &st, &xnew, st.t + hstep, hstep, method);
+            let sy0 = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+            let sy1 = net.eval_signals(&xnew, st.t + hstep, &iy1, &st.comp_high);
+            for &bi in &comps {
+                if let ControlBlock::Comparator { inp, inn, hyst, .. } = &net.controls[bi] {
+                    let d0 =
+                        net.signal_ref_value(*inp, &st.x, &sy0) - net.signal_ref_value(*inn, &st.x, &sy0);
+                    let d1 =
+                        net.signal_ref_value(*inp, &xnew, &sy1) - net.signal_ref_value(*inn, &xnew, &sy1);
+                    let high = st.comp_high[bi];
+                    let thr = if high { -*hyst * 0.5 } else { *hyst * 0.5 };
+                    let g0 = d0 - thr;
+                    let g1 = d1 - thr;
+                    let hit = if high {
+                        g1 < 0.0 && g0 >= 0.0
+                    } else {
+                        g1 > 0.0 && g0 <= 0.0
+                    };
+                    if hit {
+                        let hpart = if g0.abs() > 1e-9 && (g0 > 0.0) != (g1 > 0.0) {
+                            bracket_comp_h(net, &st, bi, high, g0, g1, hstep, method)
+                        } else {
+                            opt.h_min
+                        };
+                        let tau = st.t + hpart;
+                        if best_comp.map_or(true, |(bt, _, _, _)| tau < bt) {
+                            best_comp = Some((tau, bi, !high, hpart));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_tc, bi, new_high, hpart)) = best_comp {
+            if best.as_ref().map_or(true, |(bt, _, _, _)| _tc < *bt) {
+                let tau = st.t + hpart;
+                let xpart = solve_linear(net, &st, hpart, method).unwrap_or_else(|| xnew.clone());
+                commit_step(net, &mut st, &xpart, tau, hpart, method);
+                stats.steps += 1;
+                if method == IntegrationMethod::BackwardEuler {
+                    stats.be_steps += 1;
+                } else {
+                    stats.tr_steps += 1;
+                }
+                st.comp_high[bi] = new_high;
+                sync_signal_switches(net, &mut st);
+                let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
+                let before_diode = st.diode_on.clone();
+                let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
+                if let Some(m) = solve_lcp_modes(net, &st, h_restart, &pref, &mut stats) {
+                    for (j, &i) in d.iter().enumerate() {
+                        st.diode_on[i] = m[j];
+                    }
+                }
+                for &i in &d {
+                    if before_diode[i] != st.diode_on[i] {
+                        stats.diode_toggles += 1;
+                    }
+                }
+                events.push(EventRecord {
+                    time: tau,
+                    kind: "comp".into(),
+                    device: bi,
+                    to_on: new_high,
+                });
+                stats.events += 1;
+                method = IntegrationMethod::BackwardEuler;
+                h = h_restart;
+                if record_samples {
+                    samples.push(Sample {
+                        t: st.t,
+                        vout: volt(net, &st.x, vout_node),
+                        il: st.x[il_branch],
+                        iin: st.x[vsrc_branch],
+                    });
+                    if let Some(xp) = solve_linear(net, &st, opt.h_min, IntegrationMethod::BackwardEuler) {
+                        samples.push(Sample {
+                            t: tau,
+                            vout: volt(net, &xp, vout_node),
+                            il: xp[il_branch],
+                            iin: xp[vsrc_branch],
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
         if let Some((_tau0, dev, new_on, hpart)) = best {
             let tau = st.t + hpart;
             let xpart = solve_linear(net, &st, hpart, method).unwrap_or_else(|| xnew.clone());
@@ -519,10 +766,15 @@ pub fn run_transient_from(
         if reaches_edge {
             let te = t_new;
             for (i, dd) in net.devices.iter().enumerate() {
-                if let Device::PwlSwitch { clock, .. } = dd {
+                if let Device::PwlSwitch {
+                    control: SwitchControlSpec::Clock(clock),
+                    ..
+                } = dd
+                {
                     st.switch_on[i] = clock.is_on_after(te);
                 }
             }
+            refresh_comparators_after_edge(net, &mut st);
             let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
             let before_diode = st.diode_on.clone();
             let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();

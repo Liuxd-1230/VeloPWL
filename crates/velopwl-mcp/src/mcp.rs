@@ -73,6 +73,18 @@ pub fn tool_definitions() -> Vec<Value> {
                 "analysis": {"type": "string", "enum": ["pop", "ac"], "default": "pop"}
             }))
         }),
+        json!({
+            "name": "import_model",
+            "description": "Import an unencrypted SPICE/SIMPLIS text netlist or fit a DatasheetSpec into VeloPWL elements.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["spice", "datasheet"]},
+                    "text": {"type": "string"}, "path": {"type": "string"},
+                    "spec": {"type": "object", "description": "DatasheetSpec JSON"}
+                }, "required": ["mode"]
+            }
+        }),
     ]
 }
 

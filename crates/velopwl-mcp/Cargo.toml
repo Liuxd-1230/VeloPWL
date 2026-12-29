@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 velopwl-ir = { path = "../velopwl-ir" }
 velopwl-core = { path = "../velopwl-core" }
+velopwl-importer = { path = "../velopwl-importer" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rayon = "1.10"

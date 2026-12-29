@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 velopwl-ir = { path = "../velopwl-ir" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+velopwl-core = { path = "../velopwl-core" }

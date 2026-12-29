@@ -15,7 +15,7 @@ Run with no arguments (or "serve") to start a newline-delimited JSON-RPC 2.0 MCP
 
 stdout is reserved for JSON-RPC frames; logs/errors go to stderr.
 Supported: initialize, notifications/initialized, ping, tools/list, tools/call.
-Tools: validate_circuit, run_transient, run_pop, run_ac_bode, sweep_params.
+Tools: validate_circuit, run_transient, run_pop, run_ac_bode, sweep_params, import_model.
 
 ## Claude Desktop
 

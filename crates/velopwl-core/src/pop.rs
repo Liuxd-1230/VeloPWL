@@ -2,7 +2,7 @@
 
 use crate::metrics::{Metrics, Sample};
 use crate::mna::MnaSystem;
-use crate::netlist::{Device, Netlist};
+use crate::netlist::{ControlBlock, Device, Netlist};
 use crate::transient::{initial_state, run_transient_from, State};
 use std::time::Instant;
 use velopwl_ir::Diagnostic;
@@ -45,6 +45,7 @@ pub struct PopResult {
 pub enum StateSlot {
     Capacitor(usize),
     Inductor(usize),
+    Integrator(usize),
 }
 
 /// Deterministic state-vector layout: scan net.devices in order, append each
@@ -56,6 +57,11 @@ pub fn state_layout(net: &Netlist) -> Vec<StateSlot> {
             Device::Capacitor { .. } => v.push(StateSlot::Capacitor(i)),
             Device::Inductor { .. } => v.push(StateSlot::Inductor(i)),
             _ => {}
+        }
+    }
+    for (i, c) in net.controls.iter().enumerate() {
+        if let ControlBlock::Integrator { .. } = c {
+            v.push(StateSlot::Integrator(i));
         }
     }
     v
@@ -71,6 +77,7 @@ pub fn state_labels(net: &Netlist) -> Vec<String> {
         .map(|s| match s {
             StateSlot::Capacitor(i) => format!("vC:{}", net.devices[*i].id()),
             StateSlot::Inductor(i) => format!("iL:{}", net.devices[*i].id()),
+            StateSlot::Integrator(i) => format!("yInt:{}", net.controls[*i].id()),
         })
         .collect()
 }
@@ -90,6 +97,7 @@ pub fn vec_from_state(net: &Netlist, st: &State) -> Vec<f64> {
                     out.push(st.x[*branch]);
                 }
             }
+            StateSlot::Integrator(i) => out.push(st.integrator_y.get(i).copied().unwrap_or(0.0)),
         }
     }
     out
@@ -140,20 +148,24 @@ pub fn state_from_vec(net: &Netlist, x_vec: &[f64], t0: f64) -> State {
     st.x = vec![0.0; net.n_x];
     set_cap_voltages(net, &mut st.x, x_vec);
     for (k, s) in state_layout(net).iter().enumerate() {
-        if let StateSlot::Inductor(i) = s {
-            if let Device::Inductor { branch, .. } = &net.devices[*i] {
-                st.x[*branch] = x_vec[k];
+        match s {
+            StateSlot::Inductor(i) => {
+                if let Device::Inductor { branch, .. } = &net.devices[*i] {
+                    st.x[*branch] = x_vec[k];
+                }
             }
+            StateSlot::Integrator(i) => {
+                st.integrator_y[*i] = x_vec[k];
+            }
+            _ => {}
         }
     }
     for (i, d) in net.devices.iter().enumerate() {
-        if let Device::PwlSwitch { clock, .. } = d {
-            st.switch_on[i] = clock.is_on_after(t0);
-        }
         if let Device::Diode { .. } = d {
             st.diode_on[i] = false;
         }
     }
+    crate::transient::initialize_control_state(net, &mut st);
     st
 }
 
@@ -254,6 +266,9 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         };
         let nrm = inf_norm(&f);
         residual_norm = nrm;
+        if std::env::var("POP_TRACE").is_ok() {
+            eprintln!("POPTRACE it={} nrm={:.3e} x={:?}", iterations, nrm, x);
+        }
         let xscale = x.iter().fold(1.0_f64, |a, b| a.max(b.abs()));
         if nrm <= opt.tol && nrm / xscale <= opt.rel_tol {
             converged = true;
@@ -286,17 +301,25 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
             continue;
         };
         let mut accepted = false;
-        for alpha in [1.0_f64, 0.5, 0.25, 0.125] {
+        let mut accepted_alpha = 0.0_f64;
+        for alpha in [1.0_f64, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125] {
             let xt: Vec<f64> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
             if let Some(fnew) = residual(net, &xt, t0) {
                 if inf_norm(&fnew) < nrm {
                     x = xt;
                     accepted = true;
+                    accepted_alpha = alpha;
                     break;
                 }
             }
         }
         iterations += 1;
+        if std::env::var("POP_TRACE").is_ok() {
+            eprintln!(
+                "POPTRACE step it={} accepted={} alpha={}",
+                iterations, accepted, accepted_alpha
+            );
+        }
         if !accepted {
             for _ in 0..3 {
                 if let Some(y) = poincare_map(net, &x, t0) {

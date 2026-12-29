@@ -1,7 +1,7 @@
-//! velopwl-importer — open model importers (M3). M0 skeleton.
+//! velopwl-importer — open-text SPICE/SIMPLIS import + Datasheet-to-PWL fitting (M3-b).
 
-pub fn importer_status() -> &'static str {
-    "M0 skeleton: SIMPLIS/SPICE importers land in M3"
-}
+pub mod datasheet;
+pub mod spice;
 
-pub use velopwl_ir::CircuitIR as ImportedCircuitIR;
+pub use datasheet::{fit_datasheet, DatasheetSpec};
+pub use spice::import_spice;

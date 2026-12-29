@@ -64,6 +64,12 @@ fn signal_terms(e: &Element) -> Vec<&str> {
             v.extend(ins.iter().map(|s| s.as_str()));
             v
         }
+        Element::PwlSwitch {
+            control: crate::model::SwitchControl::Signal { signal, .. },
+            ..
+        } => {
+            vec![signal.as_str()]
+        }
         _ => Vec::new(),
     }
 }
@@ -174,7 +180,7 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
             }
         }
         for s in signal_terms(e) {
-            if !sig_set.contains(s) {
+            if !sig_set.contains(s) && !node_idx.contains_key(s) {
                 out.push(Diagnostic::error(
                     "IR-E002",
                     format!("{}: unknown signal '{}'", e.id(), s),

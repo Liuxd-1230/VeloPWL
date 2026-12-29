@@ -8,3 +8,4 @@ license.workspace = true
 serde_json = { workspace = true }
 velopwl-ir = { path = "../crates/velopwl-ir" }
 velopwl-core = { path = "../crates/velopwl-core" }
+velopwl-importer = { path = "../crates/velopwl-importer" }

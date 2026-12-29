@@ -1,6 +1,6 @@
 //! M2-b: switching-circuit direct AC sweep by Floquet / sampled-data linearization.
 
-use crate::netlist::{Device, Netlist};
+use crate::netlist::{Device, Netlist, SwitchControlSpec};
 use crate::pop::{state_dim, state_from_vec, vec_from_state, PopResult};
 use crate::transient::run_transient_from;
 use velopwl_ir::Diagnostic;
@@ -123,7 +123,11 @@ fn csolve(mut a: Vec<Vec<C64>>, mut b: Vec<C64>) -> Option<Vec<C64>> {
 
 fn duty_of(net: &Netlist) -> Option<f64> {
     net.devices.iter().find_map(|d| {
-        if let Device::PwlSwitch { clock, .. } = d {
+        if let Device::PwlSwitch {
+            control: SwitchControlSpec::Clock(clock),
+            ..
+        } = d
+        {
             Some(clock.duty)
         } else {
             None
@@ -134,7 +138,11 @@ fn duty_of(net: &Netlist) -> Option<f64> {
 fn net_with_duty(net: &Netlist, duty: f64) -> Netlist {
     let mut n = net.clone();
     for d in &mut n.devices {
-        if let Device::PwlSwitch { clock, .. } = d {
+        if let Device::PwlSwitch {
+            control: SwitchControlSpec::Clock(clock),
+            ..
+        } = d
+        {
             clock.duty = duty;
         }
     }
@@ -186,35 +194,9 @@ fn interp_log_f(f0: f64, f1: f64, y0: f64, y1: f64, y: f64) -> f64 {
     lf.exp()
 }
 
-pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) -> AcResult {
+fn sweep_from_gamma(net: &Netlist, pop: &PopResult, gamma: Vec<f64>, opt: &AcOptions) -> AcResult {
     let mut diagnostics = Vec::new();
-    if !pop.converged {
-        return AcResult {
-            converged: false,
-            points: vec![],
-            dc_gain_db: 0.0,
-            fc_hz: None,
-            phase_margin_deg: None,
-            gain_margin_db: None,
-            resonant_peak_hz: None,
-            max_mag_db: 0.0,
-            diagnostics: vec![Diagnostic::error("AC-NO-POP", "POP is not converged")],
-        };
-    }
     let ns = state_dim(net);
-    let Some(gamma) = gamma_d(net, pop, opt.duty_delta) else {
-        return AcResult {
-            converged: false,
-            points: vec![],
-            dc_gain_db: 0.0,
-            fc_hz: None,
-            phase_margin_deg: None,
-            gain_margin_db: None,
-            resonant_peak_hz: None,
-            max_mag_db: 0.0,
-            diagnostics: vec![Diagnostic::error("AC-GAMMA-FAIL", "failed to evaluate Gamma_d")],
-        };
-    };
     let Some(out_idx) = output_state_index(net) else {
         return AcResult {
             converged: false,
@@ -258,7 +240,6 @@ pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) 
             im: g.im,
         });
     }
-    // phase unwrap: keep real atan2 start (first point in (-180, 180]), unwrap subsequent points
     let mut prev = 0.0_f64;
     for i in 0..pts.len() {
         let mut a = pts[i].im.atan2(pts[i].re).to_degrees();
@@ -282,8 +263,6 @@ pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) 
         .iter()
         .max_by(|a, b| a.mag_db.partial_cmp(&b.mag_db).unwrap())
         .map(|p| p.freq_hz);
-
-    // fc: first positive-to-negative 0dB crossing
     let mut fc = None;
     let mut pm = None;
     for i in 0..pts.len().saturating_sub(1) {
@@ -297,15 +276,12 @@ pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) 
             break;
         }
     }
-    // gain margin: first downward phase crossing -180 deg
     let mut gm = None;
     for i in 0..pts.len().saturating_sub(1) {
         let (p0, p1) = (&pts[i], &pts[i + 1]);
         if p0.phase_deg >= -180.0 && p1.phase_deg < -180.0 {
             let t = (-180.0 - p0.phase_deg) / (p1.phase_deg - p0.phase_deg);
-            let f = interp_log_f(p0.freq_hz, p1.freq_hz, p0.mag_db, p1.mag_db, 0.0);
             let m = p0.mag_db + t * (p1.mag_db - p0.mag_db);
-            let _ = f;
             gm = Some(-m);
             break;
         }
@@ -322,4 +298,110 @@ pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) 
         max_mag_db,
         diagnostics,
     }
+}
+
+pub fn sweep_control_to_output(net: &Netlist, pop: &PopResult, opt: &AcOptions) -> AcResult {
+    if !pop.converged {
+        return AcResult {
+            converged: false,
+            points: vec![],
+            dc_gain_db: 0.0,
+            fc_hz: None,
+            phase_margin_deg: None,
+            gain_margin_db: None,
+            resonant_peak_hz: None,
+            max_mag_db: 0.0,
+            diagnostics: vec![Diagnostic::error("AC-NO-POP", "POP is not converged")],
+        };
+    }
+    let Some(gamma) = gamma_d(net, pop, opt.duty_delta) else {
+        return AcResult {
+            converged: false,
+            points: vec![],
+            dc_gain_db: 0.0,
+            fc_hz: None,
+            phase_margin_deg: None,
+            gain_margin_db: None,
+            resonant_peak_hz: None,
+            max_mag_db: 0.0,
+            diagnostics: vec![Diagnostic::error("AC-GAMMA-FAIL", "failed to evaluate Gamma_d")],
+        };
+    };
+    sweep_from_gamma(net, pop, gamma, opt)
+}
+
+/// Gamma_v = dP(x*, value of named Vsource)/dV by central difference.
+pub fn gamma_vsource(net: &Netlist, pop: &PopResult, source_id: &str, delta: f64) -> Option<Vec<f64>> {
+    let period = net.switching_period()?;
+    let t0 = net.options.t_start;
+    let x = &pop.steady_state_vec;
+    let val = net.devices.iter().find_map(|d| {
+        if let Device::Vsource { id, value, .. } = d {
+            if id == source_id {
+                Some(*value)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })?;
+    let mut np = net.clone();
+    let mut nm = net.clone();
+    for d in &mut np.devices {
+        if let Device::Vsource { id, value, .. } = d {
+            if id == source_id {
+                *value = val + delta;
+            }
+        }
+    }
+    for d in &mut nm.devices {
+        if let Device::Vsource { id, value, .. } = d {
+            if id == source_id {
+                *value = val - delta;
+            }
+        }
+    }
+    let sp = state_from_vec(&np, x, t0);
+    let sm = state_from_vec(&nm, x, t0);
+    let (rp, ep) = run_transient_from(&np, sp, t0 + period, false);
+    let (rm, em) = run_transient_from(&nm, sm, t0 + period, false);
+    if !rp.converged || !rm.converged {
+        return None;
+    }
+    let vp = vec_from_state(&np, &ep);
+    let vm = vec_from_state(&nm, &em);
+    Some(vp.iter().zip(&vm).map(|(a, b)| (a - b) / (2.0 * delta)).collect())
+}
+
+/// Closed-loop reference-to-output (or input-to-output) AC via Vsource perturbation.
+pub fn sweep_vsource_to_output(net: &Netlist, pop: &PopResult, source_id: &str, opt: &AcOptions) -> AcResult {
+    if !pop.converged {
+        return AcResult {
+            converged: false,
+            points: vec![],
+            dc_gain_db: 0.0,
+            fc_hz: None,
+            phase_margin_deg: None,
+            gain_margin_db: None,
+            resonant_peak_hz: None,
+            max_mag_db: 0.0,
+            diagnostics: vec![Diagnostic::error("AC-NO-POP", "POP is not converged")],
+        };
+    }
+    let delta = 1e-4_f64;
+    let Some(gamma) = gamma_vsource(net, pop, source_id, delta) else {
+        return AcResult {
+            converged: false,
+            points: vec![],
+            dc_gain_db: 0.0,
+            fc_hz: None,
+            phase_margin_deg: None,
+            gain_margin_db: None,
+            resonant_peak_hz: None,
+            max_mag_db: 0.0,
+            diagnostics: vec![Diagnostic::error("AC-GAMMA-V-FAIL", "failed to evaluate Gamma_v")],
+        };
+    };
+    sweep_from_gamma(net, pop, gamma, opt)
 }

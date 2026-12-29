@@ -2,7 +2,7 @@
 
 - status: **PASS**
 - generated_by: cargo xtask gate m2
-- epoch_secs: 1798550774
+- epoch_secs: 1798552271
 
 ## G1/G2 POP (compare with M1 long transient)
 
@@ -25,8 +25,8 @@
 
 ## POP speed
 
-- CCM: M1 long transient 57.7 ms -> POP 0.38 ms, speedup 153.1x
-- DCM: M1 long transient 199.1 ms -> POP 1.00 ms, speedup 198.6x
+- CCM: M1 long transient 61.3 ms -> POP 0.45 ms, speedup 135.6x
+- DCM: M1 long transient 218.2 ms -> POP 1.01 ms, speedup 216.8x
 
 ## G3 CCM Gvd(s) 10 Hz-50 kHz (223 pts)
 

@@ -9,12 +9,13 @@ use velopwl_core::pop::{solve_pop, solve_pop_with, state_labels, PopOptions};
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 5] = [
+pub const TOOL_NAMES: [&str; 6] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
     "run_ac_bode",
     "sweep_params",
+    "import_model",
 ];
 
 pub fn metrics_json(m: &Metrics) -> Value {
@@ -240,6 +241,45 @@ pub fn sweep_params_tool(args: &Value) -> Result<Value, String> {
     )
 }
 
+pub fn import_model_tool(args: &Value) -> Result<Value, String> {
+    let mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .ok_or("missing argument: mode")?;
+    match mode {
+        "spice" => {
+            let text = if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
+                t.to_string()
+            } else if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                std::fs::read_to_string(p).map_err(|e| format!("cannot read path {p}: {e}"))?
+            } else {
+                return Err("spice mode needs text or path".into());
+            };
+            let r = velopwl_importer::import_spice(&text);
+            let els = serde_json::to_value(&r.elements).map_err(|e| e.to_string())?;
+            let cir = match r.circuit {
+                Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+                None => Value::Null,
+            };
+            Ok(
+                json!({"ok": r.ok, "elements": els, "circuit": cir, "metadata": r.metadata,
+                      "diagnostics": serde_json::to_value(&r.diagnostics).unwrap_or(Value::Null)}),
+            )
+        }
+        "datasheet" => {
+            let specv = args.get("spec").cloned().ok_or("datasheet mode needs spec")?;
+            let spec: velopwl_importer::DatasheetSpec =
+                serde_json::from_value(specv).map_err(|e| format!("bad spec: {e}"))?;
+            let f = velopwl_importer::fit_datasheet(&spec);
+            Ok(
+                json!({"ok": f.ok, "elements": serde_json::to_value(&f.elements).map_err(|e| e.to_string())?,
+                      "metadata": f.metadata, "diagnostics": serde_json::to_value(&f.diagnostics).unwrap_or(Value::Null)}),
+            )
+        }
+        _ => Err("mode must be spice or datasheet".into()),
+    }
+}
+
 pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "validate_circuit" => validate_circuit(args),
@@ -247,6 +287,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "run_pop" => run_pop_tool(args),
         "run_ac_bode" => run_ac_bode_tool(args),
         "sweep_params" => sweep_params_tool(args),
+        "import_model" => import_model_tool(args),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
