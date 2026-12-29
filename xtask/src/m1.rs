@@ -45,6 +45,7 @@ pub fn gate_m1() -> Result<(), String> {
         "crates/velopwl-core/tests/m1_event_zero_cross.rs",
         "crates/velopwl-core/tests/m1_diode_chatter.rs",
         "crates/velopwl-core/tests/m1_gate.rs",
+        "crates/velopwl-core/tests/m1_hardening_regression.rs",
     ] {
         if !root.join(rel).exists() {
             return Err(format!("missing M1 artifact: {rel}"));

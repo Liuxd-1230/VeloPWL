@@ -51,11 +51,25 @@ fn volt(net: &Netlist, x: &[f64], n: usize) -> f64 {
     net.node_voltage(x, n)
 }
 
-fn initial_state(net: &Netlist) -> State {
+pub fn initial_state(net: &Netlist) -> State {
     let mut x = vec![0.0; net.n_x];
     for d in &net.devices {
         if let Device::Inductor { ic, branch, .. } = d {
             x[*branch] = *ic;
+        }
+    }
+    for d in &net.devices {
+        if let Device::Capacitor { a, b, ic, .. } = d {
+            if *ic != 0.0 {
+                let va = net.node_vars[*a];
+                let vb = net.node_vars[*b];
+                match (va, vb) {
+                    (Some(ia), None) => x[ia] = *ic,
+                    (None, Some(ib)) => x[ib] = -*ic,
+                    (Some(ia), Some(ib)) => x[ia] = x[ib] + *ic,
+                    _ => {}
+                }
+            }
         }
     }
     let mut switch_on = vec![false; net.devices.len()];
@@ -255,13 +269,73 @@ pub fn solve_lcp_modes(
     feasible.into_iter().next().map(|(_, m)| m)
 }
 
-pub fn run_transient(net: &Netlist) -> TransientResult {
+fn bracket_cross_h(
+    net: &Netlist,
+    st: &State,
+    dev: usize,
+    on: bool,
+    g0: f64,
+    g1: f64,
+    hstep: f64,
+    method: IntegrationMethod,
+) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = hstep;
+    let mut glo = g0;
+    let mut ghi = g1;
+    let mut best = hstep;
+    let mut bestabs = f64::INFINITY;
+    for _ in 0..8 {
+        let len = hi - lo;
+        if len <= 1e-18 {
+            break;
+        }
+        let denom = glo - ghi;
+        let mut h = if denom.abs() > 0.0 {
+            lo + len * glo / denom
+        } else {
+            lo + 0.5 * len
+        };
+        if !h.is_finite() || h <= lo + 0.05 * len || h >= hi - 0.05 * len {
+            h = lo + 0.5 * len;
+        }
+        let Some(xh) = solve_linear(net, st, h, method) else {
+            break;
+        };
+        let gh = diode_value(net, &xh, dev, on);
+        if gh.abs() < bestabs {
+            bestabs = gh.abs();
+            best = h;
+        }
+        if gh.abs() <= 1e-14 {
+            return h;
+        }
+        if (gh > 0.0) == (glo > 0.0) {
+            lo = h;
+            glo = gh;
+        } else {
+            hi = h;
+            ghi = gh;
+        }
+    }
+    if bestabs.is_finite() {
+        best
+    } else {
+        lo + 0.5 * (hi - lo)
+    }
+}
+
+pub fn run_transient_from(
+    net: &Netlist,
+    mut st: State,
+    t_end: f64,
+    record_samples: bool,
+) -> (TransientResult, State) {
     let opt = &net.options;
     let mut stats = SolveStats::default();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut events: Vec<EventRecord> = Vec::new();
     let mut samples: Vec<Sample> = Vec::new();
-    let mut st = initial_state(net);
 
     let vout_node = net
         .node_names
@@ -298,33 +372,39 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
             st.diode_on[i] = m[j];
         }
     }
-    samples.push(Sample {
-        t: st.t,
-        vout: volt(net, &st.x, vout_node),
-        il: st.x[il_branch],
-        iin: st.x[vsrc_branch],
-    });
+    if record_samples {
+        samples.push(Sample {
+            t: st.t,
+            vout: volt(net, &st.x, vout_node),
+            il: st.x[il_branch],
+            iin: st.x[vsrc_branch],
+        });
+    }
 
     let mut method = IntegrationMethod::BackwardEuler;
     let mut h = opt.h_init.clamp(opt.h_min, opt.h_max);
 
-    while st.t < opt.t_end - 0.5 * opt.h_min {
+    while st.t < t_end {
         if stats.steps > opt.max_steps {
             diagnostics.push(Diagnostic::error(
                 "NUM-MAX-STEPS",
                 format!("MAX_STEPS {} exceeded at t={}", opt.max_steps, st.t),
             ));
-            return TransientResult {
-                converged: false,
-                metrics: Metrics::default(),
-                stats,
-                events,
-                diagnostics,
-                samples,
-            };
+            return (
+                TransientResult {
+                    converged: false,
+                    metrics: Metrics::default(),
+                    stats,
+                    events,
+                    diagnostics,
+                    samples,
+                },
+                st,
+            );
         }
-        let edge = net.next_clock_edge_after(st.t);
-        let mut hstep = h.min(opt.h_max);
+        let rem_end = t_end - st.t;
+        let edge = net.next_clock_edge_after(st.t).filter(|&te| te <= t_end + 1e-15);
+        let mut hstep = h.min(opt.h_max).min(rem_end);
         let mut reaches_edge = false;
         if let Some(te) = edge {
             let rem = te - st.t;
@@ -333,7 +413,12 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
                 reaches_edge = true;
             }
         }
-        if hstep < opt.h_min {
+        let mut reaches_end = false;
+        if hstep >= rem_end - 1e-15 {
+            hstep = rem_end;
+            reaches_end = true;
+        }
+        if hstep < opt.h_min && !reaches_edge && !reaches_end {
             hstep = opt.h_min;
         }
 
@@ -343,46 +428,28 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
             continue;
         };
 
-        let mut best: Option<(f64, usize, bool)> = None;
+        let mut best: Option<(f64, usize, bool, f64)> = None;
         for &i in &d {
             let on = st.diode_on[i];
             let g0 = diode_value(net, &st.x, i, on);
             let g1 = diode_value(net, &xnew, i, on);
             let v_eps = 1e-9_f64;
             let i_eps = 1e-9_f64;
-            let hit = if on {
-                g0 > i_eps && g1 < -i_eps
-            } else {
-                g0 < -v_eps && g1 > v_eps
-            };
+            let hit = if on { g1 < -i_eps } else { g1 > v_eps };
             if hit {
-                let frac = (g0 / (g0 - g1)).clamp(0.0, 1.0);
-                let tau = st.t + hstep * frac;
-                if best.map_or(true, |(bt, _, _)| tau < bt) {
-                    best = Some((tau, i, !on));
+                let hpart = if (g0 > 0.0) != (g1 > 0.0) && g0.abs() > 1e-9 {
+                    bracket_cross_h(net, &st, i, on, g0, g1, hstep, method)
+                } else {
+                    opt.h_min
+                };
+                let tau = st.t + hpart;
+                if best.map_or(true, |(bt, _, _, _)| tau < bt) {
+                    best = Some((tau, i, !on, hpart));
                 }
             }
         }
 
-        if let Some((tau0, dev, new_on)) = best {
-            let on_before = st.diode_on[dev];
-            let g0 = diode_value(net, &st.x, dev, on_before);
-            let mut hpart = (tau0 - st.t).max(opt.h_min);
-            for _ in 0..3 {
-                let xp = solve_linear(net, &st, hpart, method).unwrap_or_else(|| xnew.clone());
-                let gp = diode_value(net, &xp, dev, on_before);
-                if g0 == gp {
-                    break;
-                }
-                let hnext = hpart * g0 / (g0 - gp);
-                if !(hnext > 0.0 && hnext < hstep + 1e-18) {
-                    break;
-                }
-                if (hnext - hpart).abs() < 1e-18 {
-                    break;
-                }
-                hpart = hnext;
-            }
+        if let Some((_tau0, dev, new_on, hpart)) = best {
             let tau = st.t + hpart;
             let xpart = solve_linear(net, &st, hpart, method).unwrap_or_else(|| xnew.clone());
             commit_step(net, &mut st, &xpart, tau, hpart, method);
@@ -418,16 +485,21 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
             stats.events += 1;
             method = IntegrationMethod::BackwardEuler;
             h = h_restart;
-            samples.push(Sample {
-                t: st.t,
-                vout: volt(net, &st.x, vout_node),
-                il: st.x[il_branch],
-                iin: st.x[vsrc_branch],
-            });
+            if record_samples {
+                samples.push(Sample {
+                    t: st.t,
+                    vout: volt(net, &st.x, vout_node),
+                    il: st.x[il_branch],
+                    iin: st.x[vsrc_branch],
+                });
+            }
             continue;
         }
 
-        let t_new = if reaches_edge { edge.unwrap() } else { st.t + hstep };
+        let mut t_new = if reaches_edge { edge.unwrap() } else { st.t + hstep };
+        if reaches_end {
+            t_new = t_end;
+        }
         commit_step(net, &mut st, &xnew, t_new, hstep, method);
         stats.steps += 1;
         if method == IntegrationMethod::BackwardEuler {
@@ -435,12 +507,14 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
         } else {
             stats.tr_steps += 1;
         }
-        samples.push(Sample {
-            t: st.t,
-            vout: volt(net, &st.x, vout_node),
-            il: st.x[il_branch],
-            iin: st.x[vsrc_branch],
-        });
+        if record_samples {
+            samples.push(Sample {
+                t: st.t,
+                vout: volt(net, &st.x, vout_node),
+                il: st.x[il_branch],
+                iin: st.x[vsrc_branch],
+            });
+        }
 
         if reaches_edge {
             let te = t_new;
@@ -471,6 +545,16 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
             stats.events += 1;
             method = IntegrationMethod::BackwardEuler;
             h = h_restart;
+            if record_samples {
+                if let Some(xp) = solve_linear(net, &st, opt.h_min, IntegrationMethod::BackwardEuler) {
+                    samples.push(Sample {
+                        t: te,
+                        vout: volt(net, &xp, vout_node),
+                        il: xp[il_branch],
+                        iin: xp[vsrc_branch],
+                    });
+                }
+            }
         } else {
             if method == IntegrationMethod::BackwardEuler {
                 method = IntegrationMethod::Trapezoidal;
@@ -483,12 +567,19 @@ pub fn run_transient(net: &Netlist) -> TransientResult {
 
     let period = net.switching_period();
     let mets = metrics::compute(&samples, period, opt.metrics_window_cycles);
-    TransientResult {
-        converged: diagnostics.is_empty(),
-        metrics: mets,
-        stats,
-        events,
-        diagnostics,
-        samples,
-    }
+    (
+        TransientResult {
+            converged: diagnostics.is_empty(),
+            metrics: mets,
+            stats,
+            events,
+            diagnostics,
+            samples,
+        },
+        st,
+    )
+}
+
+pub fn run_transient(net: &Netlist) -> TransientResult {
+    run_transient_from(net, initial_state(net), net.options.t_end, true).0
 }

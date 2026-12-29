@@ -721,5 +721,7 @@ t0: D1 ON, i_L 递减 → 事件函数 i_f = i_d − G_off·v_ak 到达 0（ON�
 
 - CCM: vout_avg=4.793843V (err 0.0001%), vout_ripple_pp=0.0009017V, il_peak=1.117409A, il_valley=0.800095A; steps=162297, max_mode_pivots=2, diode_toggles=6000=2/cycle。
 - DCM: vout_avg=5.787094V (err 0.0046%), il_peak=0.275105A; steps=448501, max_mode_pivots=2, diode_toggles=16000=2/cycle。
-- G3 实测 zero-cross err=1.90e−10 s；G5 CCM Pin=4.80358W Pout=4.59619W loss=0.20740W；DCM Pin=0.69628W Pout=0.66981W lost=0.02647W。
+- G3 实测 zero-cross err=1.90e−10 s；G5 已修 te+ 采样后：CCM Pin=4.79406W Pout=4.59619W loss=0.19788W（理论导通损耗约 0.1979W 对齐）；DCM Pin=0.68803W Pout=0.66981W loss=0.01822W。（修前 CCM Pin 4.80358/loss 0.20740；DCM Pin 0.69628/loss 0.02647）
 - 实现遵循 4 条工程细节：tau+ LCP 用 h_restart 的 BE companion；clock 整数边沿 + 显式对齐；有向阈值 v_ak−Vf>+v_eps / i_f<−i_eps；BE→TR 后按实际积分公式回算 i_C/v_L；hMax=1e−7 且 gate 在 release 下运行，MAX_STEPS=4·ceil(tEnd/hMax)+20000。
+
+- 回归：m1_hardening_regression 两个测试通过（非零 Capacitor.ic 稳态起跑 25µs；t_end=12.345µs 精确截断到 1e−15 内）。
