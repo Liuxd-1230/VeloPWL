@@ -8,6 +8,7 @@ import {
   type AnySchematicNode,
   type CircuitNodeData,
 } from "./circuitLayout";
+import { handleExists } from "./schematicHandles";
 import type { CircuitIR } from "../types";
 
 export interface LintIssue {
@@ -121,6 +122,18 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
       issues.push({ code: "missing-endpoint", message: `${label}: edge ${edge.id} missing endpoint` });
       continue;
     }
+    if (!handleExists(src, edge.sourceHandle, "source")) {
+      issues.push({
+        code: "handle-type",
+        message: `${label}: ${edge.id} sourceHandle ${edge.sourceHandle} is not a source handle on ${edge.source}`,
+      });
+    }
+    if (!handleExists(dst, edge.targetHandle, "target")) {
+      issues.push({
+        code: "handle-type",
+        message: `${label}: ${edge.id} targetHandle ${edge.targetHandle} is not a target handle on ${edge.target}`,
+      });
+    }
     const sp = pinWorldPos(src, edge.sourceHandle);
     const tp = pinWorldPos(dst, edge.targetHandle);
     if (!onGrid(sp.x) || !onGrid(sp.y) || !onGrid(tp.x) || !onGrid(tp.y)) {
@@ -203,6 +216,7 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
   }
 
   const hard = issues.filter((i) => i.code !== "crossings" && i.code !== "aspect");
+  const handleMismatches = issues.filter((i) => i.code === "handle-type").length;
   return {
     issues,
     overlaps,
@@ -210,7 +224,7 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
     offGrid,
     crossings,
     aspect,
-    pass: hard.length === 0 && overlaps === 0 && penetrations === 0 && offGrid === 0,
+    pass: hard.length === 0 && overlaps === 0 && penetrations === 0 && offGrid === 0 && handleMismatches === 0,
   };
 }
 

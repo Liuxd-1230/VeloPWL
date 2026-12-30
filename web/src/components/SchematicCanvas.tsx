@@ -172,12 +172,13 @@ export function SchematicCanvas({
   } | null>(null);
 
   const circuitNameSig = circuit?.meta?.name ?? "";
+  const layoutSig = JSON.stringify(circuit?.layout ?? {});
   useEffect(() => {
     setCustomPos({});
     setSelectedEdge(null);
     setSelectedIds([]);
     setShowGroupInput(false);
-  }, [circuitNameSig]);
+  }, [circuitNameSig, layoutSig]);
 
   // Keep selectedIds in sync only when parent clears selection or selects a brand-new element outside current multi-selection
   useEffect(() => {
@@ -393,6 +394,11 @@ export function SchematicCanvas({
       }
       if (Object.keys(batch).length > 0) {
         onCommitPositions(batch);
+        setCustomPos((prev) => {
+          const next = { ...prev };
+          for (const id of Object.keys(batch)) delete next[id];
+          return next;
+        });
       }
     },
     [onCommitPositions]
@@ -537,7 +543,14 @@ export function SchematicCanvas({
           };
             }
           }
-          if (Object.keys(batch).length > 0) onCommitPositions(batch);
+          if (Object.keys(batch).length > 0) {
+            onCommitPositions(batch);
+            setCustomPos((prev) => {
+              const next = { ...prev };
+              for (const id of Object.keys(batch)) delete next[id];
+              return next;
+            });
+          }
         }}
         onSelectionChange={handleSelectionChange}
         onNodeClick={handleNodeClick}

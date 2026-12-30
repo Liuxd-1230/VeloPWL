@@ -24,7 +24,7 @@ function loadExamples(): Array<{ id: string; circuit: CircuitIR }> {
 function assertClean(label: string, circuit: CircuitIR) {
   const report = lintCircuitSchematic(circuit, label);
   const hard = report.issues.filter((i) =>
-    ["overlap", "wire-through-body", "off-grid-node", "off-grid-pin", "off-grid-wire", "non-ortho", "missing-endpoint"].includes(
+    ["overlap", "wire-through-body", "off-grid-node", "off-grid-pin", "off-grid-wire", "non-ortho", "missing-endpoint", "handle-type"].includes(
       i.code
     )
   );
@@ -43,8 +43,11 @@ describe("schematic lint gate", () => {
   });
 
   for (const ex of examples) {
-    it(`clean layout: ${ex.id}`, () => {
+    it(`clean saved layout: ${ex.id}`, () => {
       assertClean(ex.id, ex.circuit);
+    });
+    it(`clean auto layout: ${ex.id}`, () => {
+      assertClean(`${ex.id}-auto`, { ...ex.circuit, layout: undefined });
     });
   }
 
@@ -63,7 +66,7 @@ describe("schematic lint gate", () => {
     const bpEdges = graph.edges.filter((e) => e.source === bp!.id || e.target === bp!.id);
     assert.ok(bpEdges.length >= 2, "bode_probe num/den wires are present");
     assert.ok(
-      bpEdges.every((e) => e.targetHandle === "pin:num" || e.targetHandle === "pin:den" || e.sourceHandle === "pin:num" || e.sourceHandle === "pin:den" || e.source.startsWith("__junc_") || e.target.startsWith("__junc_")),
+      bpEdges.every((e) => String(e.targetHandle ?? "").startsWith("pin:num") || String(e.targetHandle ?? "").startsWith("pin:den") || e.source.startsWith("__junc_") || e.target.startsWith("__junc_")),
       "bode_probe uses mapped num/den handles"
     );
     const inj = graph.edges.filter((e) => e.data?.netName === "vfb_inj" || String(e.id).includes("vfb_inj"));

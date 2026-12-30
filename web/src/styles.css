@@ -1991,6 +1991,13 @@ dialog.modal-dialog::backdrop {
   position: relative;
 }
 
+.doc-popover.is-portal,
+.more-menu.is-portal {
+  position: fixed;
+  right: auto;
+  z-index: 80;
+}
+
 .more-menu {
   position: absolute;
   top: calc(100% + 6px);

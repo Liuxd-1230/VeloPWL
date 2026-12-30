@@ -860,6 +860,9 @@ export function buildCircuitGraph(
   const edges: Edge<CircuitEdgeData>[] = [];
   const edgeKeys = new Set<string>();
   const addEdge = (edge: Edge<CircuitEdgeData>) => {
+    if (edge.targetHandle && !String(edge.targetHandle).endsWith("-tgt")) {
+      edge.targetHandle = `${edge.targetHandle}-tgt`;
+    }
     const k = `${edge.source}:${edge.sourceHandle ?? ""}->${edge.target}:${edge.targetHandle ?? ""}:${edge.data?.netName ?? ""}`;
     if (edgeKeys.has(k)) return;
     edgeKeys.add(k);
@@ -1054,22 +1057,18 @@ export function buildCircuitGraph(
       continue;
     }
 
-    const powerMembers = sorted.filter(
-      (m) => m.isGroup || !isControlElement(m.el) || m.el.kind === "ac_source"
-    );
-    const railMembers = powerMembers.length > 0 ? powerMembers : sorted;
-    const horizPinYs = railMembers
-      .filter((m) => !m.isVert)
-      .map((m) => snapToGrid(committedPosOf(m.nodeId).y + HORIZ_CENTER_OFFSET));
-    const vertPinYs = railMembers.filter((m) => m.isVert).map((m) => snapToGrid(committedPosOf(m.nodeId).y));
+    const controlOnly = sorted.every((m) => isControlElement(m.el) && m.el.kind !== "ac_source");
+    const shuntYs = sorted
+      .filter((m) => m.isVert)
+      .map((m) => snapToGrid(committedPosOf(m.nodeId).y));
+    // Anchor the rail to this net's shunt pins (or the canonical power/control rail).
+    // Never follow a dragged/committed series part such as L1, or the bus slices through R1.
     const railY =
-      horizPinYs.length > 0
-        ? horizPinYs.slice().sort((a, b) => a - b)[Math.floor(horizPinYs.length / 2)]
-        : vertPinYs.length > 0
-          ? vertPinYs.slice().sort((a, b) => a - b)[Math.floor(vertPinYs.length / 2)]
-          : sorted.every((m) => isControlElement(m.el))
-            ? CTRL_Y
-            : RAIL_Y;
+      shuntYs.length > 0
+        ? shuntYs.slice().sort((a, b) => a - b)[0]
+        : controlOnly
+          ? CTRL_Y
+          : RAIL_Y;
     const isNetProbed = probedExprs.has(`v(${netName})`);
     const isBodeNode = showAcMarkers && acVisual?.outputNode === netName;
 
@@ -1363,28 +1362,60 @@ export function pinWorldPos(
   if (node.type === "junction") {
     const cx = x + JUNC_SIZE / 2;
     const cy = y + JUNC_SIZE / 2;
-    if (handle === "left") return { x: cx, y: cy, side: "left" };
-    if (handle === "right") return { x: cx, y: cy, side: "right" };
-    if (handle === "top") return { x: cx, y: cy, side: "top" };
+    const side = String(handle ?? "bottom").replace(/-tgt$/, "");
+    handle = side;
+    if (side === "left") return { x: cx, y: cy, side: "left" };
+    if (side === "right") return { x: cx, y: cy, side: "right" };
+    if (side === "top") return { x: cx, y: cy, side: "top" };
     return { x: cx, y: cy, side: "bottom" };
   }
   const data = node.data as CircuitNodeData;
+  handle = String(handle ?? "").replace(/-tgt$/, "") || handle;
   if (data.isVerticalGnd) {
     if (handle?.includes("control")) return { x, y: y + 32, side: "left" };
     return { x: x + VERT_CENTER_X, y, side: "top" };
   }
-  if (handle === "pin:n" || handle === "pin:cathode" || handle === "pin:out" || handle === "pin:den" || handle === "pin:out_hi") {
-    return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET, side: "right" };
+  if (handle === "pin:p1" || handle === "pin:p2") {
+    const side = handle === "pin:p1" ? "left" : "right";
+    return { x: side === "left" ? x : x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET - 8, side };
+  }
+  if (handle === "pin:n1" || handle === "pin:n2") {
+    const side = handle === "pin:n1" ? "left" : "right";
+    return { x: side === "left" ? x : x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET + 8, side };
+  }
+  if (
+    handle === "pin:n" ||
+    handle === "pin:cathode" ||
+    handle === "pin:out" ||
+    handle === "pin:den" ||
+    handle === "pin:out_hi" ||
+    handle === "pin:out_bar"
+  ) {
+    const dy = handle === "pin:out_hi" || handle === "pin:out_bar" ? -8 : handle === "pin:den" ? 0 : 0;
+    return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET + dy, side: "right" };
+  }
+  if (handle === "pin:out_lo") {
+    return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET + 8, side: "right" };
   }
   if (handle === "pin:control.signal") {
     return { x: x + HORIZ_W / 2, y: y + HORIZ_H, side: "bottom" };
   }
-  if (handle?.startsWith("pin:ins:") || handle === "pin:inp" || handle === "pin:vref" || handle === "pin:in" || handle === "pin:set" || handle === "pin:num" || handle === "pin:p" || handle === "pin:anode") {
-    const idx = handle.startsWith("pin:ins:") ? Number(handle.slice(8)) || 0 : 0;
-    const dy = handle.startsWith("pin:ins:") ? (idx === 0 ? -8 : 8) : 0;
+  if (
+    handle?.startsWith("pin:ins:") ||
+    handle === "pin:inp" ||
+    handle === "pin:vref" ||
+    handle === "pin:in" ||
+    handle === "pin:set" ||
+    handle === "pin:num" ||
+    handle === "pin:p" ||
+    handle === "pin:anode"
+  ) {
+    const idx = handle?.startsWith("pin:ins:") ? Number(handle.slice(8)) || 0 : 0;
+    const twoPinLeft = handle === "pin:inp" || handle === "pin:vref" || handle === "pin:set";
+    const dy = handle?.startsWith("pin:ins:") ? (idx === 0 ? -8 : 8) : twoPinLeft ? -8 : 0;
     return { x, y: y + HORIZ_CENTER_OFFSET + dy, side: "left" };
   }
-  if (handle === "pin:inn" || handle === "pin:vfb" || handle === "pin:reset" || handle === "pin:out_lo") {
+  if (handle === "pin:inn" || handle === "pin:vfb" || handle === "pin:reset") {
     return { x, y: y + HORIZ_CENTER_OFFSET + 8, side: "left" };
   }
   return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET, side: "right" };

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Bot,
   Braces,
@@ -59,6 +60,8 @@ import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WaveformDock } from "./components/WaveformDock";
 import { exportSchematicSvg } from "./lib/exportSvg";
+import { nextDirtyFlag } from "./lib/dirtyState";
+import { placeTopbarMenu } from "./lib/topbarMenu";
 import {
   deleteProject,
   fetchProjects,
@@ -259,7 +262,13 @@ export default function App() {
   const [busyTransient, setBusyTransient] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const dirtyRef = useRef(false);
+  const acOptsRef = useRef(acOpts);
+  acOptsRef.current = acOpts;
   const AUTOSAVE_KEY = "velopwl.autosave.circuit";
+  const docMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [docMenuPos, setDocMenuPos] = useState({ top: 0, left: 0 });
+  const [moreMenuPos, setMoreMenuPos] = useState({ top: 0, left: 0 });
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
 
   const [liveWs, setLiveWs] = useState(true);
@@ -387,7 +396,13 @@ export default function App() {
         setDiagnostics(res.pop.diagnostics ?? []);
         setErr(null);
       },
-      (msg) => setErr(msg),
+      (msg) => {
+        setPop(null);
+        setAc(null);
+        setStability(null);
+        setTransient(null);
+        setErr(msg);
+      },
       (syncEv) => {
         if (syncEv.circuit) {
           const cir = syncEv.circuit;
@@ -560,7 +575,7 @@ export default function App() {
               const trDef = defaultTracesFor(saved.circuit);
               setTraces(trDef.traces);
               setPaneCount(trDef.paneCount);
-              void runFullRest(saved.circuit, saved.overrides ?? {}, acOpts, collectExtraProbes(trDef.traces));
+              void runFullRest(saved.circuit, saved.overrides ?? {}, acOptsRef.current, collectExtraProbes(trDef.traces));
               return;
             }
           }
@@ -596,11 +611,14 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [runFullRest, isPopoutScope, applyScopeSnapshot, acOpts]);
+  }, [runFullRest, isPopoutScope, applyScopeSnapshot]);
 
+  const hydratedRef = useRef(false);
   useEffect(() => {
     if (!circuit) return;
-    dirtyRef.current = true;
+    const next = nextDirtyFlag(hydratedRef.current, true);
+    hydratedRef.current = next.hydrated;
+    dirtyRef.current = next.dirty;
     try {
       localStorage.setItem(
         AUTOSAVE_KEY,
@@ -610,6 +628,17 @@ export default function App() {
       // quota failures must not look like a successful save
     }
   }, [circuit, overrides, exId]);
+
+  useLayoutEffect(() => {
+    if (showDocMenu && docMenuBtnRef.current) {
+      const r = docMenuBtnRef.current.getBoundingClientRect();
+      setDocMenuPos(placeTopbarMenu(r, { width: window.innerWidth, height: window.innerHeight }, "left", 296));
+    }
+    if (showMoreMenu && moreMenuBtnRef.current) {
+      const r = moreMenuBtnRef.current.getBoundingClientRect();
+      setMoreMenuPos(placeTopbarMenu(r, { width: window.innerWidth, height: window.innerHeight }, "right", 184));
+    }
+  }, [showDocMenu, showMoreMenu]);
 
   useEffect(() => {
     const onBeforeUnload = (ev: BeforeUnloadEvent) => {
@@ -1640,6 +1669,7 @@ export default function App() {
         {/* Sculpted Document Switcher: My Projects first + Built-in Defaults tucked inside collapsible "默认" folder */}
         <div className="doc-menu-wrap">
           <button
+            ref={docMenuBtnRef}
             type="button"
             className={`doc-pill ${showDocMenu ? "active" : ""}`}
             onClick={() => setShowDocMenu((v) => !v)}
@@ -1654,8 +1684,13 @@ export default function App() {
             <ChevronDown size={12} className="muted" />
           </button>
 
-          {showDocMenu && (
-            <div className="doc-popover" onMouseLeave={() => setShowDocMenu(false)}>
+          {showDocMenu &&
+            createPortal(
+            <div
+              className="doc-popover is-portal"
+              style={{ top: docMenuPos.top, left: docMenuPos.left }}
+              onMouseLeave={() => setShowDocMenu(false)}
+            >
               <div className="doc-pop-head">
                 <span className="doc-pop-title">原理图</span>
                 <div style={{ display: "flex", gap: 4 }}>
@@ -1798,7 +1833,8 @@ export default function App() {
               >
                 <Trash2 size={12} /> 清空当前画布
               </button>
-            </div>
+            </div>,
+            document.body
           )}
         </div>
 
@@ -2019,6 +2055,7 @@ export default function App() {
 
           <div className="more-menu-wrap">
             <button
+              ref={moreMenuBtnRef}
               type="button"
               className={`icon-btn ${showMoreMenu ? "active" : ""}`}
               onClick={() => setShowMoreMenu((v) => !v)}
@@ -2027,8 +2064,13 @@ export default function App() {
             >
               <MoreHorizontal size={15} />
             </button>
-            {showMoreMenu && (
-              <div className="more-menu" onMouseLeave={() => setShowMoreMenu(false)}>
+            {showMoreMenu &&
+              createPortal(
+              <div
+                className="more-menu is-portal"
+                style={{ top: moreMenuPos.top, left: moreMenuPos.left }}
+                onMouseLeave={() => setShowMoreMenu(false)}
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -2161,7 +2203,8 @@ export default function App() {
                     上次求解 {lastLatencyMs.toFixed(1)} ms
                   </div>
                 )}
-              </div>
+              </div>,
+              document.body
             )}
           </div>
         </div>

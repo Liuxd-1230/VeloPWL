@@ -38,6 +38,7 @@ import {
   recoverPlantPoints,
   type CompDesignState,
 } from "../lib/compensator";
+import { acPhaseHeaderSummary } from "../lib/acPhaseSummary";
 import { computeFftSpectrum } from "../lib/fft";
 import { formatFreq, formatSI, formatTime, parseSIInput } from "../lib/format";
 import { evalMathExpression, inferExprUnit } from "../lib/mathExpr";
@@ -1611,10 +1612,7 @@ export function WaveformDock({
                   <div className="pane-bar">
                     <span className="pane-id">相频 ∠G(jω) (°)</span>
                     <span className="pane-traces numeric">
-                      {ac?.fcHz ? `fc=${formatFreq(ac.fcHz)}` : ""}
-                      {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
-                        ? ` · PM=${ac.phaseMarginDeg.toFixed(1)}°`
-                        : ""}
+                      {acPhaseHeaderSummary(acModeNow, ac)}
                       {compDesignerOpen ? " · 实线=当前 / 虚线=补偿预测" : ""}
                     </span>
                   </div>
