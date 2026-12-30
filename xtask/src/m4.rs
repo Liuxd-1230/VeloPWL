@@ -273,7 +273,7 @@ pub fn gate_m4() -> Result<(), String> {
     wait_ready(port)?;
     let health = http(port, "GET", "/api/health", None)?;
     let hj = jbody(&health)?;
-    if hj["status"] != "ok" || hj["version"] != "0.1.0" {
+    if hj["status"] != "ok" || hj["version"] != env!("CARGO_PKG_VERSION") {
         return Err("health".into());
     }
     let ex = http(port, "GET", "/api/examples", None)?;

@@ -203,3 +203,37 @@ export const apiExportNetlist = (
     "/api/export/netlist",
     { circuit, format, overrides }
   );
+
+export interface RemoteUpdateInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  repo: string;
+  releaseUrl: string;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+  sha256: string | null;
+  canSelfUpdate: boolean;
+  installDir: string;
+  message: string | null;
+}
+
+export const apiCheckUpdate = async (): Promise<RemoteUpdateInfo> => {
+  const res = await fetch("/api/update/check");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as RemoteUpdateInfo;
+};
+
+export const apiApplyUpdate = () =>
+  post<{
+    status: string;
+    fromVersion: string;
+    toVersion: string | null;
+    extractedFiles: number;
+    sha256: string;
+    sha256Verified: boolean;
+    message: string;
+  }>("/api/update/apply", {});

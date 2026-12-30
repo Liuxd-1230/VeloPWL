@@ -2,6 +2,7 @@
 
 pub mod llm;
 pub mod stability_svc;
+pub mod updater;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Json as ExtractJson, State};
@@ -197,12 +198,30 @@ fn pop_response(net: &Netlist, p: &PopResult, include_one: bool) -> Value {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"status": "ok", "version": "0.1.0"}))
+    Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
+}
+
+fn dir_has_examples(dir: &std::path::Path) -> bool {
+    dir.join("m1_buck_12v5v_ccm.circuit.json").is_file()
 }
 
 fn examples_dir() -> PathBuf {
     if let Ok(d) = std::env::var("VELOPWL_EXAMPLES_DIR") {
         return PathBuf::from(d);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("examples");
+            if dir_has_examples(&bundled) {
+                return bundled;
+            }
+            if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
+                let dev_examples = repo_root.join("examples");
+                if dir_has_examples(&dev_examples) {
+                    return dev_examples;
+                }
+            }
+        }
     }
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
@@ -1365,6 +1384,8 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/export/netlist", post(api_export_netlist))
         .route("/api/llm/status", get(llm::api_llm_status))
         .route("/api/llm/chat", post(llm::api_llm_chat))
+        .route("/api/update/check", get(updater::api_update_check))
+        .route("/api/update/apply", post(updater::api_update_apply))
         .route("/api/canvas", get(api_canvas_get))
         .route("/api/canvas/sync", post(api_canvas_sync))
         .route("/api/canvas/tool", post(api_canvas_tool))

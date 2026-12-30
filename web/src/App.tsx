@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Braces,
+  CloudDownload,
   Crosshair,
   Download,
   FileCode2,
@@ -27,12 +28,14 @@ import {
 import {
   apiAc,
   apiCanvasSync,
+  apiCheckUpdate,
   apiExportNetlist,
   apiPop,
   apiStability,
   apiTransient,
   apiValidate,
   getExamples,
+  type RemoteUpdateInfo,
 } from "./api";
 import { AgentPanel } from "./components/AgentPanel";
 import { ComponentPalette } from "./components/ComponentPalette";
@@ -43,6 +46,7 @@ import { JsonEditorDialog } from "./components/JsonEditorDialog";
 import { ModalDialog } from "./components/ModalDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
 import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { WaveformDock } from "./components/WaveformDock";
 import { exportSchematicSvg } from "./lib/exportSvg";
 import { deleteLocalProject, listLocalProjects, saveLocalProject, type SavedProject } from "./lib/projects";
@@ -238,6 +242,8 @@ export default function App() {
   const [showImport, setShowImport] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showUpdate, setShowUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<RemoteUpdateInfo | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [compDesignerOpen, setCompDesignerOpen] = useState(false);
@@ -248,6 +254,21 @@ export default function App() {
   const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
   const [newName, setNewName] = useState("my-converter");
   const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
+
+  // Quiet background check for remote GitHub Releases updates
+  useEffect(() => {
+    let active = true;
+    apiCheckUpdate()
+      .then((info) => {
+        if (active) setUpdateInfo(info);
+      })
+      .catch(() => {
+        // Offline / rate-limited: ignore silently on startup
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Theme lifecycle
   useEffect(() => {
@@ -1277,6 +1298,17 @@ export default function App() {
         </div>
 
         <div className="btn-group">
+          {updateInfo?.updateAvailable && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => setShowUpdate(true)}
+              title={`发现远端新版本 v${updateInfo.latestVersion}，点击查看更新日志并一键升级`}
+            >
+              <CloudDownload size={13} /> 升级 v{updateInfo.latestVersion}
+            </button>
+          )}
+
           <button
             type="button"
             className="btn"
@@ -1439,6 +1471,15 @@ export default function App() {
                   }}
                 >
                   <Settings2 size={13} /> 显示设置
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowUpdate(true);
+                  }}
+                >
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.2.0"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -1842,6 +1883,13 @@ export default function App() {
           </label>
         </div>
       </ModalDialog>
+
+      <UpdateDialog
+        open={showUpdate}
+        onClose={() => setShowUpdate(false)}
+        initialInfo={updateInfo}
+        onInfoUpdated={setUpdateInfo}
+      />
     </div>
   );
 }

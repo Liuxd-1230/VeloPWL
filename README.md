@@ -94,7 +94,14 @@ Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
 
 ## Quick Start
 
-### 1. Build & Launch the Web Workbench (One-Command Single Process)
+### 0. Windows Release Installer & Remote Auto-Update (Recommended)
+
+Download **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`** from [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases):
+- Installs cleanly per-user into `%LOCALAPPDATA%\VeloPWL` (no admin/UAC required) with Start Menu & optional Desktop shortcuts and uninstaller.
+- **Built-in Remote OTA Auto-Update**: VeloPWL checks GitHub Releases automatically (`GET /api/update/check`) and lets you upgrade in one click (`POST /api/update/apply`) with **SHA-256 verification**, atomic file swap + rollback protection, and automatic server restart.
+- Build a release installer locally: `pwsh -File packaging/build-release.ps1` (produces `.exe` installer, portable `.zip`, `manifest.json`, and `SHA256SUMS.txt` under `dist-release/`).
+
+### 1. Build & Launch from Source (One-Command Single Process)
 
 ```powershell
 cargo build --release -p velopwl-server -p velopwl-mcp
