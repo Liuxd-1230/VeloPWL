@@ -77,7 +77,10 @@ export class SimWsClient {
 
   private getUrl(): string {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${window.location.host}/ws/sim`;
+    const meta = document.querySelector('meta[name="velopwl-token"]');
+    const token = meta?.getAttribute("content")?.trim();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    return `${proto}//${window.location.host}/ws/sim${qs}`;
   }
 
   private connect() {

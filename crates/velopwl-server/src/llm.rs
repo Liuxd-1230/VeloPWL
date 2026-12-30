@@ -68,7 +68,8 @@ pub struct LlmEnvStatus {
 struct KnownEnvSpec {
     env_var: &'static str,
     provider: &'static str,
-    url_hint: &'static str,
+    /// DNS suffixes that may receive this provider's auto-detected key.
+    host_suffixes: &'static [&'static str],
     default_base_url: &'static str,
     default_model: &'static str,
 }
@@ -77,140 +78,140 @@ const KNOWN_ENVS: &[KnownEnvSpec] = &[
     KnownEnvSpec {
         env_var: "VELOPWL_LLM_API_KEY",
         provider: "VeloPWL Env",
-        url_hint: "",
+        host_suffixes: &[],
         default_base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
     },
     KnownEnvSpec {
         env_var: "DEEPSEEK_API_KEY",
         provider: "DeepSeek",
-        url_hint: "deepseek",
+        host_suffixes: &["deepseek.com"],
         default_base_url: "https://api.deepseek.com/v1",
         default_model: "deepseek-chat",
     },
     KnownEnvSpec {
         env_var: "OPENAI_API_KEY",
         provider: "OpenAI",
-        url_hint: "openai.com",
+        host_suffixes: &["openai.com"],
         default_base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
     },
     KnownEnvSpec {
         env_var: "GEMINI_API_KEY",
         provider: "Gemini",
-        url_hint: "generativelanguage.googleapis.com",
+        host_suffixes: &["generativelanguage.googleapis.com"],
         default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         default_model: "gemini-2.5-flash",
     },
     KnownEnvSpec {
         env_var: "GOOGLE_API_KEY",
         provider: "Google Gemini",
-        url_hint: "generativelanguage.googleapis.com",
+        host_suffixes: &["generativelanguage.googleapis.com"],
         default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         default_model: "gemini-2.5-flash",
     },
     KnownEnvSpec {
         env_var: "OPENROUTER_API_KEY",
         provider: "OpenRouter",
-        url_hint: "openrouter.ai",
+        host_suffixes: &["openrouter.ai"],
         default_base_url: "https://openrouter.ai/api/v1",
         default_model: "openai/gpt-4o-mini",
     },
     KnownEnvSpec {
         env_var: "ANTHROPIC_API_KEY",
         provider: "Anthropic",
-        url_hint: "anthropic",
+        host_suffixes: &["anthropic.com"],
         default_base_url: "https://api.anthropic.com/v1",
         default_model: "claude-sonnet-4-5",
     },
     KnownEnvSpec {
         env_var: "DASHSCOPE_API_KEY",
         provider: "DashScope (Qwen)",
-        url_hint: "dashscope.aliyuncs.com",
+        host_suffixes: &["dashscope.aliyuncs.com"],
         default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         default_model: "qwen-plus",
     },
     KnownEnvSpec {
         env_var: "QWEN_API_KEY",
         provider: "Qwen",
-        url_hint: "dashscope.aliyuncs.com",
+        host_suffixes: &["dashscope.aliyuncs.com"],
         default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         default_model: "qwen-plus",
     },
     KnownEnvSpec {
         env_var: "MOONSHOT_API_KEY",
         provider: "Moonshot (Kimi)",
-        url_hint: "moonshot.cn",
+        host_suffixes: &["moonshot.cn"],
         default_base_url: "https://api.moonshot.cn/v1",
         default_model: "moonshot-v1-8k",
     },
     KnownEnvSpec {
         env_var: "KIMI_API_KEY",
         provider: "Kimi",
-        url_hint: "moonshot.cn",
+        host_suffixes: &["moonshot.cn"],
         default_base_url: "https://api.moonshot.cn/v1",
         default_model: "moonshot-v1-8k",
     },
     KnownEnvSpec {
         env_var: "ZHIPU_API_KEY",
         provider: "Zhipu (GLM)",
-        url_hint: "bigmodel.cn",
+        host_suffixes: &["bigmodel.cn"],
         default_base_url: "https://open.bigmodel.cn/api/paas/v4",
         default_model: "glm-4-flash",
     },
     KnownEnvSpec {
         env_var: "GLM_API_KEY",
         provider: "GLM",
-        url_hint: "bigmodel.cn",
+        host_suffixes: &["bigmodel.cn"],
         default_base_url: "https://open.bigmodel.cn/api/paas/v4",
         default_model: "glm-4-flash",
     },
     KnownEnvSpec {
         env_var: "SILICONFLOW_API_KEY",
         provider: "SiliconFlow",
-        url_hint: "siliconflow",
+        host_suffixes: &["siliconflow.cn", "siliconflow.com"],
         default_base_url: "https://api.siliconflow.cn/v1",
         default_model: "Qwen/Qwen2.5-72B-Instruct",
     },
     KnownEnvSpec {
         env_var: "ARK_API_KEY",
         provider: "Volcengine Ark",
-        url_hint: "volces.com",
+        host_suffixes: &["volces.com"],
         default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
         default_model: "doubao-1-5-pro-32k",
     },
     KnownEnvSpec {
         env_var: "GROQ_API_KEY",
         provider: "Groq",
-        url_hint: "groq.com",
+        host_suffixes: &["groq.com"],
         default_base_url: "https://api.groq.com/openai/v1",
         default_model: "llama-3.3-70b-versatile",
     },
     KnownEnvSpec {
         env_var: "XAI_API_KEY",
         provider: "xAI (Grok)",
-        url_hint: "x.ai",
+        host_suffixes: &["x.ai"],
         default_base_url: "https://api.x.ai/v1",
         default_model: "grok-2-latest",
     },
     KnownEnvSpec {
         env_var: "MINIMAX_API_KEY",
         provider: "MiniMax",
-        url_hint: "minimax",
+        host_suffixes: &["minimax.chat", "minimaxi.com"],
         default_base_url: "https://api.minimax.chat/v1",
         default_model: "MiniMax-Text-01",
     },
     KnownEnvSpec {
         env_var: "NVIDIA_API_KEY",
         provider: "NVIDIA NIM",
-        url_hint: "nvidia.com",
+        host_suffixes: &["nvidia.com"],
         default_base_url: "https://integrate.api.nvidia.com/v1",
         default_model: "meta/llama-3.1-70b-instruct",
     },
     KnownEnvSpec {
         env_var: "LLM_API_KEY",
         provider: "Custom LLM Env",
-        url_hint: "",
+        host_suffixes: &[],
         default_base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
     },
@@ -263,7 +264,58 @@ fn read_all_env_vars() -> std::collections::BTreeMap<String, String> {
     map
 }
 
-fn lookup_env_var(name: &str) -> Option<String> {
+pub fn is_allowed_llm_env_var(name: &str) -> bool {
+    KNOWN_ENVS
+        .iter()
+        .any(|spec| spec.env_var.eq_ignore_ascii_case(name.trim()))
+}
+
+fn parse_http_url(raw: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .filter(|u| u.scheme() == "http" || u.scheme() == "https")
+}
+
+fn url_host(raw: &str) -> Option<String> {
+    parse_http_url(raw).and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
+    host == suffix || host.ends_with(&format!(".{suffix}"))
+}
+
+fn is_loopback_llm_host(host: &str) -> bool {
+    crate::auth::is_loopback_host(host)
+}
+
+fn custom_llm_hosts() -> Vec<String> {
+    let mut hosts = Vec::new();
+    for key in ["VELOPWL_LLM_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
+        if let Some(val) = lookup_env_var_unchecked(key) {
+            if let Some(h) = url_host(&val) {
+                hosts.push(h);
+            }
+        }
+    }
+    hosts
+}
+
+fn host_allowed_for_spec(host: &str, spec: &KnownEnvSpec) -> bool {
+    if spec.host_suffixes.iter().any(|s| host_matches_suffix(host, s)) {
+        return true;
+    }
+    if spec.host_suffixes.is_empty() {
+        if host_matches_suffix(host, "openai.com") {
+            return true;
+        }
+        return custom_llm_hosts().iter().any(|h| h == host);
+    }
+    false
+}
+
+fn lookup_env_var_unchecked(name: &str) -> Option<String> {
     if let Ok(val) = std::env::var(name) {
         let t = val.trim();
         if !t.is_empty() {
@@ -274,6 +326,13 @@ fn lookup_env_var(name: &str) -> Option<String> {
     all.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.clone())
+}
+
+fn lookup_env_var(name: &str) -> Option<String> {
+    if !is_allowed_llm_env_var(name) {
+        return None;
+    }
+    lookup_env_var_unchecked(name)
 }
 
 fn resolve_mcp_exe_path() -> String {
@@ -341,7 +400,11 @@ pub fn to_public_saved(cfg: &SavedLlmConfig) -> PublicSavedLlmConfig {
     PublicSavedLlmConfig {
         base_url: cfg.base_url.clone(),
         model: cfg.model.clone(),
-        api_key_display: if is_env { trimmed.to_string() } else { String::new() },
+        api_key_display: if is_env {
+            trimmed.to_string()
+        } else {
+            String::new()
+        },
         is_env_ref: is_env,
         has_saved_key: has_saved,
         key_preview,
@@ -382,7 +445,10 @@ pub fn detect_env_providers() -> LlmEnvStatus {
     for spec in KNOWN_ENVS {
         if let Some((actual_name, val)) = get_ci(spec.env_var) {
             seen_upper.insert(actual_name.to_ascii_uppercase());
-            let base_url = if matches!(spec.env_var, "VELOPWL_LLM_API_KEY" | "LLM_API_KEY" | "OPENAI_API_KEY") {
+            let base_url = if matches!(
+                spec.env_var,
+                "VELOPWL_LLM_API_KEY" | "LLM_API_KEY" | "OPENAI_API_KEY"
+            ) {
                 custom_url
                     .clone()
                     .unwrap_or_else(|| spec.default_base_url.to_string())
@@ -404,34 +470,6 @@ pub fn detect_env_providers() -> LlmEnvStatus {
                 key_preview: mask_key(&val),
             });
         }
-    }
-
-    // Also auto-discover any other custom `*_API_KEY` env var (e.g. ONEAPI_API_KEY, NEWAPI_API_KEY, CUSTOM_LLM_API_KEY)
-    let non_llm_prefixes = [
-        "AWS_", "AZURE_", "GCP_", "GITHUB_", "GH_", "GITLAB_", "NPM_", "CARGO_", "DOCKER_",
-        "SENTRY_", "DATADOG_", "STRIPE_", "TWILIO_", "SENDGRID_", "SLACK_", "DISCORD_",
-        "TELEGRAM_", "FIREBASE_", "SUPABASE_", "VERCEL_", "CLOUDFLARE_", "MAPBOX_", "AMAP_",
-    ];
-    for (k, v) in &env_map {
-        let up = k.to_ascii_uppercase();
-        if !up.ends_with("_API_KEY") || seen_upper.contains(&up) {
-            continue;
-        }
-        if non_llm_prefixes.iter().any(|p| up.starts_with(p)) {
-            continue;
-        }
-        seen_upper.insert(up);
-        detected.push(DetectedProvider {
-            env_var: k.clone(),
-            provider: format!("Env ({k})"),
-            base_url: custom_url
-                .clone()
-                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
-            model: custom_model
-                .clone()
-                .unwrap_or_else(|| "gpt-4o-mini".to_string()),
-            key_preview: mask_key(v),
-        });
     }
 
     let default = detected.first().cloned();
@@ -467,27 +505,39 @@ pub fn extract_env_var_ref(raw: &str) -> Option<&str> {
     None
 }
 
+fn resolve_allowed_env_ref(var_name: &str) -> Result<(Option<String>, Option<String>), String> {
+    if !is_allowed_llm_env_var(var_name) {
+        return Err(format!(
+            "环境变量 {var_name} 不在允许的 LLM API Key 名单中，已拒绝读取"
+        ));
+    }
+    let val = lookup_env_var(var_name).ok_or_else(|| {
+        format!("环境变量 {var_name} 未设置或为空，请检查系统/用户环境变量后点击「刷新环境变量」")
+    })?;
+    Ok((Some(val), Some(format!("env:{var_name}"))))
+}
+
 /// Resolve the effective API key from:
-/// 1) `$ENV_VAR` / `${ENV_VAR}` / `env:ENV_VAR` syntax -> reads process + live Windows Registry env
-/// 2) Bare `ALL_CAPS_ENV_VAR` name if it exists in process/Registry env (e.g. user typed `DEEPSEEK_API_KEY` without `$`)
+/// 1) `$ENV_VAR` / `${ENV_VAR}` / `env:ENV_VAR` syntax, limited to the known LLM key allowlist
+/// 2) Bare allowlisted env var name if it exists on the host
 /// 3) Explicit non-empty literal key
-/// 4) Backend saved config key (`~/.velopwl/agent_config.json`) when matching `base_url`
-/// 5) Auto-matched OS env var by `base_url` (or `VELOPWL_LLM_API_KEY` / first detected)
-/// 6) Empty key allowed for local Ollama (`127.0.0.1` / `localhost`)
+/// 4) Backend saved config key when the request host matches the saved host
+/// 5) Auto-matched OS env var whose provider host suffixes match `base_url`
+/// 6) Empty key allowed for local loopback endpoints
 pub fn resolve_api_key(
     raw_key: Option<&str>,
     base_url: &str,
 ) -> Result<(Option<String>, Option<String>), String> {
     let key_str = raw_key.unwrap_or("").trim();
     if let Some(var_name) = extract_env_var_ref(key_str) {
-        let val = lookup_env_var(var_name)
-            .ok_or_else(|| format!("环境变量 {var_name} 未设置或为空，请检查系统/用户环境变量后点击「刷新环境变量」"))?;
-        return Ok((Some(val), Some(format!("env:{var_name}"))));
+        return resolve_allowed_env_ref(var_name);
     }
     if !key_str.is_empty() {
-        // Also recognize bare uppercase env var names like `DEEPSEEK_API_KEY` if defined on the host
         if key_str.contains('_')
-            && key_str.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && key_str
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && is_allowed_llm_env_var(key_str)
         {
             if let Some(val) = lookup_env_var(key_str) {
                 return Ok((Some(val), Some(format!("env:{key_str}"))));
@@ -496,15 +546,17 @@ pub fn resolve_api_key(
         return Ok((Some(key_str.to_string()), Some("input".to_string())));
     }
 
-    // Check backend persisted config when URL matches (allows browser not to re-send saved literal secret)
+    let req_host = url_host(base_url);
+
     if let Some(saved) = load_saved_config() {
-        let saved_url = saved.base_url.trim().trim_end_matches('/');
-        let req_url = base_url.trim().trim_end_matches('/');
         let saved_key = saved.api_key.trim();
-        if !saved_key.is_empty() && (saved_url.is_empty() || saved_url.eq_ignore_ascii_case(req_url)) {
+        let saved_host = url_host(&saved.base_url);
+        if !saved_key.is_empty() && saved_host.is_some() && saved_host == req_host {
             if let Some(var_name) = extract_env_var_ref(saved_key) {
-                if let Some(val) = lookup_env_var(var_name) {
-                    return Ok((Some(val), Some(format!("env:{var_name}"))));
+                if is_allowed_llm_env_var(var_name) {
+                    if let Some(val) = lookup_env_var(var_name) {
+                        return Ok((Some(val), Some(format!("env:{var_name}"))));
+                    }
                 }
             } else {
                 return Ok((Some(saved_key.to_string()), Some("saved".to_string())));
@@ -512,37 +564,27 @@ pub fn resolve_api_key(
         }
     }
 
-    let lower_url = base_url.to_ascii_lowercase();
-    if lower_url.contains("localhost") || lower_url.contains("127.0.0.1") {
+    if req_host.as_deref().map(is_loopback_llm_host).unwrap_or(false) {
         return Ok((None, Some("local".to_string())));
     }
 
-    // Match by URL hint first (checking live Registry + process env)
-    for spec in KNOWN_ENVS {
-        if !spec.url_hint.is_empty() && lower_url.contains(spec.url_hint) {
-            if let Some(val) = lookup_env_var(spec.env_var) {
-                return Ok((Some(val), Some(format!("env:{}", spec.env_var))));
+    if let Some(host) = req_host.as_deref() {
+        for spec in KNOWN_ENVS {
+            if host_allowed_for_spec(host, spec) {
+                if let Some(val) = lookup_env_var(spec.env_var) {
+                    return Ok((Some(val), Some(format!("env:{}", spec.env_var))));
+                }
             }
-        }
-    }
-    // Fallback to any detected env provider (including custom *_API_KEY)
-    let status = detect_env_providers();
-    if let Some(first) = status.detected.first() {
-        if let Some(val) = lookup_env_var(&first.env_var) {
-            return Ok((Some(val), Some(format!("env:{}", first.env_var))));
         }
     }
 
     Err(
-        "未配置 API Key，也未在系统/用户环境变量中检测到 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / *_API_KEY 等变量。"
+        "未配置 API Key，也未在系统/用户环境变量中检测到与当前接口匹配的 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY 等变量。"
             .to_string(),
     )
 }
 
-pub fn resolve_effective_endpoint(
-    base_url: Option<&str>,
-    model: Option<&str>,
-) -> (String, String) {
+pub fn resolve_effective_endpoint(base_url: Option<&str>, model: Option<&str>) -> (String, String) {
     let saved = load_saved_config();
     let status = detect_env_providers();
     let url = base_url
@@ -641,7 +683,12 @@ pub async fn fetch_remote_models(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("http client init failed: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("http client init failed: {e}"),
+            )
+        })?;
 
     let t0 = Instant::now();
     let mut req = client.get(&endpoint).header("Accept", "application/json");
@@ -665,12 +712,8 @@ pub async fn fetch_remote_models(
             format!("获取模型失败 HTTP {}：{}", code.as_u16(), snippet),
         ));
     }
-    let parsed: Value = serde_json::from_str(&text).map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("模型列表 JSON 解析失败：{e}"),
-        )
-    })?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("模型列表 JSON 解析失败：{e}")))?;
     let models = parse_models_response(&parsed);
     Ok((models, elapsed_ms, auth_src))
 }
@@ -742,7 +785,11 @@ pub async fn api_llm_save_config(
         String::new()
     } else if req.api_key.trim().is_empty()
         && !existing.api_key.trim().is_empty()
-        && existing.base_url.trim().trim_end_matches('/').eq_ignore_ascii_case(req.base_url.trim().trim_end_matches('/'))
+        && existing
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(req.base_url.trim().trim_end_matches('/'))
     {
         // Keep previously persisted key when user saves other fields (model/thinking_level) without re-typing secret
         existing.api_key
@@ -774,6 +821,7 @@ pub async fn api_llm_save_config(
                 Json(json!({ "error": format!("创建配置目录失败：{e}") })),
             )
         })?;
+        crate::auth::restrict_dir_permissions(parent);
     }
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| {
         (
@@ -787,6 +835,7 @@ pub async fn api_llm_save_config(
             Json(json!({ "error": format!("写入配置文件失败：{e}") })),
         )
     })?;
+    crate::auth::restrict_file_permissions(&path);
 
     Ok(Json(json!({
         "ok": true,
@@ -815,11 +864,8 @@ pub async fn api_llm_models(
     })))
 }
 
-pub async fn api_llm_test(
-    Json(req): Json<LlmTestRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (base_url, model) =
-        resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
+pub async fn api_llm_test(Json(req): Json<LlmTestRequest>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (base_url, model) = resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
     let t_total = Instant::now();
 
     // Step 1: Try fetching /models (fast auth + model catalog check)
@@ -842,7 +888,10 @@ pub async fn api_llm_test(
     let do_ping = req.ping_chat.unwrap_or(true);
     if !do_ping {
         if let Some(err) = models_err {
-            return Err((StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err }))));
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err })),
+            ));
         }
         return Ok(Json(json!({
             "ok": true,
@@ -917,7 +966,11 @@ pub async fn api_llm_test(
     let reply_preview = parsed
         .pointer("/choices/0/message/content")
         .and_then(|x| x.as_str())
-        .or_else(|| parsed.pointer("/choices/0/message/reasoning_content").and_then(|x| x.as_str()))
+        .or_else(|| {
+            parsed
+                .pointer("/choices/0/message/reasoning_content")
+                .and_then(|x| x.as_str())
+        })
         .unwrap_or("OK")
         .trim()
         .chars()
@@ -938,11 +991,8 @@ pub async fn api_llm_test(
     })))
 }
 
-pub async fn api_llm_chat(
-    Json(req): Json<LlmChatRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (base_url, model) =
-        resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
+pub async fn api_llm_chat(Json(req): Json<LlmChatRequest>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (base_url, model) = resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
 
     let (resolved_key, _env_src) = resolve_api_key(req.api_key.as_deref(), &base_url)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
@@ -1032,32 +1082,51 @@ mod tests {
     fn resolves_dollar_env_var_and_masks_secret() {
         assert_eq!(mask_key("sk-1234567890abcdef"), "sk-1***cdef");
         assert_eq!(extract_env_var_ref("$OPENAI_API_KEY"), Some("OPENAI_API_KEY"));
-        assert_eq!(extract_env_var_ref("${DEEPSEEK_API_KEY}"), Some("DEEPSEEK_API_KEY"));
+        assert_eq!(
+            extract_env_var_ref("${DEEPSEEK_API_KEY}"),
+            Some("DEEPSEEK_API_KEY")
+        );
         assert_eq!(extract_env_var_ref("sk-literal"), None);
 
-        std::env::set_var("VELOPWL_TEST_DUMMY_KEY", "sk-test-secret-9999");
-        let (k, src) = resolve_api_key(Some("$VELOPWL_TEST_DUMMY_KEY"), "https://api.openai.com/v1")
+        std::env::set_var("VELOPWL_LLM_API_KEY", "sk-test-secret-9999");
+        let (k, src) = resolve_api_key(Some("$VELOPWL_LLM_API_KEY"), "https://api.openai.com/v1")
             .expect("should resolve $VAR");
         assert_eq!(k.as_deref(), Some("sk-test-secret-9999"));
-        assert_eq!(src.as_deref(), Some("env:VELOPWL_TEST_DUMMY_KEY"));
+        assert_eq!(src.as_deref(), Some("env:VELOPWL_LLM_API_KEY"));
 
-        // Also resolve bare uppercase env var name and `env:VAR` syntax
-        let (k2, src2) = resolve_api_key(Some("VELOPWL_TEST_DUMMY_KEY"), "https://api.openai.com/v1")
+        let (k2, src2) = resolve_api_key(Some("VELOPWL_LLM_API_KEY"), "https://api.openai.com/v1")
             .expect("should resolve bare ENV_VAR");
         assert_eq!(k2.as_deref(), Some("sk-test-secret-9999"));
-        assert_eq!(src2.as_deref(), Some("env:VELOPWL_TEST_DUMMY_KEY"));
+        assert_eq!(src2.as_deref(), Some("env:VELOPWL_LLM_API_KEY"));
 
-        let (k3, _) = resolve_api_key(Some("env:VELOPWL_TEST_DUMMY_KEY"), "https://api.openai.com/v1")
+        let (k3, _) = resolve_api_key(Some("env:VELOPWL_LLM_API_KEY"), "https://api.openai.com/v1")
             .expect("should resolve env:VAR");
         assert_eq!(k3.as_deref(), Some("sk-test-secret-9999"));
-        std::env::remove_var("VELOPWL_TEST_DUMMY_KEY");
+        std::env::remove_var("VELOPWL_LLM_API_KEY");
 
-        // Generic *_API_KEY auto-discovery
+        std::env::set_var("GITHUB_TOKEN", "ghp-should-not-leak");
+        let denied = resolve_api_key(Some("$GITHUB_TOKEN"), "https://evil.example/v1");
+        assert!(denied.is_err(), "arbitrary env refs must be rejected");
+        std::env::remove_var("GITHUB_TOKEN");
+
+        std::env::set_var("DEEPSEEK_API_KEY", "sk-deepseek-secret-0001");
+        let spoof = resolve_api_key(None, "https://evil.example/deepseek/v1");
+        assert!(
+            spoof.is_err()
+                || spoof.as_ref().ok().and_then(|(k, _)| k.as_deref()) != Some("sk-deepseek-secret-0001"),
+            "substring host match must not attach DeepSeek key"
+        );
+        let matched = resolve_api_key(None, "https://api.deepseek.com/v1").expect("deepseek host");
+        assert_eq!(matched.0.as_deref(), Some("sk-deepseek-secret-0001"));
+        std::env::remove_var("DEEPSEEK_API_KEY");
+
         std::env::set_var("MY_CUSTOM_GATEWAY_API_KEY", "sk-gateway-12345678");
         let st = detect_env_providers();
         assert!(
-            st.detected.iter().any(|d| d.env_var == "MY_CUSTOM_GATEWAY_API_KEY"),
-            "should auto-detect generic *_API_KEY"
+            !st.detected
+                .iter()
+                .any(|d| d.env_var == "MY_CUSTOM_GATEWAY_API_KEY"),
+            "generic *_API_KEY names must not be auto-detected"
         );
         std::env::remove_var("MY_CUSTOM_GATEWAY_API_KEY");
     }

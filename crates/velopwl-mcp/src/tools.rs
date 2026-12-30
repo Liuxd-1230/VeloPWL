@@ -66,8 +66,14 @@ fn try_forward_to_live_server(name: &str, args: &Value) -> Option<Result<Value, 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let body = serde_json::to_string(&json!({ "name": name, "arguments": args })).ok()?;
+    let token = local_api_token().unwrap_or_default();
+    let auth_header = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\nX-VeloPWL-Token: {token}\r\n")
+    };
     let req = format!(
-        "POST /api/canvas/tool HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/canvas/tool HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).ok()?;
@@ -123,6 +129,77 @@ fn stats_json(s: &velopwl_core::transient::SolveStats) -> Value {
 
 fn diag_json(d: &[velopwl_ir::Diagnostic]) -> Value {
     serde_json::to_value(d).unwrap_or_else(|_| json!([]))
+}
+
+fn local_api_token() -> Option<String> {
+    if let Ok(t) = std::env::var("VELOPWL_API_TOKEN") {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let path = if let Ok(p) = std::env::var("VELOPWL_API_TOKEN_PATH") {
+        let t = p.trim();
+        if !t.is_empty() {
+            std::path::PathBuf::from(t)
+        } else {
+            default_token_path()
+        }
+    } else {
+        default_token_path()
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_token_path() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    home.join(".velopwl").join("server.token")
+}
+
+fn allowed_import_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(c) = cwd.canonicalize() {
+            roots.push(c);
+        } else {
+            roots.push(cwd);
+        }
+    }
+    for key in ["VELOPWL_WORKSPACE", "VELOPWL_IMPORT_ROOT"] {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let p = std::path::PathBuf::from(t);
+            if let Ok(c) = p.canonicalize() {
+                roots.push(c);
+            } else {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+fn read_restricted_import_path(path: &str) -> Result<String, String> {
+    if std::env::var("VELOPWL_IMPORT_ALLOW_ABSOLUTE").ok().as_deref() == Some("1") {
+        return std::fs::read_to_string(path).map_err(|e| format!("cannot read path {path}: {e}"));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("cannot read path {path}: {e}"))?;
+    let allowed = allowed_import_roots();
+    if !allowed.iter().any(|root| canon.starts_with(root)) {
+        return Err(format!(
+            "import path is outside the allowed workspace directory: {path}"
+        ));
+    }
+    std::fs::read_to_string(&canon).map_err(|e| format!("cannot read path {path}: {e}"))
 }
 
 pub fn get_circuit(args: &Value) -> Result<CircuitIR, String> {
@@ -285,7 +362,11 @@ pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
     });
     let req_mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
     let chosen = if req_mode == "auto" {
-        if has_ctrl { "gvr" } else { "gvd" }
+        if has_ctrl {
+            "gvr"
+        } else {
+            "gvd"
+        }
     } else {
         req_mode
     };
@@ -413,7 +494,7 @@ pub fn import_model_tool(args: &Value) -> Result<Value, String> {
             let text = if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
                 t.to_string()
             } else if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
-                std::fs::read_to_string(p).map_err(|e| format!("cannot read path {p}: {e}"))?
+                read_restricted_import_path(p)?
             } else {
                 return Err("import mode needs text or path".into());
             };
@@ -535,7 +616,10 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
         }
         "new_schematic" => {
             let tpl = args.get("template").and_then(|x| x.as_str()).unwrap_or("blank");
-            let title = args.get("name").and_then(|x| x.as_str()).unwrap_or("mcp-schematic");
+            let title = args
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("mcp-schematic");
             let ir = velopwl_ir::edit::new_schematic(tpl, title);
             *local_canvas().lock().unwrap() = Some(ir.clone());
             Ok(json!({"ok": true, "name": title, "elements": ir.elements.len(), "nodes": ir.nodes}))
@@ -557,7 +641,10 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
         }
         "update_element" => {
             let mut ir = ensure_local_canvas();
-            let id = args.get("id").and_then(|x| x.as_str()).ok_or("missing argument: id")?;
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: id")?;
             let patch = args.get("patch").unwrap_or(args);
             let new_id = velopwl_ir::edit::update_element(&mut ir, id, patch)?;
             let diags = velopwl_ir::validate(&ir);
@@ -566,11 +653,16 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
         }
         "remove_element" => {
             let mut ir = ensure_local_canvas();
-            let id = args.get("id").and_then(|x| x.as_str()).ok_or("missing argument: id")?;
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: id")?;
             velopwl_ir::edit::remove_element(&mut ir, id)?;
             let diags = velopwl_ir::validate(&ir);
             *local_canvas().lock().unwrap() = Some(ir);
-            Ok(json!({"ok": true, "removed": id, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+            Ok(
+                json!({"ok": true, "removed": id, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}),
+            )
         }
         "connect_pins" => {
             let mut ir = ensure_local_canvas();
@@ -586,7 +678,10 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
                 .ok_or("missing argument: src_pin")?;
             let dst_id = args.get("dst_id").and_then(|x| x.as_str());
             let dst_pin = args.get("dst_pin").and_then(|x| x.as_str());
-            let net_name = args.get("net").or_else(|| args.get("net_name")).and_then(|x| x.as_str());
+            let net_name = args
+                .get("net")
+                .or_else(|| args.get("net_name"))
+                .and_then(|x| x.as_str());
             let net = velopwl_ir::edit::connect_pins(&mut ir, src_id, src_pin, dst_id, dst_pin, net_name)?;
             let diags = velopwl_ir::validate(&ir);
             *local_canvas().lock().unwrap() = Some(ir);
@@ -609,12 +704,21 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
             let detail = velopwl_ir::edit::add_port(&mut ir, el_id, net, weight)?;
             let diags = velopwl_ir::validate(&ir);
             *local_canvas().lock().unwrap() = Some(ir);
-            Ok(json!({"ok": true, "detail": detail, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+            Ok(
+                json!({"ok": true, "detail": detail, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}),
+            )
         }
         "set_parameter" => {
             let mut ir = ensure_local_canvas();
-            let param = args.get("param").or_else(|| args.get("name")).and_then(|x| x.as_str()).ok_or("missing argument: param")?;
-            let val = args.get("value").and_then(|x| x.as_f64()).ok_or("missing numeric argument: value")?;
+            let param = args
+                .get("param")
+                .or_else(|| args.get("name"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: param")?;
+            let val = args
+                .get("value")
+                .and_then(|x| x.as_f64())
+                .ok_or("missing numeric argument: value")?;
             velopwl_ir::edit::set_parameter(&mut ir, param, val)?;
             *local_canvas().lock().unwrap() = Some(ir);
             Ok(json!({"ok": true, "param": param, "value": val}))
@@ -631,12 +735,25 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
         }
         "transform_element" => {
             let mut ir = ensure_local_canvas();
-            let id = args.get("id").and_then(|x| x.as_str()).ok_or("missing argument: id")?;
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: id")?;
             let x = args.get("x").and_then(|v| v.as_f64());
             let y = args.get("y").and_then(|v| v.as_f64());
-            let rot = args.get("rot").or_else(|| args.get("rotation")).and_then(|v| v.as_i64()).map(|v| v as i32);
-            let flip_x = args.get("flip_x").or_else(|| args.get("flipX")).and_then(|v| v.as_bool());
-            let flip_y = args.get("flip_y").or_else(|| args.get("flipY")).and_then(|v| v.as_bool());
+            let rot = args
+                .get("rot")
+                .or_else(|| args.get("rotation"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            let flip_x = args
+                .get("flip_x")
+                .or_else(|| args.get("flipX"))
+                .and_then(|v| v.as_bool());
+            let flip_y = args
+                .get("flip_y")
+                .or_else(|| args.get("flipY"))
+                .and_then(|v| v.as_bool());
             let layout = velopwl_ir::edit::transform_element(&mut ir, id, x, y, rot, flip_x, flip_y)?;
             *local_canvas().lock().unwrap() = Some(ir);
             Ok(json!({"ok": true, "id": id, "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)}))
@@ -644,7 +761,10 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
         "manage_subcircuit" => {
             let mut ir = ensure_local_canvas();
             let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("group");
-            let gid = args.get("group_id").or_else(|| args.get("id")).and_then(|x| x.as_str());
+            let gid = args
+                .get("group_id")
+                .or_else(|| args.get("id"))
+                .and_then(|x| x.as_str());
             let gname = args.get("name").and_then(|x| x.as_str());
             let members: Option<Vec<String>> = args
                 .get("members")
@@ -701,17 +821,32 @@ pub fn design_compensator_tool(args: &Value) -> Result<Value, String> {
         .or_else(|| args.get("r1_ref"))
         .and_then(|x| x.as_f64())
         .unwrap_or(10_000.0);
-    let manual_fugf = args.get("f_ugf").or_else(|| args.get("f_ugf_hz")).and_then(|x| x.as_f64());
+    let manual_fugf = args
+        .get("f_ugf")
+        .or_else(|| args.get("f_ugf_hz"))
+        .and_then(|x| x.as_f64());
     let design = if let Some(f_ugf_hz) = manual_fugf {
         let (plant_pts, _) = velopwl_core::compensator::extract_plant_bode(&ir, 10.0, 500_000.0)
             .unwrap_or_else(|_| (Vec::new(), 100_000.0));
         let spec = velopwl_core::compensator::CompensatorSpec {
             comp_type: comp_type.to_string(),
             f_ugf_hz,
-            f_z1_hz: args.get("f_z1").or_else(|| args.get("f_z1_hz")).and_then(|x| x.as_f64()),
-            f_p1_hz: args.get("f_p1").or_else(|| args.get("f_p1_hz")).and_then(|x| x.as_f64()),
-            f_z2_hz: args.get("f_z2").or_else(|| args.get("f_z2_hz")).and_then(|x| x.as_f64()),
-            f_p2_hz: args.get("f_p2").or_else(|| args.get("f_p2_hz")).and_then(|x| x.as_f64()),
+            f_z1_hz: args
+                .get("f_z1")
+                .or_else(|| args.get("f_z1_hz"))
+                .and_then(|x| x.as_f64()),
+            f_p1_hz: args
+                .get("f_p1")
+                .or_else(|| args.get("f_p1_hz"))
+                .and_then(|x| x.as_f64()),
+            f_z2_hz: args
+                .get("f_z2")
+                .or_else(|| args.get("f_z2_hz"))
+                .and_then(|x| x.as_f64()),
+            f_p2_hz: args
+                .get("f_p2")
+                .or_else(|| args.get("f_p2_hz"))
+                .and_then(|x| x.as_f64()),
             r1_ohm,
         };
         let bom = velopwl_core::compensator::synthesize_rc_bom(&spec);
@@ -734,10 +869,7 @@ pub fn design_compensator_tool(args: &Value) -> Result<Value, String> {
             .get("target_fc_hz")
             .and_then(|x| x.as_f64())
             .unwrap_or(fsw * 0.1);
-        let target_pm = args
-            .get("target_pm_deg")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(60.0);
+        let target_pm = args.get("target_pm_deg").and_then(|x| x.as_f64()).unwrap_or(60.0);
         velopwl_core::compensator::design_compensator_closed_loop(
             &ir, comp_type, target_fc, target_pm, r1_ohm,
         )
@@ -853,8 +985,8 @@ pub fn synthesize_converter_tool(args: &Value) -> Result<Value, String> {
     if let Some(res) = try_forward_to_live_server("synthesize_converter", args) {
         return res;
     }
-    let spec: velopwl_core::design::DesignSpec =
-        serde_json::from_value(args.clone()).map_err(|e| format!("invalid synthesize_converter args: {e}"))?;
+    let spec: velopwl_core::design::DesignSpec = serde_json::from_value(args.clone())
+        .map_err(|e| format!("invalid synthesize_converter args: {e}"))?;
     let report = velopwl_core::design::synthesize_converter(&spec)?;
     let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(true);
     if apply {
@@ -890,10 +1022,7 @@ pub fn export_netlist_tool(args: &Value) -> Result<Value, String> {
         }
         ensure_local_canvas()
     };
-    let fmt = args
-        .get("format")
-        .and_then(|x| x.as_str())
-        .unwrap_or("spice");
+    let fmt = args.get("format").and_then(|x| x.as_str()).unwrap_or("spice");
     let exported = match fmt.to_ascii_lowercase().as_str() {
         "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
         "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
@@ -920,18 +1049,9 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "synthesize_converter" => synthesize_converter_tool(args),
         "generate_design_report" => generate_design_report_tool(args),
         "export_netlist" => export_netlist_tool(args),
-        "get_schematic"
-        | "new_schematic"
-        | "set_schematic"
-        | "add_element"
-        | "update_element"
-        | "remove_element"
-        | "connect_pins"
-        | "add_port"
-        | "set_parameter"
-        | "run_simulation"
-        | "transform_element"
-        | "manage_subcircuit" => {
+        "get_schematic" | "new_schematic" | "set_schematic" | "add_element" | "update_element"
+        | "remove_element" | "connect_pins" | "add_port" | "set_parameter" | "run_simulation"
+        | "transform_element" | "manage_subcircuit" => {
             if let Some(res) = try_forward_to_live_server(name, args) {
                 res
             } else {

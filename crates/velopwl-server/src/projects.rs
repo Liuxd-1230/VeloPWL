@@ -72,15 +72,34 @@ pub fn projects_store_path() -> PathBuf {
     base.join("VeloPWL").join("projects.json")
 }
 
-fn load_store_unlocked(path: &PathBuf) -> ProjectStoreFile {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return ProjectStoreFile::default();
-    };
-    let mut store: ProjectStoreFile = serde_json::from_str(&raw).unwrap_or_default();
-    store
-        .projects
-        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    store
+fn load_store_unlocked(path: &PathBuf) -> Result<ProjectStoreFile, String> {
+    if !path.exists() {
+        return Ok(ProjectStoreFile::default());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "无法读取工程库 {}：{e}。已保留原文件，拒绝按空库覆盖。",
+            path.display()
+        )
+    })?;
+    if raw.trim().is_empty() {
+        return Ok(ProjectStoreFile::default());
+    }
+    let mut store: ProjectStoreFile = serde_json::from_str(&raw).map_err(|e| {
+        let backup = path.with_extension("json.corrupt");
+        let _ = std::fs::copy(path, &backup);
+        format!(
+            "工程库 JSON 已损坏（{}）：{e}。原文件已保留，并复制到 {}。",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    store.projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(store)
+}
+
+fn store_load_err(e: String) -> ApiErr {
+    err_resp(StatusCode::INTERNAL_SERVER_ERROR, "STORE_CORRUPT", e, json!({}))
 }
 
 fn write_store_unlocked(path: &PathBuf, store: &ProjectStoreFile) -> Result<(), String> {
@@ -106,15 +125,15 @@ fn err_resp(status: StatusCode, code: &str, msg: impl Into<String>, extra: Value
     (status, Json(obj))
 }
 
-pub async fn api_projects_list() -> Json<Value> {
+pub async fn api_projects_list() -> Result<Json<Value>, ApiErr> {
     let _g = FILE_LOCK.lock().unwrap();
     let path = projects_store_path();
-    let store = load_store_unlocked(&path);
-    Json(json!({
+    let store = load_store_unlocked(&path).map_err(store_load_err)?;
+    Ok(Json(json!({
         "projects": store.projects,
         "limit": MAX_PROJECTS,
         "storePath": path.display().to_string()
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -127,12 +146,10 @@ pub struct SaveProjectReq {
     pub overwrite: bool,
 }
 
-pub async fn api_projects_save(
-    Json(req): Json<SaveProjectReq>,
-) -> Result<Json<Value>, ApiErr> {
+pub async fn api_projects_save(Json(req): Json<SaveProjectReq>) -> Result<Json<Value>, ApiErr> {
     let _g = FILE_LOCK.lock().unwrap();
     let path = projects_store_path();
-    let mut store = load_store_unlocked(&path);
+    let mut store = load_store_unlocked(&path).map_err(store_load_err)?;
 
     let clean_name = req.name.trim().to_string();
     let final_name = if clean_name.is_empty() {
@@ -158,39 +175,49 @@ pub async fn api_projects_save(
 
     // Case 1: Explicit ID update
     if let Some(target_id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(pos) = store.projects.iter().position(|p| p.id == target_id) {
-            // Check rename collision against OTHER projects
-            if let Some(dup) = store
-                .projects
-                .iter()
-                .find(|p| p.id != target_id && p.name == final_name)
-            {
-                if !req.overwrite {
-                    return Err(err_resp(
-                        StatusCode::CONFLICT,
-                        "DUPLICATE_NAME",
-                        format!("已存在同名工程「{final_name}」，请更换名称或确认覆盖。"),
-                        json!({ "existingId": dup.id }),
-                    ));
-                }
+        let Some(pos) = store.projects.iter().position(|p| p.id == target_id) else {
+            return Err(err_resp(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("未找到工程 id={target_id}"),
+                json!({ "id": target_id }),
+            ));
+        };
+        if let Some(dup) = store
+            .projects
+            .iter()
+            .find(|p| p.id != target_id && p.name == final_name)
+        {
+            if !req.overwrite {
+                return Err(err_resp(
+                    StatusCode::CONFLICT,
+                    "DUPLICATE_NAME",
+                    format!("已存在同名工程「{final_name}」，请更换名称或确认覆盖。"),
+                    json!({ "existingId": dup.id }),
+                ));
             }
-            let updated = SavedProjectRecord {
-                id: target_id.to_string(),
-                name: final_name,
-                updated_at: now,
-                circuit,
-            };
-            store.projects[pos] = updated.clone();
-            store.projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            write_store_unlocked(&path, &store)
-                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR", e, json!({})))?;
-            return Ok(Json(json!({
-                "ok": true,
-                "project": updated,
-                "projects": store.projects,
-                "limit": MAX_PROJECTS
-            })));
         }
+        let updated = SavedProjectRecord {
+            id: target_id.to_string(),
+            name: final_name.clone(),
+            updated_at: now,
+            circuit,
+        };
+        store.projects[pos] = updated.clone();
+        if req.overwrite {
+            store
+                .projects
+                .retain(|p| p.id == target_id || p.name != final_name);
+        }
+        store.projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        write_store_unlocked(&path, &store)
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR", e, json!({})))?;
+        return Ok(Json(json!({
+            "ok": true,
+            "project": updated,
+            "projects": store.projects,
+            "limit": MAX_PROJECTS
+        })));
     }
 
     // Case 2: Creating a new project — guard against silent same-name overwrite!
@@ -249,12 +276,10 @@ pub async fn api_projects_save(
     })))
 }
 
-pub async fn api_projects_delete(
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, ApiErr> {
+pub async fn api_projects_delete(AxumPath(id): AxumPath<String>) -> Result<Json<Value>, ApiErr> {
     let _g = FILE_LOCK.lock().unwrap();
     let path = projects_store_path();
-    let mut store = load_store_unlocked(&path);
+    let mut store = load_store_unlocked(&path).map_err(store_load_err)?;
     let before = store.projects.len();
     store.projects.retain(|p| p.id != id);
     if store.projects.len() != before {
@@ -275,12 +300,10 @@ pub struct MigrateProjectsReq {
 }
 
 /// Lossless one-time migration from legacy port-scoped `localStorage` (`velopwl.projects.v1`).
-pub async fn api_projects_migrate(
-    Json(req): Json<MigrateProjectsReq>,
-) -> Result<Json<Value>, ApiErr> {
+pub async fn api_projects_migrate(Json(req): Json<MigrateProjectsReq>) -> Result<Json<Value>, ApiErr> {
     let _g = FILE_LOCK.lock().unwrap();
     let path = projects_store_path();
-    let mut store = load_store_unlocked(&path);
+    let mut store = load_store_unlocked(&path).map_err(store_load_err)?;
     let mut imported = 0usize;
     for item in req.projects {
         if store.projects.len() >= MAX_PROJECTS {
@@ -349,15 +372,69 @@ mod tests {
             .await
             .expect("save ok");
         }
-        let list = api_projects_list().await;
+        let list = api_projects_list().await.expect("list ok");
         let arr = list.0["projects"].as_array().unwrap();
         assert_eq!(arr.len(), 35, "all 35 projects must be retained");
         assert!(
-            arr.iter().any(|p| p["id"] == id1 && p["circuit"]["tag"] == "buck"),
+            arr.iter()
+                .any(|p| p["id"] == id1 && p["circuit"]["tag"] == "buck"),
             "first project must remain intact"
         );
 
+        let missing = api_projects_save(Json(SaveProjectReq {
+            id: Some("proj_does_not_exist".into()),
+            name: "ghost".into(),
+            circuit: json!({"meta": {"name": "ghost"}}),
+            overwrite: false,
+        }))
+        .await;
+        assert!(matches!(missing, Err((StatusCode::NOT_FOUND, _))));
+
+        let r2 = api_projects_save(Json(SaveProjectReq {
+            id: None,
+            name: "rename-target".into(),
+            circuit: json!({"meta": {"name": "rename-target"}, "tag": "keep-me-not"}),
+            overwrite: false,
+        }))
+        .await
+        .expect("second named project");
+        let id2 = r2.0["project"]["id"].as_str().unwrap().to_string();
+        let renamed = api_projects_save(Json(SaveProjectReq {
+            id: Some(id1.clone()),
+            name: "rename-target".into(),
+            circuit: json!({"meta": {"name": "rename-target"}, "tag": "renamed"}),
+            overwrite: true,
+        }))
+        .await
+        .expect("rename overwrite");
+        let names: Vec<String> = renamed.0["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| *n == "rename-target").count(),
+            1,
+            "overwrite rename must not leave duplicate names"
+        );
+        assert!(
+            !renamed.0["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == id2),
+            "overwritten namesake must be removed"
+        );
+
+        std::fs::write(&tmp, "{not-json").unwrap();
+        let corrupt = api_projects_list().await;
+        assert!(corrupt.is_err(), "corrupt store must not look empty");
+        let raw_after = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(raw_after, "{not-json", "corrupt file must be preserved");
+
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("json.corrupt"));
         std::env::remove_var("VELOPWL_PROJECTS_PATH");
     }
 }

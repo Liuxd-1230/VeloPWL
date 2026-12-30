@@ -13,8 +13,7 @@
 //! an upstream provider does not accept `reasoning_effort`, and clean abort on client disconnect.
 
 use crate::llm::{
-    normalize_thinking_level, resolve_api_key, resolve_effective_endpoint, HARNESS_NAME,
-    HARNESS_VERSION,
+    normalize_thinking_level, resolve_api_key, resolve_effective_endpoint, HARNESS_NAME, HARNESS_VERSION,
 };
 use crate::AppState;
 use axum::extract::State;
@@ -652,8 +651,7 @@ pub async fn api_pi_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
 
     tokio::spawn(async move {
-        let (base_url, model) =
-            resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
+        let (base_url, model) = resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
         let thinking = normalize_thinking_level(req.thinking_level.as_deref());
         let max_turns = req.max_turns.unwrap_or(MAX_PI_TURNS).clamp(1, 32);
         let ptc_enabled = req.ptc_mode.unwrap_or(true);
@@ -691,13 +689,22 @@ pub async fn api_pi_stream(
         {
             Ok(c) => c,
             Err(e) => {
-                let _ = emit(&tx, json!({ "type": "error", "message": format!("HTTP 客户端初始化失败：{e}") })).await;
+                let _ = emit(
+                    &tx,
+                    json!({ "type": "error", "message": format!("HTTP 客户端初始化失败：{e}") }),
+                )
+                .await;
                 let _ = emit(&tx, json!({ "type": "agent_end", "turns": 0, "actions": [] })).await;
                 return;
             }
         };
 
-        let sys_content = match req.context_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sys_content = match req
+            .context_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(ctx) => format!("{PI_SYSTEM_PROMPT}\n\n{ctx}"),
             None => PI_SYSTEM_PROMPT.to_string(),
         };
@@ -955,7 +962,8 @@ pub async fn api_pi_stream(
                 }
 
                 let t0 = Instant::now();
-                let tool_val = match crate::execute_canvas_tool(state.clone(), fn_name.clone(), fn_args).await {
+                let tool_val = match crate::execute_canvas_tool(state.clone(), fn_name.clone(), fn_args).await
+                {
                     Ok(v) => v,
                     Err(e) => json!({ "error": e }),
                 };
@@ -1155,10 +1163,12 @@ mod tests {
 
         let client = reqwest::Client::new();
         let mock_base = format!("http://{mock_addr}/v1");
+        let token = crate::local_api_token();
 
         // Verify /api/llm/models
         let models_res: Value = client
             .post(format!("http://{srv_addr}/api/llm/models"))
+            .header("Authorization", format!("Bearer {token}"))
             .json(&json!({ "base_url": mock_base, "api_key": "sk-mock" }))
             .send()
             .await
@@ -1173,6 +1183,7 @@ mod tests {
         // Verify /api/agent/pi/stream end-to-end SSE events
         let stream_resp = client
             .post(format!("http://{srv_addr}/api/agent/pi/stream"))
+            .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
                 "base_url": mock_base,
                 "model": "pi-test-model",

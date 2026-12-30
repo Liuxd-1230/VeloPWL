@@ -69,6 +69,7 @@ async fn main() {
     }
 
     let host = arg_val(&args, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
+    velopwl_server::auth::warn_if_non_loopback_bind(&host);
     let explicit_port = arg_val(&args, "--port").and_then(|s| s.parse::<u16>().ok());
     let port: u16 = explicit_port.unwrap_or(3001);
     let open_browser = has_flag(&args, "--open");

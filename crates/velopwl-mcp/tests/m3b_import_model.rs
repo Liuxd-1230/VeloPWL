@@ -23,3 +23,18 @@ fn m3b_import_model_mcp_tool() {
     assert!(defs.iter().any(|d| d["name"] == "add_element"));
     assert!(defs.iter().any(|d| d["name"] == "add_port"));
 }
+
+#[test]
+fn m3b_import_model_rejects_path_outside_workspace() {
+    let outside = std::env::temp_dir().join("velopwl-secret-import.cir");
+    std::fs::write(&outside, "* secret\nV1 a 0 DC 1\n.end\n").unwrap();
+    let req = json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"import_model","arguments":{"mode":"spice","path": outside.to_string_lossy()}}});
+    let r = velopwl_mcp::mcp::handle_message(&req).unwrap();
+    assert_eq!(r["result"]["isError"], true);
+    let t = r["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        t.contains("outside the allowed workspace") || t.contains("cannot read path"),
+        "unexpected import error: {t}"
+    );
+    let _ = std::fs::remove_file(&outside);
+}

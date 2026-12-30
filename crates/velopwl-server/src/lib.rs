@@ -1,5 +1,6 @@
 //! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
 
+pub mod auth;
 pub mod guide;
 pub mod llm;
 pub mod pi_harness;
@@ -13,19 +14,18 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Json as ExtractJson, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use velopwl_core::ac::{
-    sweep_control_to_node, sweep_control_to_output, sweep_loop_gain_to_node,
-    sweep_vsource_to_node, AcOptions, AcResult,
+    sweep_control_to_node, sweep_control_to_output, sweep_loop_gain_to_node, sweep_vsource_to_node,
+    AcOptions, AcResult,
 };
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::{solve_pop_with, state_labels, PopOptions, PopResult};
@@ -38,22 +38,52 @@ pub struct AppState {
     pub canvas: Arc<RwLock<Option<CircuitIR>>>,
     pub scope_snapshot: Arc<RwLock<Option<Value>>>,
     pub tx: broadcast::Sender<Value>,
+    pub static_dir: Option<PathBuf>,
+    pub api_token: Arc<String>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        Self::with_static_dir(None)
+    }
+
+    pub fn with_static_dir(static_dir: Option<PathBuf>) -> Self {
         let (tx, _) = broadcast::channel(64);
+        let auth = auth::local_auth();
         Self {
             canvas: Arc::new(RwLock::new(None)),
             scope_snapshot: Arc::new(RwLock::new(None)),
             tx,
+            static_dir,
+            api_token: Arc::new(auth.token().to_string()),
         }
     }
+}
+
+pub fn local_api_token() -> String {
+    auth::local_api_token()
 }
 
 type ApiErr = (StatusCode, Json<Value>);
 fn bad(msg: impl Into<String>) -> ApiErr {
     (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()})))
+}
+
+const SIM_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn run_blocking_sim<T, F>(f: F) -> Result<T, ApiErr>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ApiErr> + Send + 'static,
+{
+    match tokio::time::timeout(SIM_TIMEOUT, tokio::task::spawn_blocking(f)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => Err(bad(format!("simulation task failed: {e}"))),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error": "simulation timed out"})),
+        )),
+    }
 }
 
 fn metrics_json(m: &velopwl_core::metrics::Metrics) -> Value {
@@ -271,21 +301,26 @@ async fn api_validate(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     Ok(Json(json!({"valid": d.is_empty(), "diagnostics": diag_json(&d)})))
 }
 
-async fn api_pop(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+fn api_pop_sync(body: Value) -> Result<Value, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
     apply_extra_probes(&mut ir, body.get("extraProbes"));
     let net = make_net(&ir).map_err(bad)?;
     let d = velopwl_ir::validate(&ir);
     if !d.is_empty() {
-        return Ok(Json(json!({"converged": false, "diagnostics": diag_json(&d)})));
+        return Ok(json!({"converged": false, "diagnostics": diag_json(&d)}));
     }
     let p = pop_auto(&net);
     let inc = body
         .get("includeOneCycle")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
-    Ok(Json(pop_response(&net, &p, inc)))
+    Ok(pop_response(&net, &p, inc))
+}
+
+async fn api_pop(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let body = body.0;
+    Ok(Json(run_blocking_sim(move || api_pop_sync(body)).await?))
 }
 
 fn peak_downsample(
@@ -296,10 +331,7 @@ fn peak_downsample(
     t_window_start: Option<f64>,
 ) -> Value {
     let start_idx = if let Some(tw) = t_window_start {
-        samples
-            .iter()
-            .position(|s| s.t >= tw - 1e-18)
-            .unwrap_or(0)
+        samples.iter().position(|s| s.t >= tw - 1e-18).unwrap_or(0)
     } else {
         0
     };
@@ -368,11 +400,15 @@ fn peak_downsample(
            "nPoints": idx.len(), "sourcePoints": n_total})
 }
 
-async fn api_transient(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+fn api_transient_sync(body: Value) -> Result<Value, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
     apply_transient_overrides(&mut ir, &body);
     apply_extra_probes(&mut ir, body.get("extraProbes"));
+    let d = velopwl_ir::validate(&ir);
+    if !d.is_empty() {
+        return Ok(json!({"converged": false, "diagnostics": diag_json(&d)}));
+    }
     let net = make_net(&ir).map_err(bad)?;
     let maxp = body.get("maxPoints").and_then(|x| x.as_u64()).unwrap_or(4000) as usize;
     let window_cycles = body.get("windowCycles").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -387,11 +423,16 @@ async fn api_transient(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> 
     } else {
         body.get("viewStart").and_then(|x| x.as_f64())
     };
-    Ok(Json(
+    Ok(
         json!({"converged": r.converged, "detectedPeriod": eff_period, "detectedFreqHz": eff_period.map(|p| 1.0 / p),
         "metrics": metrics_json(&r.metrics), "stats": stats_json(&r.stats),
         "diagnostics": diag_json(&r.diagnostics), "waveform": peak_downsample(&r.samples, &r.probe_names, &r.probe_series, maxp, t_win)}),
-    ))
+    )
+}
+
+async fn api_transient(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let body = body.0;
+    Ok(Json(run_blocking_sim(move || api_transient_sync(body)).await?))
 }
 
 fn ac_json(mode: &str, ac: &AcResult, source_label: &str, output_node: &str) -> Value {
@@ -403,7 +444,7 @@ fn ac_json(mode: &str, ac: &AcResult, source_label: &str, output_node: &str) -> 
         "diagnostics": diag_json(&ac.diagnostics)})
 }
 
-async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+fn api_ac_sync(body: Value) -> Result<Value, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
     let net = make_net(&ir).map_err(bad)?;
@@ -436,9 +477,7 @@ async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
             ir.elements
                 .iter()
                 .find_map(|e| match e {
-                    velopwl_ir::Element::Vsource { id, .. }
-                        if id.to_ascii_uppercase().contains("REF") =>
-                    {
+                    velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
                         Some(id.clone())
                     }
                     _ => None,
@@ -446,14 +485,12 @@ async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
                 .unwrap_or_else(|| "VREF".to_string())
         });
     let out_node_req = body.get("outputNode").and_then(|x| x.as_str());
-    let out_node = out_node_req
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            net.node_names
-                .get(net.output_node_index())
-                .cloned()
-                .unwrap_or_else(|| "vout".to_string())
-        });
+    let out_node = out_node_req.map(|s| s.to_string()).unwrap_or_else(|| {
+        net.node_names
+            .get(net.output_node_index())
+            .cloned()
+            .unwrap_or_else(|| "vout".to_string())
+    });
     let (ac, src_label) = match chosen {
         "gvr" => (
             sweep_vsource_to_node(&net, &p, &sid, out_node_req, &opt),
@@ -468,10 +505,15 @@ async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
             "Duty(SW)".to_string(),
         ),
     };
-    Ok(Json(ac_json(chosen, &ac, &src_label, &out_node)))
+    Ok(ac_json(chosen, &ac, &src_label, &out_node))
 }
 
-async fn api_sweep(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let body = body.0;
+    Ok(Json(run_blocking_sim(move || api_ac_sync(body)).await?))
+}
+
+fn api_sweep_sync(body: Value) -> Result<Value, ApiErr> {
     use rayon::prelude::*;
     let ir = circuit_from_body(&body).map_err(bad)?;
     let param = body
@@ -518,9 +560,14 @@ async fn api_sweep(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
             item
         })
         .collect();
-    Ok(Json(
+    Ok(
         json!({"elapsedMs": t0.elapsed().as_secs_f64() * 1000.0, "param": param, "analysis": analysis, "results": results}),
-    ))
+    )
+}
+
+async fn api_sweep(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let body = body.0;
+    Ok(Json(run_blocking_sim(move || api_sweep_sync(body)).await?))
 }
 
 async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
@@ -534,10 +581,12 @@ async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
                 .unwrap_or("imported-schematic");
             let text = if let Some(t) = body.get("text").and_then(|x| x.as_str()) {
                 t.to_string()
-            } else if let Some(p) = body.get("path").and_then(|x| x.as_str()) {
-                std::fs::read_to_string(p).map_err(|e| bad(e.to_string()))?
+            } else if body.get("path").and_then(|x| x.as_str()).is_some() {
+                return Err(bad(
+                    "path imports are disabled over HTTP; send schematic text instead",
+                ));
             } else {
-                return Err(bad("import needs text or path"));
+                return Err(bad("import needs text"));
             };
             if mode != "spice" || velopwl_importer::is_sxsch_content(&text) {
                 let res = velopwl_importer::import_sxsch(&text, file_name).map_err(bad)?;
@@ -582,26 +631,31 @@ async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     }
 }
 
-async fn api_stability(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+fn api_stability_sync(body: Value) -> Result<Value, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
     let d = velopwl_ir::validate(&ir);
     if !d.is_empty() {
-        return Ok(Json(json!({"valid": false, "diagnostics": diag_json(&d), "stability": Value::Null})));
+        return Ok(json!({"valid": false, "diagnostics": diag_json(&d), "stability": Value::Null}));
     }
     let (pop, st) = stability_svc::run_full_stability(&ir).map_err(bad)?;
-    Ok(Json(json!({
+    Ok(json!({
         "valid": true,
         "metrics": metrics_json(&pop.metrics),
         "stability": serde_json::to_value(&st).unwrap_or(Value::Null),
         "diagnostics": diag_json(&pop.diagnostics)
-    })))
+    }))
+}
+
+async fn api_stability(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let body = body.0;
+    Ok(Json(run_blocking_sim(move || api_stability_sync(body)).await?))
 }
 
 async fn api_montecarlo(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let ir = circuit_from_body(&body).map_err(bad)?;
-    let req: velopwl_core::montecarlo::MonteCarloRequest =
-        serde_json::from_value(body.0.clone()).map_err(|e| bad(format!("invalid montecarlo request: {e}")))?;
+    let req: velopwl_core::montecarlo::MonteCarloRequest = serde_json::from_value(body.0.clone())
+        .map_err(|e| bad(format!("invalid montecarlo request: {e}")))?;
     let res = tokio::task::spawn_blocking(move || velopwl_core::montecarlo::run_monte_carlo(&ir, &req))
         .await
         .map_err(|e| bad(e.to_string()))?
@@ -696,9 +750,7 @@ fn run_live_simulation(ir: &CircuitIR, mode: &str) -> Result<Value, String> {
             .elements
             .iter()
             .find_map(|e| match e {
-                velopwl_ir::Element::Vsource { id, .. }
-                    if id.to_ascii_uppercase().contains("REF") =>
-                {
+                velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
                     Some(id.clone())
                 }
                 _ => None,
@@ -747,11 +799,7 @@ async fn api_canvas_tool(
     Ok(Json(res))
 }
 
-pub(crate) async fn execute_canvas_tool(
-    state: AppState,
-    name: String,
-    args: Value,
-) -> Result<Value, String> {
+pub(crate) async fn execute_canvas_tool(state: AppState, name: String, args: Value) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || execute_canvas_tool_sync(&state, &name, &args))
         .await
         .map_err(|e| e.to_string())?
@@ -762,14 +810,10 @@ fn parse_and_normalize_circuit(raw: &Value) -> Result<CircuitIR, String> {
     if let Some(obj) = v.as_object_mut() {
         obj.entry("schemaVersion".to_string())
             .or_insert_with(|| json!("0.1.0"));
-        obj.entry("ground".to_string())
-            .or_insert_with(|| json!("gnd"));
-        obj.entry("nodes".to_string())
-            .or_insert_with(|| json!(["gnd"]));
-        obj.entry("signals".to_string())
-            .or_insert_with(|| json!([]));
-        obj.entry("parameters".to_string())
-            .or_insert_with(|| json!({}));
+        obj.entry("ground".to_string()).or_insert_with(|| json!("gnd"));
+        obj.entry("nodes".to_string()).or_insert_with(|| json!(["gnd"]));
+        obj.entry("signals".to_string()).or_insert_with(|| json!([]));
+        obj.entry("parameters".to_string()).or_insert_with(|| json!({}));
         obj.entry("meta".to_string())
             .or_insert_with(|| json!({ "name": "ptc-circuit", "description": "" }));
         if !obj.contains_key("analyses") {
@@ -799,529 +843,549 @@ fn parse_and_normalize_circuit(raw: &Value) -> Result<CircuitIR, String> {
     Ok(ir)
 }
 
-pub(crate) fn execute_canvas_tool_sync(
-    state: &AppState,
-    name: &str,
-    args: &Value,
-) -> Result<Value, String> {
+pub(crate) fn execute_canvas_tool_sync(state: &AppState, name: &str, args: &Value) -> Result<Value, String> {
     match name {
-            "get_schematic" => {
-                let ir = ensure_canvas_circuit(&state);
-                let diags = velopwl_ir::validate(&ir);
-                Ok(json!({
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags),
-                    "circuit": serde_json::to_value(&ir).unwrap_or(Value::Null)
-                }))
-            }
-            "new_schematic" => {
-                let tpl = args.get("template").and_then(|x| x.as_str()).unwrap_or("blank");
-                let title = args.get("name").and_then(|x| x.as_str()).unwrap_or("ai-schematic");
-                let ir = velopwl_ir::edit::new_schematic(tpl, title);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                let sim = run_live_simulation(&ir, "all").ok();
-                broadcast_canvas(&state, "new_schematic", &ir, sim.clone());
-                Ok(json!({
-                    "ok": true,
-                    "name": title,
-                    "elements": ir.elements.len(),
-                    "nodes": ir.nodes,
-                    "simulation": sim
-                }))
-            }
-            "set_schematic" => {
-                let ir = parse_and_normalize_circuit(args.get("circuit").unwrap_or(args))?;
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                let sim = if diags.is_empty() {
-                    run_live_simulation(&ir, "all").ok()
-                } else {
-                    None
-                };
-                broadcast_canvas(state, "set_schematic", &ir, sim.clone());
-                Ok(json!({
-                    "ok": true,
-                    "valid": diags.is_empty(),
-                    "elements": ir.elements.len(),
-                    "nodes": ir.nodes,
-                    "signals": ir.signals,
-                    "diagnostics": diag_json(&diags),
-                    "simulation": sim
-                }))
-            }
-            "batch_add_elements" => {
-                let mut ir = ensure_canvas_circuit(state);
-                let arr = args
-                    .get("elements")
-                    .and_then(|x| x.as_array())
-                    .ok_or("missing array argument: elements")?;
-                let mut added = Vec::new();
-                for el in arr {
-                    let id = velopwl_ir::edit::add_element(&mut ir, el.clone())?;
-                    added.push(id);
-                }
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(state, "batch_add_elements", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "added": added,
-                    "elements": ir.elements.len(),
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags)
-                }))
-            }
-            "run_ptc" => {
-                let code = args
-                    .get("code")
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: code")?;
-                let out = crate::ptc::execute_ptc_blocking(state.clone(), code.to_string());
-                Ok(json!({
-                    "ok": out.ok,
-                    "result": out.result,
-                    "logs": out.logs,
-                    "toolCalls": out.tool_calls,
-                    "elapsedMs": out.elapsed_ms,
-                    "error": out.error
-                }))
-            }
-            "get_workbench_guide" => {
-                let topic = args
-                    .get("topic")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("overview");
-                Ok(crate::guide::lookup_guide(topic))
-            }
-            "guide_ui_action" => {
-                let mut payload = json!({
-                    "type": "ui_guide",
-                    "action": args
-                });
-                if let Some(obj) = payload.as_object_mut() {
-                    if let Some(hint) = args.get("hint") {
-                        obj.insert("hint".into(), hint.clone());
-                    }
-                }
-                let _ = state.tx.send(payload);
-                Ok(json!({
-                    "ok": true,
-                    "applied": args
-                }))
-            }
-            "add_element" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let el = args.get("element").cloned().unwrap_or(args.clone());
-                let id = velopwl_ir::edit::add_element(&mut ir, el)?;
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "add_element", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "id": id,
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags)
-                }))
-            }
-            "update_element" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let id = args
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: id")?;
-                let patch = args.get("patch").unwrap_or(&args);
-                let new_id = velopwl_ir::edit::update_element(&mut ir, id, patch)?;
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "update_element", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "id": new_id,
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags)
-                }))
-            }
-            "remove_element" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let id = args
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: id")?;
-                velopwl_ir::edit::remove_element(&mut ir, id)?;
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "remove_element", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "removed": id,
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags)
-                }))
-            }
-            "connect_pins" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let src_id = args
-                    .get("src_id")
-                    .or_else(|| args.get("element_id"))
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: src_id")?;
-                let src_pin = args
-                    .get("src_pin")
-                    .or_else(|| args.get("pin"))
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: src_pin")?;
-                let dst_id = args.get("dst_id").and_then(|x| x.as_str());
-                let dst_pin = args.get("dst_pin").and_then(|x| x.as_str());
-                let net_name = args.get("net").or_else(|| args.get("net_name")).and_then(|x| x.as_str());
-                let net = velopwl_ir::edit::connect_pins(&mut ir, src_id, src_pin, dst_id, dst_pin, net_name)?;
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "connect_pins", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "net": net,
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags)
-                }))
-            }
-            "add_port" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let el_id = args
-                    .get("element_id")
-                    .or_else(|| args.get("id"))
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: element_id")?;
-                let net = args
-                    .get("net")
-                    .or_else(|| args.get("signal"))
-                    .or_else(|| args.get("probe"))
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: net")?;
-                let weight = args.get("weight").and_then(|x| x.as_f64());
-                let desc = velopwl_ir::edit::add_port(&mut ir, el_id, net, weight)?;
-                let diags = velopwl_ir::validate(&ir);
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "add_port", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "detail": desc,
-                    "valid": diags.is_empty(),
-                    "diagnostics": diag_json(&diags)
-                }))
-            }
-            "set_parameter" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let param = args
-                    .get("param")
-                    .or_else(|| args.get("name"))
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: param")?;
-                let val = args
-                    .get("value")
-                    .and_then(|x| x.as_f64())
-                    .ok_or("missing numeric argument: value")?;
-                velopwl_ir::edit::set_parameter(&mut ir, param, val)?;
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                let sim = run_live_simulation(&ir, "all").ok();
-                broadcast_canvas(&state, "set_parameter", &ir, sim.clone());
-                Ok(json!({
-                    "ok": true,
-                    "param": param,
-                    "value": val,
-                    "simulation": sim
-                }))
-            }
-            "run_simulation" => {
-                let ir = if let Some(c) = args.get("circuit") {
-                    let parsed = parse_circuit(c)?;
-                    *state.canvas.write().unwrap() = Some(parsed.clone());
-                    parsed
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("all");
-                let sim = run_live_simulation(&ir, mode)?;
-                broadcast_canvas(&state, "run_simulation", &ir, Some(sim.clone()));
-                Ok(sim)
-            }
-            "analyze_stability" => {
-                let ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let diags = velopwl_ir::validate(&ir);
-                if !diags.is_empty() {
-                    return Ok(json!({"valid": false, "diagnostics": diag_json(&diags)}));
-                }
-                let (pop, st) = stability_svc::run_full_stability(&ir)?;
-                Ok(json!({
-                    "valid": true,
-                    "metrics": metrics_json(&pop.metrics),
-                    "stability": serde_json::to_value(&st).unwrap_or(Value::Null)
-                }))
-            }
-            "run_monte_carlo" => {
-                let ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let req: velopwl_core::montecarlo::MonteCarloRequest =
-                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid montecarlo args: {e}"))?;
-                let res = velopwl_core::montecarlo::run_monte_carlo(&ir, &req)?;
-                Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
-            }
-            "design_compensator" => {
-                let mut ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                apply_overrides(&mut ir, args.get("overrides"));
-                let comp_type = args
-                    .get("comp_type")
-                    .or_else(|| args.get("type"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("type3");
-                let r1_ohm = args
-                    .get("r1_ohm")
-                    .or_else(|| args.get("r1_ref"))
-                    .and_then(|x| x.as_f64())
-                    .unwrap_or(10_000.0);
-                let manual_fugf = args.get("f_ugf").or_else(|| args.get("f_ugf_hz")).and_then(|x| x.as_f64());
-                let design = if let Some(f_ugf_hz) = manual_fugf {
-                    let (plant_pts, _) = velopwl_core::compensator::extract_plant_bode(&ir, 10.0, 500_000.0)
-                        .unwrap_or_else(|_| (Vec::new(), 100_000.0));
-                    let spec = velopwl_core::compensator::CompensatorSpec {
-                        comp_type: comp_type.to_string(),
-                        f_ugf_hz,
-                        f_z1_hz: args.get("f_z1").or_else(|| args.get("f_z1_hz")).and_then(|x| x.as_f64()),
-                        f_p1_hz: args.get("f_p1").or_else(|| args.get("f_p1_hz")).and_then(|x| x.as_f64()),
-                        f_z2_hz: args.get("f_z2").or_else(|| args.get("f_z2_hz")).and_then(|x| x.as_f64()),
-                        f_p2_hz: args.get("f_p2").or_else(|| args.get("f_p2_hz")).and_then(|x| x.as_f64()),
-                        r1_ohm,
-                    };
-                    let bom = velopwl_core::compensator::synthesize_rc_bom(&spec);
-                    let (p_fc, p_pm, p_gm) = velopwl_core::compensator::predict_loop_margins(&spec, &plant_pts);
-                    velopwl_core::compensator::CompDesignResult {
-                        spec,
-                        bom,
-                        predicted_fc_hz: p_fc,
-                        predicted_phase_margin_deg: p_pm,
-                        predicted_gain_margin_db: p_gm,
-                        phase_boost_deg: 0.0,
-                        notes: vec!["Manual pole-zero specification".into()],
-                    }
-                } else {
-                    let fsw = Netlist::from_ir(&ir)
-                        .ok()
-                        .and_then(|n| n.switching_period().map(|p| 1.0 / p))
-                        .unwrap_or(100_000.0);
-                    let target_fc = args
-                        .get("target_fc_hz")
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(fsw * 0.1);
-                    let target_pm = args
-                        .get("target_pm_deg")
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(60.0);
-                    velopwl_core::compensator::design_compensator_closed_loop(
-                        &ir, comp_type, target_fc, target_pm, r1_ohm,
-                    )
-                };
-                let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
-                let mut applied_id: Option<String> = None;
-                let mut sim: Option<Value> = None;
-                if apply {
-                    let cid = args.get("comp_id").and_then(|x| x.as_str());
-                    if let Ok(updated_id) = velopwl_core::compensator::apply_compensator_to_ir(&mut ir, &design.spec, cid) {
-                        applied_id = Some(updated_id);
-                        *state.canvas.write().unwrap() = Some(ir.clone());
-                        sim = run_live_simulation(&ir, "all").ok();
-                        broadcast_canvas(&state, "design_compensator", &ir, sim.clone());
-                    }
-                }
-                Ok(json!({
-                    "ok": true,
-                    "design": serde_json::to_value(&design).unwrap_or(Value::Null),
-                    "applied_id": applied_id,
-                    "simulation": sim
-                }))
-            }
-            "run_fft_spectrum" => {
-                let ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let signal = args.get("signal").and_then(|x| x.as_str()).unwrap_or("vout");
-                let cycles = args.get("cycles").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
-                let n_bins = args.get("n_bins").and_then(|x| x.as_u64()).unwrap_or(512) as usize;
-                let (t, y) = velopwl_core::compensator::extract_pop_waveform_series(&ir, signal, cycles)?;
-                let fft = velopwl_core::compensator::compute_fft(&t, &y, n_bins)
-                    .ok_or_else(|| "FFT requires at least 8 samples".to_string())?;
-                Ok(json!({
-                    "ok": true,
-                    "signal": signal,
-                    "cycles": cycles,
-                    "fft": serde_json::to_value(&fft).unwrap_or(Value::Null)
-                }))
-            }
-            "measure_waveform" => {
-                let ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let signal = args.get("signal").and_then(|x| x.as_str()).unwrap_or("vout");
-                let cycles = args.get("cycles").and_then(|x| x.as_u64()).unwrap_or(2) as usize;
-                let t_a = args.get("t_a").and_then(|x| x.as_f64());
-                let t_b = args.get("t_b").and_then(|x| x.as_f64());
-                let (t, y) = velopwl_core::compensator::extract_pop_waveform_series(&ir, signal, cycles)?;
-                let meas = velopwl_core::compensator::measure_series(signal, &t, &y, t_a, t_b)
-                    .ok_or_else(|| "measurement requires at least 2 samples".to_string())?;
-                Ok(json!({
-                    "ok": true,
-                    "measurement": serde_json::to_value(&meas).unwrap_or(Value::Null)
-                }))
-            }
-            "optimize_design" => {
-                let mut ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                apply_overrides(&mut ir, args.get("overrides"));
-                let req: velopwl_core::compensator::OptimizeRequest =
-                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid optimize_design args: {e}"))?;
-                let res = velopwl_core::compensator::optimize_design(&ir, &req)?;
-                let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
-                let mut sim = None;
-                if apply {
-                    *state.canvas.write().unwrap() = Some(res.optimized_ir.clone());
-                    sim = run_live_simulation(&res.optimized_ir, "all").ok();
-                    broadcast_canvas(&state, "optimize_design", &res.optimized_ir, sim.clone());
-                }
-                Ok(json!({
-                    "ok": true,
-                    "converged": res.converged,
-                    "evaluations": res.evaluations,
-                    "elapsed_ms": res.elapsed_ms,
-                    "best_params": res.best_params,
-                    "before": res.before,
-                    "after": res.after,
-                    "optimized_circuit": serde_json::to_value(&res.optimized_ir).unwrap_or(Value::Null),
-                    "applied": apply,
-                    "simulation": sim
-                }))
-            }
-            "run_step_response" => {
-                let mut ir = if let Some(c) = args.get("circuit") {
-                    parse_circuit(c)?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                apply_overrides(&mut ir, args.get("overrides"));
-                let req: velopwl_core::step::StepResponseRequest =
-                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid run_step_response args: {e}"))?;
-                let res = velopwl_core::step::run_step_response(&ir, &req)?;
-                Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
-            }
-            "transform_element" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let id = args
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .ok_or("missing argument: id")?;
-                let x = args.get("x").and_then(|v| v.as_f64());
-                let y = args.get("y").and_then(|v| v.as_f64());
-                let rot = args.get("rot").or_else(|| args.get("rotation")).and_then(|v| v.as_i64()).map(|v| v as i32);
-                let flip_x = args.get("flip_x").or_else(|| args.get("flipX")).and_then(|v| v.as_bool());
-                let flip_y = args.get("flip_y").or_else(|| args.get("flipY")).and_then(|v| v.as_bool());
-                let layout = velopwl_ir::edit::transform_element(&mut ir, id, x, y, rot, flip_x, flip_y)?;
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "transform_element", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "id": id,
-                    "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)
-                }))
-            }
-            "manage_subcircuit" => {
-                let mut ir = ensure_canvas_circuit(&state);
-                let action = args
-                    .get("action")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("group");
-                let gid = args.get("group_id").or_else(|| args.get("id")).and_then(|x| x.as_str());
-                let gname = args.get("name").and_then(|x| x.as_str());
-                let members: Option<Vec<String>> = args
-                    .get("members")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect());
-                let collapsed = args.get("collapsed").and_then(|x| x.as_bool());
-                let detail = velopwl_ir::edit::manage_subcircuit(
-                    &mut ir,
-                    action,
-                    gid,
-                    gname,
-                    members.as_deref(),
-                    collapsed,
-                )?;
-                *state.canvas.write().unwrap() = Some(ir.clone());
-                broadcast_canvas(&state, "manage_subcircuit", &ir, None);
-                Ok(json!({
-                    "ok": true,
-                    "detail": detail,
-                    "groups": serde_json::to_value(&ir.groups).unwrap_or(Value::Null)
-                }))
-            }
-            "synthesize_converter" => {
-                let spec: velopwl_core::design::DesignSpec =
-                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid DesignSpec: {e}"))?;
-                let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(true);
-                let report = velopwl_core::design::synthesize_converter(&spec)?;
-                if apply {
-                    *state.canvas.write().unwrap() = Some(report.circuit.clone());
-                    let sim = run_live_simulation(&report.circuit, "all").ok();
-                    broadcast_canvas(&state, "synthesize_converter", &report.circuit, sim);
-                }
-                Ok(json!({
-                    "ok": true,
-                    "applied": apply,
-                    "report": serde_json::to_value(&report).unwrap_or(Value::Null)
-                }))
-            }
-            "generate_design_report" => {
-                let ir = if args.get("circuit").is_some() {
-                    parse_circuit(&args["circuit"])?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let svg = args.get("schematic_svg").and_then(|x| x.as_str());
-                let doc = velopwl_core::design::generate_design_report(&ir, svg)?;
-                Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
-            }
-            "export_netlist" => {
-                let ir = if args.get("circuit").is_some() {
-                    parse_circuit(&args["circuit"])?
-                } else {
-                    ensure_canvas_circuit(&state)
-                };
-                let fmt = args
-                    .get("format")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("spice");
-                let exported = match fmt.to_ascii_lowercase().as_str() {
-                    "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
-                    "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
-                    _ => velopwl_importer::export_spice_netlist(&ir),
-                };
-                Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
-            }
-            _ => Err(format!("unknown canvas tool: {name}")),
+        "get_schematic" => {
+            let ir = ensure_canvas_circuit(&state);
+            let diags = velopwl_ir::validate(&ir);
+            Ok(json!({
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags),
+                "circuit": serde_json::to_value(&ir).unwrap_or(Value::Null)
+            }))
         }
+        "new_schematic" => {
+            let tpl = args.get("template").and_then(|x| x.as_str()).unwrap_or("blank");
+            let title = args
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("ai-schematic");
+            let ir = velopwl_ir::edit::new_schematic(tpl, title);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            let sim = run_live_simulation(&ir, "all").ok();
+            broadcast_canvas(&state, "new_schematic", &ir, sim.clone());
+            Ok(json!({
+                "ok": true,
+                "name": title,
+                "elements": ir.elements.len(),
+                "nodes": ir.nodes,
+                "simulation": sim
+            }))
+        }
+        "set_schematic" => {
+            let ir = parse_and_normalize_circuit(args.get("circuit").unwrap_or(args))?;
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            let sim = if diags.is_empty() {
+                run_live_simulation(&ir, "all").ok()
+            } else {
+                None
+            };
+            broadcast_canvas(state, "set_schematic", &ir, sim.clone());
+            Ok(json!({
+                "ok": true,
+                "valid": diags.is_empty(),
+                "elements": ir.elements.len(),
+                "nodes": ir.nodes,
+                "signals": ir.signals,
+                "diagnostics": diag_json(&diags),
+                "simulation": sim
+            }))
+        }
+        "batch_add_elements" => {
+            let mut ir = ensure_canvas_circuit(state);
+            let arr = args
+                .get("elements")
+                .and_then(|x| x.as_array())
+                .ok_or("missing array argument: elements")?;
+            let mut added = Vec::new();
+            for el in arr {
+                let id = velopwl_ir::edit::add_element(&mut ir, el.clone())?;
+                added.push(id);
+            }
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(state, "batch_add_elements", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "added": added,
+                "elements": ir.elements.len(),
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags)
+            }))
+        }
+        "run_ptc" => {
+            let code = args
+                .get("code")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: code")?;
+            let out = crate::ptc::execute_ptc_blocking(state.clone(), code.to_string());
+            Ok(json!({
+                "ok": out.ok,
+                "result": out.result,
+                "logs": out.logs,
+                "toolCalls": out.tool_calls,
+                "elapsedMs": out.elapsed_ms,
+                "error": out.error
+            }))
+        }
+        "get_workbench_guide" => {
+            let topic = args.get("topic").and_then(|x| x.as_str()).unwrap_or("overview");
+            Ok(crate::guide::lookup_guide(topic))
+        }
+        "guide_ui_action" => {
+            let mut payload = json!({
+                "type": "ui_guide",
+                "action": args
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(hint) = args.get("hint") {
+                    obj.insert("hint".into(), hint.clone());
+                }
+            }
+            let _ = state.tx.send(payload);
+            Ok(json!({
+                "ok": true,
+                "applied": args
+            }))
+        }
+        "add_element" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let el = args.get("element").cloned().unwrap_or(args.clone());
+            let id = velopwl_ir::edit::add_element(&mut ir, el)?;
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "add_element", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags)
+            }))
+        }
+        "update_element" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: id")?;
+            let patch = args.get("patch").unwrap_or(&args);
+            let new_id = velopwl_ir::edit::update_element(&mut ir, id, patch)?;
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "update_element", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "id": new_id,
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags)
+            }))
+        }
+        "remove_element" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: id")?;
+            velopwl_ir::edit::remove_element(&mut ir, id)?;
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "remove_element", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "removed": id,
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags)
+            }))
+        }
+        "connect_pins" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let src_id = args
+                .get("src_id")
+                .or_else(|| args.get("element_id"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: src_id")?;
+            let src_pin = args
+                .get("src_pin")
+                .or_else(|| args.get("pin"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: src_pin")?;
+            let dst_id = args.get("dst_id").and_then(|x| x.as_str());
+            let dst_pin = args.get("dst_pin").and_then(|x| x.as_str());
+            let net_name = args
+                .get("net")
+                .or_else(|| args.get("net_name"))
+                .and_then(|x| x.as_str());
+            let net = velopwl_ir::edit::connect_pins(&mut ir, src_id, src_pin, dst_id, dst_pin, net_name)?;
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "connect_pins", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "net": net,
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags)
+            }))
+        }
+        "add_port" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let el_id = args
+                .get("element_id")
+                .or_else(|| args.get("id"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: element_id")?;
+            let net = args
+                .get("net")
+                .or_else(|| args.get("signal"))
+                .or_else(|| args.get("probe"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: net")?;
+            let weight = args.get("weight").and_then(|x| x.as_f64());
+            let desc = velopwl_ir::edit::add_port(&mut ir, el_id, net, weight)?;
+            let diags = velopwl_ir::validate(&ir);
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "add_port", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "detail": desc,
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags)
+            }))
+        }
+        "set_parameter" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let param = args
+                .get("param")
+                .or_else(|| args.get("name"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: param")?;
+            let val = args
+                .get("value")
+                .and_then(|x| x.as_f64())
+                .ok_or("missing numeric argument: value")?;
+            velopwl_ir::edit::set_parameter(&mut ir, param, val)?;
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            let sim = run_live_simulation(&ir, "all").ok();
+            broadcast_canvas(&state, "set_parameter", &ir, sim.clone());
+            Ok(json!({
+                "ok": true,
+                "param": param,
+                "value": val,
+                "simulation": sim
+            }))
+        }
+        "run_simulation" => {
+            let ir = if let Some(c) = args.get("circuit") {
+                let parsed = parse_circuit(c)?;
+                *state.canvas.write().unwrap() = Some(parsed.clone());
+                parsed
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("all");
+            let sim = run_live_simulation(&ir, mode)?;
+            broadcast_canvas(&state, "run_simulation", &ir, Some(sim.clone()));
+            Ok(sim)
+        }
+        "analyze_stability" => {
+            let ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let diags = velopwl_ir::validate(&ir);
+            if !diags.is_empty() {
+                return Ok(json!({"valid": false, "diagnostics": diag_json(&diags)}));
+            }
+            let (pop, st) = stability_svc::run_full_stability(&ir)?;
+            Ok(json!({
+                "valid": true,
+                "metrics": metrics_json(&pop.metrics),
+                "stability": serde_json::to_value(&st).unwrap_or(Value::Null)
+            }))
+        }
+        "run_monte_carlo" => {
+            let ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let req: velopwl_core::montecarlo::MonteCarloRequest =
+                serde_json::from_value(args.clone()).map_err(|e| format!("invalid montecarlo args: {e}"))?;
+            let res = velopwl_core::montecarlo::run_monte_carlo(&ir, &req)?;
+            Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
+        }
+        "design_compensator" => {
+            let mut ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            apply_overrides(&mut ir, args.get("overrides"));
+            let comp_type = args
+                .get("comp_type")
+                .or_else(|| args.get("type"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("type3");
+            let r1_ohm = args
+                .get("r1_ohm")
+                .or_else(|| args.get("r1_ref"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(10_000.0);
+            let manual_fugf = args
+                .get("f_ugf")
+                .or_else(|| args.get("f_ugf_hz"))
+                .and_then(|x| x.as_f64());
+            let design = if let Some(f_ugf_hz) = manual_fugf {
+                let (plant_pts, _) = velopwl_core::compensator::extract_plant_bode(&ir, 10.0, 500_000.0)
+                    .unwrap_or_else(|_| (Vec::new(), 100_000.0));
+                let spec = velopwl_core::compensator::CompensatorSpec {
+                    comp_type: comp_type.to_string(),
+                    f_ugf_hz,
+                    f_z1_hz: args
+                        .get("f_z1")
+                        .or_else(|| args.get("f_z1_hz"))
+                        .and_then(|x| x.as_f64()),
+                    f_p1_hz: args
+                        .get("f_p1")
+                        .or_else(|| args.get("f_p1_hz"))
+                        .and_then(|x| x.as_f64()),
+                    f_z2_hz: args
+                        .get("f_z2")
+                        .or_else(|| args.get("f_z2_hz"))
+                        .and_then(|x| x.as_f64()),
+                    f_p2_hz: args
+                        .get("f_p2")
+                        .or_else(|| args.get("f_p2_hz"))
+                        .and_then(|x| x.as_f64()),
+                    r1_ohm,
+                };
+                let bom = velopwl_core::compensator::synthesize_rc_bom(&spec);
+                let (p_fc, p_pm, p_gm) = velopwl_core::compensator::predict_loop_margins(&spec, &plant_pts);
+                velopwl_core::compensator::CompDesignResult {
+                    spec,
+                    bom,
+                    predicted_fc_hz: p_fc,
+                    predicted_phase_margin_deg: p_pm,
+                    predicted_gain_margin_db: p_gm,
+                    phase_boost_deg: 0.0,
+                    notes: vec!["Manual pole-zero specification".into()],
+                }
+            } else {
+                let fsw = Netlist::from_ir(&ir)
+                    .ok()
+                    .and_then(|n| n.switching_period().map(|p| 1.0 / p))
+                    .unwrap_or(100_000.0);
+                let target_fc = args
+                    .get("target_fc_hz")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(fsw * 0.1);
+                let target_pm = args.get("target_pm_deg").and_then(|x| x.as_f64()).unwrap_or(60.0);
+                velopwl_core::compensator::design_compensator_closed_loop(
+                    &ir, comp_type, target_fc, target_pm, r1_ohm,
+                )
+            };
+            let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut applied_id: Option<String> = None;
+            let mut sim: Option<Value> = None;
+            if apply {
+                let cid = args.get("comp_id").and_then(|x| x.as_str());
+                if let Ok(updated_id) =
+                    velopwl_core::compensator::apply_compensator_to_ir(&mut ir, &design.spec, cid)
+                {
+                    applied_id = Some(updated_id);
+                    *state.canvas.write().unwrap() = Some(ir.clone());
+                    sim = run_live_simulation(&ir, "all").ok();
+                    broadcast_canvas(&state, "design_compensator", &ir, sim.clone());
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "design": serde_json::to_value(&design).unwrap_or(Value::Null),
+                "applied_id": applied_id,
+                "simulation": sim
+            }))
+        }
+        "run_fft_spectrum" => {
+            let ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let signal = args.get("signal").and_then(|x| x.as_str()).unwrap_or("vout");
+            let cycles = args.get("cycles").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
+            let n_bins = args.get("n_bins").and_then(|x| x.as_u64()).unwrap_or(512) as usize;
+            let (t, y) = velopwl_core::compensator::extract_pop_waveform_series(&ir, signal, cycles)?;
+            let fft = velopwl_core::compensator::compute_fft(&t, &y, n_bins)
+                .ok_or_else(|| "FFT requires at least 8 samples".to_string())?;
+            Ok(json!({
+                "ok": true,
+                "signal": signal,
+                "cycles": cycles,
+                "fft": serde_json::to_value(&fft).unwrap_or(Value::Null)
+            }))
+        }
+        "measure_waveform" => {
+            let ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let signal = args.get("signal").and_then(|x| x.as_str()).unwrap_or("vout");
+            let cycles = args.get("cycles").and_then(|x| x.as_u64()).unwrap_or(2) as usize;
+            let t_a = args.get("t_a").and_then(|x| x.as_f64());
+            let t_b = args.get("t_b").and_then(|x| x.as_f64());
+            let (t, y) = velopwl_core::compensator::extract_pop_waveform_series(&ir, signal, cycles)?;
+            let meas = velopwl_core::compensator::measure_series(signal, &t, &y, t_a, t_b)
+                .ok_or_else(|| "measurement requires at least 2 samples".to_string())?;
+            Ok(json!({
+                "ok": true,
+                "measurement": serde_json::to_value(&meas).unwrap_or(Value::Null)
+            }))
+        }
+        "optimize_design" => {
+            let mut ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            apply_overrides(&mut ir, args.get("overrides"));
+            let req: velopwl_core::compensator::OptimizeRequest = serde_json::from_value(args.clone())
+                .map_err(|e| format!("invalid optimize_design args: {e}"))?;
+            let res = velopwl_core::compensator::optimize_design(&ir, &req)?;
+            let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut sim = None;
+            if apply {
+                *state.canvas.write().unwrap() = Some(res.optimized_ir.clone());
+                sim = run_live_simulation(&res.optimized_ir, "all").ok();
+                broadcast_canvas(&state, "optimize_design", &res.optimized_ir, sim.clone());
+            }
+            Ok(json!({
+                "ok": true,
+                "converged": res.converged,
+                "evaluations": res.evaluations,
+                "elapsed_ms": res.elapsed_ms,
+                "best_params": res.best_params,
+                "before": res.before,
+                "after": res.after,
+                "optimized_circuit": serde_json::to_value(&res.optimized_ir).unwrap_or(Value::Null),
+                "applied": apply,
+                "simulation": sim
+            }))
+        }
+        "run_step_response" => {
+            let mut ir = if let Some(c) = args.get("circuit") {
+                parse_circuit(c)?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            apply_overrides(&mut ir, args.get("overrides"));
+            let req: velopwl_core::step::StepResponseRequest = serde_json::from_value(args.clone())
+                .map_err(|e| format!("invalid run_step_response args: {e}"))?;
+            let res = velopwl_core::step::run_step_response(&ir, &req)?;
+            Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
+        }
+        "transform_element" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: id")?;
+            let x = args.get("x").and_then(|v| v.as_f64());
+            let y = args.get("y").and_then(|v| v.as_f64());
+            let rot = args
+                .get("rot")
+                .or_else(|| args.get("rotation"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            let flip_x = args
+                .get("flip_x")
+                .or_else(|| args.get("flipX"))
+                .and_then(|v| v.as_bool());
+            let flip_y = args
+                .get("flip_y")
+                .or_else(|| args.get("flipY"))
+                .and_then(|v| v.as_bool());
+            let layout = velopwl_ir::edit::transform_element(&mut ir, id, x, y, rot, flip_x, flip_y)?;
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "transform_element", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)
+            }))
+        }
+        "manage_subcircuit" => {
+            let mut ir = ensure_canvas_circuit(&state);
+            let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("group");
+            let gid = args
+                .get("group_id")
+                .or_else(|| args.get("id"))
+                .and_then(|x| x.as_str());
+            let gname = args.get("name").and_then(|x| x.as_str());
+            let members: Option<Vec<String>> = args
+                .get("members")
+                .and_then(|x| x.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+            let collapsed = args.get("collapsed").and_then(|x| x.as_bool());
+            let detail = velopwl_ir::edit::manage_subcircuit(
+                &mut ir,
+                action,
+                gid,
+                gname,
+                members.as_deref(),
+                collapsed,
+            )?;
+            *state.canvas.write().unwrap() = Some(ir.clone());
+            broadcast_canvas(&state, "manage_subcircuit", &ir, None);
+            Ok(json!({
+                "ok": true,
+                "detail": detail,
+                "groups": serde_json::to_value(&ir.groups).unwrap_or(Value::Null)
+            }))
+        }
+        "synthesize_converter" => {
+            let spec: velopwl_core::design::DesignSpec =
+                serde_json::from_value(args.clone()).map_err(|e| format!("invalid DesignSpec: {e}"))?;
+            let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(true);
+            let report = velopwl_core::design::synthesize_converter(&spec)?;
+            if apply {
+                *state.canvas.write().unwrap() = Some(report.circuit.clone());
+                let sim = run_live_simulation(&report.circuit, "all").ok();
+                broadcast_canvas(&state, "synthesize_converter", &report.circuit, sim);
+            }
+            Ok(json!({
+                "ok": true,
+                "applied": apply,
+                "report": serde_json::to_value(&report).unwrap_or(Value::Null)
+            }))
+        }
+        "generate_design_report" => {
+            let ir = if args.get("circuit").is_some() {
+                parse_circuit(&args["circuit"])?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let svg = args.get("schematic_svg").and_then(|x| x.as_str());
+            let doc = velopwl_core::design::generate_design_report(&ir, svg)?;
+            Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
+        }
+        "export_netlist" => {
+            let ir = if args.get("circuit").is_some() {
+                parse_circuit(&args["circuit"])?
+            } else {
+                ensure_canvas_circuit(&state)
+            };
+            let fmt = args.get("format").and_then(|x| x.as_str()).unwrap_or("spice");
+            let exported = match fmt.to_ascii_lowercase().as_str() {
+                "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
+                "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
+                _ => velopwl_importer::export_spice_netlist(&ir),
+            };
+            Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
+        }
+        _ => Err(format!("unknown canvas tool: {name}")),
+    }
 }
 
 fn ws_run(msg: &Value) -> Value {
@@ -1344,7 +1408,11 @@ fn ws_run(msg: &Value) -> Value {
         if run_ac {
             let req_mode = msg.get("acMode").and_then(|x| x.as_str()).unwrap_or("auto");
             let chosen = if req_mode == "auto" {
-                if has_control(&ir) { "gvr" } else { "gvd" }
+                if has_control(&ir) {
+                    "gvr"
+                } else {
+                    "gvd"
+                }
             } else {
                 req_mode
             };
@@ -1366,14 +1434,12 @@ fn ws_run(msg: &Value) -> Value {
                         .unwrap_or_else(|| "VREF".to_string())
                 });
             let out_node_req = msg.get("outputNode").and_then(|x| x.as_str());
-            let out_node = out_node_req
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    net.node_names
-                        .get(net.output_node_index())
-                        .cloned()
-                        .unwrap_or_else(|| "vout".to_string())
-                });
+            let out_node = out_node_req.map(|s| s.to_string()).unwrap_or_else(|| {
+                net.node_names
+                    .get(net.output_node_index())
+                    .cloned()
+                    .unwrap_or_else(|| "vout".to_string())
+            });
             let (ac, src_label) = match chosen {
                 "gvr" => (
                     sweep_vsource_to_node(&net, &p, &sid, out_node_req, &AcOptions::default()),
@@ -1446,10 +1512,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
 }
 
-async fn no_cache_html(
-    req: axum::http::Request<axum::body::Body>,
-    next: Next,
-) -> axum::response::Response {
+async fn no_cache_html(req: axum::http::Request<axum::body::Body>, next: Next) -> axum::response::Response {
     let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
     if path == "/" || path.ends_with(".html") {
@@ -1461,9 +1524,7 @@ async fn no_cache_html(
     resp
 }
 
-async fn api_design_synthesize(
-    ExtractJson(body): ExtractJson<Value>,
-) -> Result<Json<Value>, ApiErr> {
+async fn api_design_synthesize(ExtractJson(body): ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let spec: velopwl_core::design::DesignSpec =
             serde_json::from_value(body).map_err(|e| format!("invalid design spec: {e}"))?;
@@ -1476,9 +1537,7 @@ async fn api_design_synthesize(
     Ok(Json(res))
 }
 
-async fn api_design_report(
-    ExtractJson(body): ExtractJson<Value>,
-) -> Result<Json<Value>, ApiErr> {
+async fn api_design_report(ExtractJson(body): ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let mut ir = circuit_from_body(&body)?;
         apply_overrides(&mut ir, body.get("overrides"));
@@ -1492,16 +1551,11 @@ async fn api_design_report(
     Ok(Json(res))
 }
 
-async fn api_export_netlist(
-    ExtractJson(body): ExtractJson<Value>,
-) -> Result<Json<Value>, ApiErr> {
+async fn api_export_netlist(ExtractJson(body): ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let mut ir = circuit_from_body(&body)?;
         apply_overrides(&mut ir, body.get("overrides"));
-        let fmt = body
-            .get("format")
-            .and_then(|x| x.as_str())
-            .unwrap_or("spice");
+        let fmt = body.get("format").and_then(|x| x.as_str()).unwrap_or("spice");
         let exported = match fmt.to_ascii_lowercase().as_str() {
             "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
             "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
@@ -1548,10 +1602,44 @@ pub fn discover_static_dir() -> Option<PathBuf> {
     None
 }
 
+async fn serve_index_html(State(state): State<AppState>) -> Response {
+    let Some(dir) = state.static_dir.as_ref() else {
+        return (StatusCode::NOT_FOUND, "static UI is not bundled").into_response();
+    };
+    let path = dir.join("index.html");
+    let Ok(mut html) = std::fs::read_to_string(&path) else {
+        return (StatusCode::NOT_FOUND, "index.html not found").into_response();
+    };
+    let meta = format!("<meta name=\"velopwl-token\" content=\"{}\" />", state.api_token);
+    if let Some(idx) = html.find("</head>") {
+        html.insert_str(idx, &meta);
+    } else {
+        html.insert_str(0, &meta);
+    }
+    let mut resp = (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+            ),
+        ],
+        html,
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, auth::session_cookie_header(&state.api_token));
+    resp
+}
+
 pub fn build_router(static_dir: Option<PathBuf>) -> Router {
-    let state = AppState::new();
-    let api = Router::new()
+    let state = AppState::with_static_dir(static_dir.clone());
+    let mut api = Router::new()
         .route("/api/health", get(health))
+        .route("/api/session", get(auth::api_session))
         .route("/api/examples", get(examples))
         .route("/api/validate", post(api_validate))
         .route("/api/pop", post(api_pop))
@@ -1565,7 +1653,10 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/design/report", post(api_design_report))
         .route("/api/export/netlist", post(api_export_netlist))
         .route("/api/llm/status", get(llm::api_llm_status))
-        .route("/api/llm/config", get(llm::api_llm_get_config).post(llm::api_llm_save_config))
+        .route(
+            "/api/llm/config",
+            get(llm::api_llm_get_config).post(llm::api_llm_save_config),
+        )
         .route("/api/llm/models", post(llm::api_llm_models))
         .route("/api/llm/test", post(llm::api_llm_test))
         .route("/api/llm/chat", post(llm::api_llm_chat))
@@ -1574,27 +1665,43 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/plugins/toggle", post(plugins::api_plugins_toggle))
         .route("/api/plugins/install", post(plugins::api_plugins_install))
         .route("/api/plugins/sdk.js", get(plugins::api_plugins_sdk))
-        .route("/api/plugins/{id}", axum::routing::delete(plugins::api_plugins_delete))
+        .route(
+            "/api/plugins/{id}",
+            axum::routing::delete(plugins::api_plugins_delete),
+        )
         .route("/api/plugins/{id}/asset/{*path}", get(plugins::api_plugins_asset))
         .route("/api/update/check", get(updater::api_update_check))
         .route("/api/update/apply", post(updater::api_update_apply))
-        .route("/api/projects", get(projects::api_projects_list).post(projects::api_projects_save))
+        .route(
+            "/api/projects",
+            get(projects::api_projects_list).post(projects::api_projects_save),
+        )
         .route("/api/projects/migrate", post(projects::api_projects_migrate))
-        .route("/api/projects/{id}", axum::routing::delete(projects::api_projects_delete))
-        .route("/api/scope/snapshot", get(api_scope_snapshot_get).post(api_scope_snapshot_post))
+        .route(
+            "/api/projects/{id}",
+            axum::routing::delete(projects::api_projects_delete),
+        )
+        .route(
+            "/api/scope/snapshot",
+            get(api_scope_snapshot_get).post(api_scope_snapshot_post),
+        )
         .route("/api/canvas", get(api_canvas_get))
         .route("/api/canvas/sync", post(api_canvas_sync))
         .route("/api/canvas/tool", post(api_canvas_tool))
-        .route("/ws/sim", get(ws_sim))
-        .with_state(state)
-        .layer(CorsLayer::permissive());
+        .route("/ws/sim", get(ws_sim));
+    if static_dir.is_some() {
+        api = api
+            .route("/", get(serve_index_html))
+            .route("/index.html", get(serve_index_html));
+    }
+    let mut api = api.with_state(state);
     if let Some(dir) = static_dir {
         let index = dir.join("index.html");
-        api.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
-            .layer(middleware::from_fn(no_cache_html))
-    } else {
-        api
+        api = api.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)));
     }
+    api.layer(middleware::from_fn(no_cache_html))
+        .layer(middleware::from_fn(auth::guard_local_requests))
+        .layer(auth::cors_layer())
 }
 
 #[cfg(test)]
@@ -1620,10 +1727,17 @@ mod audit_regression_tests {
             assert!(orig_pop.converged, "{name} original POP must converge");
 
             let exported = velopwl_importer::export_sxsch(&orig, "sxsch");
-            assert!(exported.warnings.is_empty(), "{name} export warnings: {:?}", exported.warnings);
+            assert!(
+                exported.warnings.is_empty(),
+                "{name} export warnings: {:?}",
+                exported.warnings
+            );
             let re = velopwl_importer::import_sxsch(&exported.content, name).unwrap();
             let diags = velopwl_ir::validate(&re.circuit);
-            assert!(diags.is_empty(), "{name} re-imported validation errors: {diags:?}");
+            assert!(
+                diags.is_empty(),
+                "{name} re-imported validation errors: {diags:?}"
+            );
 
             let re_net = make_net(&re.circuit).expect("re-imported netlist must compile cleanly");
             let re_pop = pop_auto(&re_net);
@@ -1652,7 +1766,10 @@ mod audit_regression_tests {
             "COT template must regulate near 1.20V, got {:.4}V",
             tr.metrics.vout_avg
         );
-        assert!(tr.metrics.efficiency_valid, "steady-state COT efficiency should be valid");
+        assert!(
+            tr.metrics.efficiency_valid,
+            "steady-state COT efficiency should be valid"
+        );
 
         // Audit finding #5b: pure RC discharge with no switching period MUST NOT report fake 100% efficiency
         let discharge_ir: CircuitIR = serde_json::from_str(r#"{
@@ -1672,7 +1789,13 @@ mod audit_regression_tests {
         }"#).unwrap();
         let dnet = make_net(&discharge_ir).unwrap();
         let dtr = run_transient(&dnet);
-        assert!(!dtr.metrics.efficiency_valid, "non-switching discharge must mark efficiency_valid=false");
-        assert!(dtr.metrics.efficiency_pct < 1.0, "non-switching discharge must never report 100% efficiency");
+        assert!(
+            !dtr.metrics.efficiency_valid,
+            "non-switching discharge must mark efficiency_valid=false"
+        );
+        assert!(
+            dtr.metrics.efficiency_pct < 1.0,
+            "non-switching discharge must never report 100% efficiency"
+        );
     }
 }
