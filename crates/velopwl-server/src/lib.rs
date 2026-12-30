@@ -991,11 +991,12 @@ async fn api_canvas_tool(
                 }))
             }
             "optimize_design" => {
-                let ir = if let Some(c) = args.get("circuit") {
+                let mut ir = if let Some(c) = args.get("circuit") {
                     parse_circuit(c)?
                 } else {
                     ensure_canvas_circuit(&state)
                 };
+                apply_overrides(&mut ir, args.get("overrides"));
                 let req: velopwl_core::compensator::OptimizeRequest =
                     serde_json::from_value(args.clone()).map_err(|e| format!("invalid optimize_design args: {e}"))?;
                 let res = velopwl_core::compensator::optimize_design(&ir, &req)?;
@@ -1014,9 +1015,22 @@ async fn api_canvas_tool(
                     "best_params": res.best_params,
                     "before": res.before,
                     "after": res.after,
+                    "optimized_circuit": serde_json::to_value(&res.optimized_ir).unwrap_or(Value::Null),
                     "applied": apply,
                     "simulation": sim
                 }))
+            }
+            "run_step_response" => {
+                let mut ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                apply_overrides(&mut ir, args.get("overrides"));
+                let req: velopwl_core::step::StepResponseRequest =
+                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid run_step_response args: {e}"))?;
+                let res = velopwl_core::step::run_step_response(&ir, &req)?;
+                Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
             }
             _ => Err(format!("unknown canvas tool: {name}")),
         }

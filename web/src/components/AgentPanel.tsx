@@ -307,6 +307,26 @@ const LIVE_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "run_step_response",
+      description:
+        "Run a zero-startup POP-seeded Load Step or Line Step large-signal transient verification, measuring undershoot (V/%), overshoot (V/%), settling time (s), recovery excursion, and peak inductor current.",
+      parameters: {
+        type: "object",
+        properties: {
+          step_kind: { type: "string", enum: ["load", "line"] },
+          step_delta: { type: "number" },
+          pre_time_s: { type: "number" },
+          pulse_width_s: { type: "number" },
+          post_time_s: { type: "number" },
+          edge_time_s: { type: "number" },
+          settle_band_pct: { type: "number" },
+        },
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the live EDA Agent inside VeloPWL (a PWL power electronics simulator).
@@ -632,7 +652,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           <div className="el-section">
             <div className="row" style={{ marginBottom: 6 }}>
               <span className="section-label" style={{ marginBottom: 0 }}>
-                MCP 实时画布接入（22 个工具）
+                MCP 实时画布接入（23 个工具）
               </span>
               <button type="button" className="btn btn-xs" onClick={handleCopyMcp}>
                 {copiedMcp ? <Check size={11} /> : <Copy size={11} />}
@@ -640,13 +660,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               </button>
             </div>
             <p className="muted" style={{ margin: "0 0 6px" }}>
-              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、连线、设计 I/II/III 型补偿、跑 FFT/蒙特卡洛/优化并同步至本页面：
+              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、连线、设计 I/II/III 型补偿、跑负载/线性阶跃、FFT/蒙特卡洛/优化并同步至本页面：
             </p>
             <pre className="json-mini">{MCP_SNIPPET}</pre>
             <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
               <strong>画布绘图 (10)：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · connect_pins · add_port · set_parameter · run_simulation
               <br />
-              <strong>仿真与设计 (12)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · import_model
+              <strong>仿真与设计 (13)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · run_step_response · import_model
             </div>
           </div>
         </div>

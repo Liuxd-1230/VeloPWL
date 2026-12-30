@@ -178,3 +178,77 @@ fn m9_fft_measure_and_optimizer_tools_work_end_to_end() {
         opt.after.vout_ripple_pp
     );
 }
+
+#[test]
+fn m10_step_response_and_open_loop_stability_audit() {
+    use velopwl_core::step::{run_step_response, StepResponseRequest};
+
+    // 1. Load step (+1A) on M9 Type III closed-loop Buck from POP steady state
+    let m9 = m9_buck_ir();
+    let load_step = run_step_response(
+        &m9,
+        &StepResponseRequest {
+            step_kind: "load".into(),
+            step_delta: 1.0,
+            pre_time_s: 40e-6,
+            pulse_width_s: 250e-6,
+            post_time_s: 250e-6,
+            edge_time_s: 1e-6,
+            settle_band_pct: 1.0,
+            max_points: 1200,
+        },
+    )
+    .unwrap();
+    assert!(load_step.converged);
+    assert!((load_step.vout_pre_v - 5.0).abs() < 0.02);
+    assert!(
+        load_step.undershoot_v > 0.005 && load_step.undershoot_v < 0.3,
+        "Load step +1A undershoot should be physically reasonable (5mV..300mV), got {:.4}V",
+        load_step.undershoot_v
+    );
+    assert!(
+        load_step.settle_time_s.is_some(),
+        "Well-compensated Type III Buck must settle within 250us"
+    );
+    assert!(load_step.recovery_overshoot_v > 0.005);
+
+    // 2. Line step (+3V on Vin)
+    let line_step = run_step_response(
+        &m9,
+        &StepResponseRequest {
+            step_kind: "line".into(),
+            step_delta: 3.0,
+            pre_time_s: 40e-6,
+            pulse_width_s: 250e-6,
+            post_time_s: 250e-6,
+            edge_time_s: 1e-6,
+            settle_band_pct: 1.0,
+            max_points: 1200,
+        },
+    )
+    .unwrap();
+    assert!(line_step.converged);
+    assert!(line_step.overshoot_v > 0.002 && line_step.settle_time_s.is_some());
+
+    // 3. Open-loop Buck must NOT receive a bogus closed-loop phase-margin warning from Gvd,
+    //    and once LC tank is damped (esr=0.15 Ohm) it reports HEALTHY.
+    let mut ccm = ccm_buck_ir();
+    for e in &mut ccm.elements {
+        if let Element::Capacitor { esr, .. } = e {
+            *esr = Some(NumExpr::Number(0.15));
+        }
+    }
+    let net = Netlist::from_ir(&ccm).unwrap();
+    let pop = solve_pop(&net);
+    let gvd = sweep_control_to_output(&net, &pop, &AcOptions::default());
+    let st = analyze_stability(&net, &pop, Some(("gvd", &gvd)));
+    assert!(
+        !st.recommendations.iter().any(|r| r.contains("相位裕度")),
+        "Open-loop Gvd should not emit closed-loop PM warnings: {:?}",
+        st.recommendations
+    );
+    assert_eq!(
+        st.overall_health, "HEALTHY",
+        "Well-damped open-loop Buck should report HEALTHY (not MARGINAL from Gvd phase)"
+    );
+}

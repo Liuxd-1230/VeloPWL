@@ -1,26 +1,95 @@
 import { useEffect, useMemo, useState } from "react";
-import { Play, Shuffle, SlidersHorizontal } from "lucide-react";
+import { Check, Play, Shuffle, SlidersHorizontal, Sparkles, Zap } from "lucide-react";
 import type uPlot from "uplot";
-import { apiMonteCarlo, apiSweep } from "../api";
+import { apiCanvasTool, apiMonteCarlo, apiSweep } from "../api";
 import type {
   CircuitIR,
   MonteCarloResponse,
   ParamTolerance,
   SweepResponse,
 } from "../types";
-import { formatFreq, formatSI, paramUnitHint, parseSIInput } from "../lib/format";
+import { formatFreq, formatSI, formatTime, paramUnitHint, parseSIInput } from "../lib/format";
 import { ModalDialog } from "./ModalDialog";
 import { UplotChart, type ChartAxisSpec, type ChartSeriesSpec } from "./UplotChart";
 
+export type AnalysisDialogMode = "sweep" | "mc" | "step" | "optimize";
+
 interface SweepDialogProps {
   open: boolean;
+  initialMode?: AnalysisDialogMode;
   circuit: CircuitIR | null;
+  overrides?: Record<string, number>;
   themeKey: string;
+  onApplyCircuit?: (next: CircuitIR) => void;
   onClose: () => void;
 }
 
-export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogProps) {
-  const [mode, setMode] = useState<"sweep" | "mc">("sweep");
+interface StepResData {
+  converged: boolean;
+  step_kind: string;
+  step_delta: number;
+  target_name: string;
+  elapsed_ms: number;
+  vout_pre_v: number;
+  vout_settled_step_v: number;
+  undershoot_v: number;
+  undershoot_pct: number;
+  overshoot_v: number;
+  overshoot_pct: number;
+  settle_time_s: number | null;
+  recovery_overshoot_v: number;
+  recovery_undershoot_v: number;
+  recovery_settle_time_s: number | null;
+  il_peak_a: number;
+  il_min_a: number;
+  waveform: { t: number[]; vout: number[]; il: number[] };
+}
+
+interface OptParamRow {
+  name: string;
+  enabled: boolean;
+  min: string;
+  max: string;
+  logScale: boolean;
+}
+
+interface OptResData {
+  converged: boolean;
+  evaluations: number;
+  elapsed_ms: number;
+  best_params: [string, number][];
+  before: {
+    vout_avg: number;
+    vout_ripple_pp: number;
+    efficiency_pct: number;
+    max_eig_mag: number;
+    phase_margin_deg: number | null;
+    cost: number;
+  };
+  after: {
+    vout_avg: number;
+    vout_ripple_pp: number;
+    efficiency_pct: number;
+    max_eig_mag: number;
+    phase_margin_deg: number | null;
+    cost: number;
+  };
+  optimized_circuit?: CircuitIR;
+}
+
+export function SweepDialog({
+  open,
+  initialMode,
+  circuit,
+  overrides,
+  themeKey,
+  onApplyCircuit,
+  onClose,
+}: SweepDialogProps) {
+  const [mode, setMode] = useState<AnalysisDialogMode>(initialMode ?? "sweep");
+  useEffect(() => {
+    if (open && initialMode) setMode(initialMode);
+  }, [open, initialMode]);
   const paramNames = useMemo(() => Object.keys(circuit?.parameters ?? {}), [circuit]);
 
   // ── 1. Sweep state ──
@@ -42,6 +111,26 @@ export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogPro
   const [mcErr, setMcErr] = useState<string | null>(null);
   const [mcRes, setMcRes] = useState<MonteCarloResponse | null>(null);
 
+  // ── 3. Dynamic Step Response state (Load / Line Step) ──
+  const [stepKind, setStepKind] = useState<"load" | "line">("load");
+  const [stepDelta, setStepDelta] = useState<string>("1.0");
+  const [stepWidth, setStepWidth] = useState<string>("300u");
+  const [stepEdge, setStepEdge] = useState<string>("1u");
+  const [stepBandPct, setStepBandPct] = useState<string>("1.0");
+  const [stepBusy, setStepBusy] = useState(false);
+  const [stepErr, setStepErr] = useState<string | null>(null);
+  const [stepRes, setStepRes] = useState<StepResData | null>(null);
+
+  // ── 4. Parallel Design Optimizer state ──
+  const [optParams, setOptParams] = useState<OptParamRow[]>([]);
+  const [optTargetVout, setOptTargetVout] = useState<string>("");
+  const [optMaxRippleMv, setOptMaxRippleMv] = useState<string>("5");
+  const [optMinPm, setOptMinPm] = useState<string>("55");
+  const [optMinEff, setOptMinEff] = useState<string>("");
+  const [optBusy, setOptBusy] = useState(false);
+  const [optErr, setOptErr] = useState<string | null>(null);
+  const [optRes, setOptRes] = useState<OptResData | null>(null);
+
   useEffect(() => {
     if (paramNames.length > 0 && !paramNames.includes(param)) {
       const def = paramNames.includes("Rload") ? "Rload" : paramNames[0];
@@ -57,7 +146,45 @@ export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogPro
       }))
     );
     setMcRes(null);
-  }, [paramNames, param]);
+    setStepRes(null);
+    setOptRes(null);
+
+    // Populate tunable optimizer rows (circuit $Params + COMP fields if present)
+    const rows: OptParamRow[] = [];
+    for (const p of paramNames) {
+      if (["Vin", "Vref", "fsw", "Tsw"].includes(p)) continue;
+      const base = circuit?.parameters?.[p] ?? 1;
+      if (!(base > 0)) continue;
+      rows.push({
+        name: p,
+        enabled: p === "L" || p === "C",
+        min: formatSI(base * 0.3, "", 3),
+        max: formatSI(base * 3.0, "", 3),
+        logScale: true,
+      });
+    }
+    const comp = circuit?.elements.find((e) => e.kind === "compensator");
+    if (comp) {
+      const fUgf = typeof comp.f_ugf === "number" ? comp.f_ugf : 1200;
+      rows.push({
+        name: `${comp.id}.f_ugf`,
+        enabled: true,
+        min: formatSI(Math.max(50, fUgf * 0.25), "", 3),
+        max: formatSI(fUgf * 4.0, "", 3),
+        logScale: true,
+      });
+      if (typeof comp.f_z1 === "number") {
+        rows.push({
+          name: `${comp.id}.f_z1`,
+          enabled: false,
+          min: formatSI(Math.max(50, comp.f_z1 * 0.3), "", 3),
+          max: formatSI(comp.f_z1 * 3.0, "", 3),
+          logScale: true,
+        });
+      }
+    }
+    setOptParams(rows);
+  }, [circuit, paramNames, param]);
 
   function fillPresetForParam(p: string) {
     setParam(p);
@@ -123,6 +250,80 @@ export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogPro
       setMcErr(String(e?.message ?? e));
     } finally {
       setMcBusy(false);
+    }
+  }
+
+  async function runStep() {
+    if (!circuit) return;
+    const delta = parseSIInput(stepDelta);
+    const width = parseSIInput(stepWidth) ?? 300e-6;
+    const edge = parseSIInput(stepEdge) ?? 1e-6;
+    const band = Number(stepBandPct) || 1.0;
+    if (delta === null || delta === 0) {
+      setStepErr("请输入非零阶跃幅值（例如负载 +1.0 A 或输入 +3.0 V）");
+      return;
+    }
+    setStepBusy(true);
+    setStepErr(null);
+    try {
+      const res = await apiCanvasTool("run_step_response", {
+        circuit,
+        overrides,
+        step_kind: stepKind,
+        step_delta: delta,
+        pre_time_s: Math.min(80e-6, width * 0.25),
+        pulse_width_s: width,
+        post_time_s: width,
+        edge_time_s: edge,
+        settle_band_pct: band,
+      });
+      setStepRes(res as StepResData);
+    } catch (e: any) {
+      setStepErr(String(e?.message ?? e));
+    } finally {
+      setStepBusy(false);
+    }
+  }
+
+  async function runOpt() {
+    if (!circuit) return;
+    const active = optParams
+      .filter((r) => r.enabled)
+      .map((r) => {
+        const min = parseSIInput(r.min);
+        const max = parseSIInput(r.max);
+        return min !== null && max !== null && max > min
+          ? { name: r.name, min, max, log_scale: r.logScale }
+          : null;
+      })
+      .filter((x): x is { name: string; min: number; max: number; log_scale: boolean } => x !== null);
+    if (active.length === 0) {
+      setOptErr("请至少勾选一个有效范围（min < max）的优化参数");
+      return;
+    }
+    setOptBusy(true);
+    setOptErr(null);
+    try {
+      const tv = optTargetVout.trim() ? Number(optTargetVout) : undefined;
+      const mr = optMaxRippleMv.trim() ? Number(optMaxRippleMv) / 1000 : undefined;
+      const pm = optMinPm.trim() ? Number(optMinPm) : undefined;
+      const ef = optMinEff.trim() ? Number(optMinEff) : undefined;
+      const res = await apiCanvasTool("optimize_design", {
+        circuit,
+        overrides,
+        params: active,
+        target_vout: Number.isFinite(tv) ? tv : undefined,
+        max_ripple_v: Number.isFinite(mr) && (mr as number) > 0 ? mr : undefined,
+        min_phase_margin_deg: Number.isFinite(pm) && (pm as number) > 0 ? pm : undefined,
+        min_efficiency_pct: Number.isFinite(ef) && (ef as number) > 0 ? ef : undefined,
+        max_iterations: 8,
+        apply: false,
+      });
+      setOptRes(res as OptResData);
+    } catch (e: any) {
+      setOptErr(String(e?.message ?? e));
+    } finally {
+      setOptBusy(false);
     }
   }
 
@@ -192,28 +393,64 @@ export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogPro
     []
   );
 
+  const stepChartData = useMemo<uPlot.AlignedData | null>(() => {
+    if (!stepRes?.waveform?.t?.length) return null;
+    return [stepRes.waveform.t, stepRes.waveform.vout, stepRes.waveform.il];
+  }, [stepRes]);
+
+  const stepSeries = useMemo<ChartSeriesSpec[]>(
+    () => [
+      { label: "Vout (V)", colorVar: "--ch1", fallbackColor: "#facc15", scale: "V" },
+      { label: "IL (A)", colorVar: "--ch2", fallbackColor: "#22d3ee", scale: "A" },
+    ],
+    []
+  );
+
+  const stepAxes = useMemo<ChartAxisSpec[]>(
+    () => [
+      { scale: "x", side: 2, size: 24, values: (_u, s) => s.map((v) => formatTime(v)) },
+      { scale: "V", side: 3, size: 66, values: (_u, s) => s.map((v) => `${v.toFixed(3)}V`) },
+      { scale: "A", side: 1, size: 54, values: (_u, s) => s.map((v) => `${v.toFixed(2)}A`) },
+    ],
+    []
+  );
+
   return (
     <ModalDialog
       open={open}
       onClose={onClose}
-      title="参数扫描 & 蒙特卡洛容差分析"
-      subtitle="后端 rayon 并行求解 · 支持单参扫描、随机容差分布与最坏情况检验"
+      title="高级分析与设计优化"
+      subtitle="后端 rayon 并行求解 · 参数扫描 / 蒙特卡洛容差 / 稳态起跑动态阶跃 / 多参数自动优化"
       wide
     >
-      <div className="seg" style={{ marginBottom: 12 }}>
+      <div className="seg" style={{ marginBottom: 12, flexWrap: "wrap" }}>
         <button
           type="button"
           className={mode === "sweep" ? "active" : ""}
           onClick={() => setMode("sweep")}
         >
-          <SlidersHorizontal size={13} /> 参数扫描 (Sweep)
+          <SlidersHorizontal size={13} /> 参数扫描
         </button>
         <button
           type="button"
           className={mode === "mc" ? "active" : ""}
           onClick={() => setMode("mc")}
         >
-          <Shuffle size={13} /> 蒙特卡洛容差 (Monte Carlo)
+          <Shuffle size={13} /> 蒙特卡洛
+        </button>
+        <button
+          type="button"
+          className={mode === "step" ? "active" : ""}
+          onClick={() => setMode("step")}
+        >
+          <Zap size={13} /> 动态阶跃 (Load/Line)
+        </button>
+        <button
+          type="button"
+          className={mode === "optimize" ? "active" : ""}
+          onClick={() => setMode("optimize")}
+        >
+          <Sparkles size={13} /> 自动优化
         </button>
       </div>
 
@@ -355,7 +592,7 @@ export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogPro
             </div>
           )}
         </>
-      ) : (
+      ) : mode === "mc" ? (
         <>
           <div className="form-grid" style={{ marginBottom: 10 }}>
             <label className="field">
@@ -545,6 +782,308 @@ export function SweepDialog({ open, circuit, themeKey, onClose }: SweepDialogPro
                     .join(", ")}
                 </div>
               )}
+            </div>
+          )}
+        </>
+      ) : mode === "step" ? (
+        <>
+          <div className="form-grid" style={{ marginBottom: 10 }}>
+            <label className="field">
+              <span>阶跃类型</span>
+              <select
+                className="input"
+                value={stepKind}
+                onChange={(e) => {
+                  const k = e.target.value as "load" | "line";
+                  setStepKind(k);
+                  setStepDelta(k === "load" ? "1.0" : "3.0");
+                }}
+              >
+                <option value="load">负载电流阶跃 (Load Step)</option>
+                <option value="line">输入电压阶跃 (Line Step)</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>{stepKind === "load" ? "突加电流 ΔI (A)" : "输入阶跃 ΔVin (V)"}</span>
+              <input
+                type="text"
+                className="input numeric"
+                value={stepDelta}
+                onChange={(e) => setStepDelta(e.target.value)}
+                placeholder={stepKind === "load" ? "1.0" : "3.0"}
+              />
+            </label>
+            <label className="field">
+              <span>脉宽 / 恢复窗</span>
+              <input
+                type="text"
+                className="input numeric"
+                value={stepWidth}
+                onChange={(e) => setStepWidth(e.target.value)}
+                placeholder="300u"
+              />
+            </label>
+            <label className="field">
+              <span>边沿时间 / 恢复容差 (%)</span>
+              <div className="btn-group">
+                <input
+                  type="text"
+                  className="input numeric"
+                  style={{ width: 70 }}
+                  value={stepEdge}
+                  onChange={(e) => setStepEdge(e.target.value)}
+                />
+                <input
+                  type="number"
+                  step="0.2"
+                  min={0.1}
+                  max={10}
+                  className="input numeric"
+                  style={{ width: 64 }}
+                  value={stepBandPct}
+                  onChange={(e) => setStepBandPct(e.target.value)}
+                />
+              </div>
+            </label>
+          </div>
+
+          <div className="row" style={{ marginBottom: 8 }}>
+            <span className="muted">
+              从 POP 周期稳态零启动直跑，自动量化突加下冲、卸荷过冲与恢复时间
+            </span>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void runStep()}
+              disabled={stepBusy || !circuit}
+            >
+              <Play size={14} /> {stepBusy ? "动态阶跃仿真中…" : "运行阶跃测试"}
+            </button>
+          </div>
+
+          {stepErr && <div className="alert-err">{stepErr}</div>}
+
+          {stepRes && (
+            <div className="sweep-results">
+              <div className="stab-summary-grid">
+                <div className="metric-card">
+                  <span className="m-label">最大下冲 ΔV_dip</span>
+                  <strong className={`m-val numeric ${stepRes.undershoot_pct < 3 ? "c4" : "c3"}`}>
+                    {formatSI(stepRes.undershoot_v, "V", 3)} ({stepRes.undershoot_pct.toFixed(2)}%)
+                  </strong>
+                  <span className="muted numeric">基准 {stepRes.vout_pre_v.toFixed(4)} V</span>
+                </div>
+                <div className="metric-card">
+                  <span className="m-label">突加过冲 / 卸荷回弹</span>
+                  <strong className="m-val numeric">
+                    {formatSI(stepRes.overshoot_v, "V", 3)} / {formatSI(stepRes.recovery_overshoot_v, "V", 3)}
+                  </strong>
+                  <span className="muted numeric">
+                    耗时 {stepRes.elapsed_ms.toFixed(1)} ms
+                  </span>
+                </div>
+                <div className="metric-card">
+                  <span className="m-label">恢复时间 t_settle ({stepBandPct}%)</span>
+                  <strong className="m-val numeric c2">
+                    {stepRes.settle_time_s !== null ? formatTime(stepRes.settle_time_s) : "未收敛"}
+                  </strong>
+                  <span className="muted numeric">
+                    卸荷恢复{" "}
+                    {stepRes.recovery_settle_time_s !== null
+                      ? formatTime(stepRes.recovery_settle_time_s)
+                      : "未收敛"}
+                  </span>
+                </div>
+                <div className="metric-card">
+                  <span className="m-label">电感电流谷 ~ 峰</span>
+                  <strong className="m-val numeric">
+                    {stepRes.il_min_a.toFixed(2)} ~ {stepRes.il_peak_a.toFixed(2)} A
+                  </strong>
+                  <span className="muted numeric">{stepRes.target_name}</span>
+                </div>
+              </div>
+
+              {stepChartData && (
+                <div className="sweep-chart-box" style={{ height: 220 }}>
+                  <UplotChart
+                    data={stepChartData}
+                    series={stepSeries}
+                    axes={stepAxes}
+                    themeKey={themeKey}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="form-grid" style={{ marginBottom: 10 }}>
+            <label className="field">
+              <span>目标 Vout (V, 可选)</span>
+              <input
+                type="number"
+                step="0.1"
+                className="input numeric"
+                value={optTargetVout}
+                onChange={(e) => setOptTargetVout(e.target.value)}
+                placeholder="保持现状"
+              />
+            </label>
+            <label className="field">
+              <span>最大纹波目标 (mV)</span>
+              <input
+                type="number"
+                step="0.5"
+                className="input numeric"
+                value={optMaxRippleMv}
+                onChange={(e) => setOptMaxRippleMv(e.target.value)}
+                placeholder="5"
+              />
+            </label>
+            <label className="field">
+              <span>最低相位裕度 PM (°)</span>
+              <input
+                type="number"
+                step="5"
+                className="input numeric"
+                value={optMinPm}
+                onChange={(e) => setOptMinPm(e.target.value)}
+                placeholder="55"
+              />
+            </label>
+            <label className="field">
+              <span>最低效率 η (%, 可选)</span>
+              <input
+                type="number"
+                step="1"
+                className="input numeric"
+                value={optMinEff}
+                onChange={(e) => setOptMinEff(e.target.value)}
+                placeholder="不限"
+              />
+            </label>
+          </div>
+
+          <div className="mc-tol-grid" style={{ marginBottom: 10 }}>
+            {optParams.map((r, idx) => (
+              <div key={r.name} className={`mc-tol-item ${r.enabled ? "on" : ""}`}>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={r.enabled}
+                    onChange={(e) =>
+                      setOptParams((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, enabled: e.target.checked } : x))
+                      )
+                    }
+                  />
+                  <span className="numeric" style={{ fontWeight: 600 }}>
+                    {r.name}
+                  </span>
+                </label>
+                <div className="btn-group">
+                  <input
+                    type="text"
+                    className="input-xs numeric"
+                    style={{ width: 58 }}
+                    value={r.min}
+                    onChange={(e) =>
+                      setOptParams((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, min: e.target.value } : x))
+                      )
+                    }
+                  />
+                  <span className="muted">~</span>
+                  <input
+                    type="text"
+                    className="input-xs numeric"
+                    style={{ width: 58 }}
+                    value={r.max}
+                    onChange={(e) =>
+                      setOptParams((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, max: e.target.value } : x))
+                      )
+                    }
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="row" style={{ marginBottom: 8 }}>
+            <span className="muted">与 AI/MCP 共享同一后端 rayon 并行多参数坐标寻优引擎</span>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void runOpt()}
+              disabled={optBusy || !circuit}
+            >
+              <Sparkles size={14} /> {optBusy ? "并行寻优中…" : "开始并行优化"}
+            </button>
+          </div>
+
+          {optErr && <div className="alert-err">{optErr}</div>}
+
+          {optRes && (
+            <div className="sweep-results">
+              <div className="stab-summary-grid">
+                <div className="metric-card">
+                  <span className="m-label">纹波 Vpp (优化前 → 后)</span>
+                  <strong className="m-val numeric c4">
+                    {formatSI(optRes.before.vout_ripple_pp, "V", 3)} →{" "}
+                    {formatSI(optRes.after.vout_ripple_pp, "V", 3)}
+                  </strong>
+                  <span className="muted numeric">
+                    {optRes.evaluations} 次评估 · {optRes.elapsed_ms.toFixed(1)} ms
+                  </span>
+                </div>
+                <div className="metric-card">
+                  <span className="m-label">Vout / 效率</span>
+                  <strong className="m-val numeric">
+                    {optRes.after.vout_avg.toFixed(4)} V · {optRes.after.efficiency_pct.toFixed(2)}%
+                  </strong>
+                  <span className="muted numeric">
+                    原 {optRes.before.vout_avg.toFixed(4)} V · {optRes.before.efficiency_pct.toFixed(2)}%
+                  </span>
+                </div>
+                <div className="metric-card">
+                  <span className="m-label">相位裕度 PM / |λ|max</span>
+                  <strong className="m-val numeric">
+                    {optRes.after.phase_margin_deg !== null
+                      ? `${optRes.after.phase_margin_deg.toFixed(1)}°`
+                      : "—"}{" "}
+                    / {optRes.after.max_eig_mag.toFixed(3)}
+                  </strong>
+                  <span className="muted numeric">
+                    原{" "}
+                    {optRes.before.phase_margin_deg !== null
+                      ? `${optRes.before.phase_margin_deg.toFixed(1)}°`
+                      : "—"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div className="muted numeric">
+                  最优参数：
+                  {optRes.best_params
+                    .map(([k, v]) => `${k}=${formatSI(v, paramUnitHint(k), 4)}`)
+                    .join(" · ")}
+                </div>
+                {optRes.optimized_circuit && onApplyCircuit && (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => {
+                      onApplyCircuit(optRes.optimized_circuit!);
+                      onClose();
+                    }}
+                  >
+                    <Check size={13} /> 一键应用最优参数到原理图
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </>

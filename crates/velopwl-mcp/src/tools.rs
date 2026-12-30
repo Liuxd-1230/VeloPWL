@@ -13,7 +13,7 @@ use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 22] = [
+pub const TOOL_NAMES: [&str; 23] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
@@ -26,6 +26,7 @@ pub const TOOL_NAMES: [&str; 22] = [
     "run_fft_spectrum",
     "measure_waveform",
     "optimize_design",
+    "run_step_response",
     "get_schematic",
     "new_schematic",
     "set_schematic",
@@ -773,6 +774,21 @@ pub fn optimize_design_tool(args: &Value) -> Result<Value, String> {
     }))
 }
 
+pub fn run_step_response_tool(args: &Value) -> Result<Value, String> {
+    let ir = if args.get("circuit").is_some() || args.get("path").is_some() {
+        get_circuit(args)?
+    } else {
+        if let Some(res) = try_forward_to_live_server("run_step_response", args) {
+            return res;
+        }
+        ensure_local_canvas()
+    };
+    let req: velopwl_core::step::StepResponseRequest =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid run_step_response args: {e}"))?;
+    let res = velopwl_core::step::run_step_response(&ir, &req)?;
+    Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
+}
+
 pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "validate_circuit" => validate_circuit(args),
@@ -787,6 +803,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "run_fft_spectrum" => run_fft_spectrum_tool(args),
         "measure_waveform" => measure_waveform_tool(args),
         "optimize_design" => optimize_design_tool(args),
+        "run_step_response" => run_step_response_tool(args),
         "get_schematic"
         | "new_schematic"
         | "set_schematic"

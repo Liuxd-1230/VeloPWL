@@ -426,21 +426,26 @@ pub fn analyze_stability(
     }
 
     let ac_summary = ac.map(|(m, a)| analyze_ac_stability(m, a));
+    let is_closed_loop_ac = ac_summary
+        .as_ref()
+        .map_or(false, |a| a.mode == "loop_gain");
 
     let mut recommendations = Vec::new();
     if let Some(ref a) = ac_summary {
-        if a.secondary_crossing_risk {
+        if is_closed_loop_ac && a.secondary_crossing_risk {
             recommendations.push(format!(
                 "AC 出现 {} 次 0 dB 下穿（谐振峰二次穿越风险），建议增加输出电容 ESR 阻尼或降低比例增益 Kp",
                 a.crossings_count
             ));
         }
-        if let Some(pm) = a.worst_phase_margin_deg {
-            if pm < 45.0 {
-                recommendations.push(format!(
-                    "最差相位裕度仅 {:.1}° (< 45°)，建议增加相位超前/ESR 零点或降低穿越频率",
-                    pm
-                ));
+        if is_closed_loop_ac {
+            if let Some(pm) = a.worst_phase_margin_deg {
+                if pm < 45.0 {
+                    recommendations.push(format!(
+                        "最差相位裕度仅 {:.1}° (< 45°)，建议增加相位超前/ESR 零点或降低穿越频率",
+                        pm
+                    ));
+                }
             }
         }
         if a.rhpz_suspected {
@@ -469,13 +474,15 @@ pub fn analyze_stability(
     let overall_health = if !floquet_stable || subharmonic_risk {
         "UNSTABLE_OR_RISK"
     } else if multi_toggle_detected
-        || ac_summary
-            .as_ref()
-            .and_then(|a| a.worst_phase_margin_deg)
-            .map_or(false, |pm| pm < 45.0)
-        || ac_summary
-            .as_ref()
-            .map_or(false, |a| a.secondary_crossing_risk)
+        || (is_closed_loop_ac
+            && ac_summary
+                .as_ref()
+                .and_then(|a| a.worst_phase_margin_deg)
+                .map_or(false, |pm| pm < 45.0))
+        || (is_closed_loop_ac
+            && ac_summary
+                .as_ref()
+                .map_or(false, |a| a.secondary_crossing_risk))
         || dominant_damping_ratio.map_or(false, |z| z < 0.12)
     {
         "MARGINAL"

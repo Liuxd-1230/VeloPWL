@@ -29,7 +29,7 @@ import { InspectorPanel } from "./components/InspectorPanel";
 import { JsonEditorDialog } from "./components/JsonEditorDialog";
 import { ModalDialog } from "./components/ModalDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
-import { SweepDialog } from "./components/SweepDialog";
+import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
 import { WaveformDock } from "./components/WaveformDock";
 import { exportSchematicSvg } from "./lib/exportSvg";
 import { deleteLocalProject, listLocalProjects, saveLocalProject, type SavedProject } from "./lib/projects";
@@ -201,6 +201,7 @@ export default function App() {
   const wsRef = useRef<SimWsClient | null>(null);
 
   const [showSweep, setShowSweep] = useState(false);
+  const [sweepInitMode, setSweepInitMode] = useState<AnalysisDialogMode>("sweep");
   const [showImport, setShowImport] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -1310,6 +1311,10 @@ export default function App() {
             if (nextOpen && dockH < 430) setDockH(430);
           }}
           onApplyCompensator={handleApplyCompensator}
+          onOpenStepTest={() => {
+            setSweepInitMode("step");
+            setShowSweep(true);
+          }}
           onToggleOpen={() => setDockOpen((v) => !v)}
           onResize={setDockH}
           onTabChange={(t) => {
@@ -1336,8 +1341,17 @@ export default function App() {
 
       <SweepDialog
         open={showSweep}
+        initialMode={sweepInitMode}
         circuit={circuit}
+        overrides={overrides}
         themeKey={resolvedTheme}
+        onApplyCircuit={(optCir) => {
+          if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
+          setCircuit(optCir);
+          setOverrides({});
+          void apiCanvasSync(optCir).catch(() => {});
+          void runFullRest(optCir, {}, acOpts, collectExtraProbes(traces));
+        }}
         onClose={() => setShowSweep(false)}
       />
 

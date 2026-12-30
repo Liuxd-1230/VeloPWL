@@ -28,7 +28,7 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
 - **Multi-Pane Oscilloscope, Bode & Stability Dock**:
   - Split/merge synchronized `uPlot` panes, voltage/current/signal probe tool (`P`), waveform math calculator (`ƒx`), A/B dual cursors, FFT spectrum view, and CSV export.
   - **Interactive Bode Pole-Zero Designer & Live Op-Amp RC Preview**: Secondary menu in the Bode tab supporting Type I/II/III switching, clicking directly on the Bode plot to place `f_ugf / fz1 / fp1 / fz2 / fp2`, live green dashed overlay of predicted compensated loop gain $T_{\text{new}}(s)$, live SVG Op-Amp RC circuit & component value preview, and one-click Apply to the schematic's single `COMP` module.
-- **Live AI Agent & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent panel + live WebSocket sync so both the built-in Agent and external MCP clients (Claude / Cursor / Codex / Antigravity) share **100% tool parity (22 tools)** and draw, wire, compensate, optimize, and simulate directly on the live canvas.
+- **Live AI Agent & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent panel + live WebSocket sync so both the built-in Agent and external MCP clients (Claude / Cursor / Codex / Antigravity) share **100% tool parity (23 tools)** and draw, wire, compensate, run load/line step tests, optimize, and simulate directly on the live canvas.
 
 ---
 
@@ -92,7 +92,7 @@ cd web; npm install; npm run build; cd ..
 Open `http://127.0.0.1:3001` once `velopwl-server` prints `VELOPWL_SERVER_LISTENING`.  
 For frontend hot-reload development: run `npm run dev` inside `web/` (Vite proxies `/api` and `/ws` to `127.0.0.1:3001`).
 
-### 2. MCP Configuration (`mcpServers` — 22 Tools)
+### 2. MCP Configuration (`mcpServers` — 23 Tools)
 
 Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so MCP commands draw and simulate live on the open web canvas):
 
@@ -110,9 +110,9 @@ Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so 
 }
 ```
 
-**Exposed 22 MCP & Live Agent Tools**:
+**Exposed 23 MCP & Live Agent Tools**:
 - **Live Canvas & Schematic (10)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
-- **Simulation, Analysis & Design (12)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `import_model`
+- **Simulation, Analysis & Design (13)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `run_step_response`, `import_model`
 
 ---
 

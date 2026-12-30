@@ -9,6 +9,7 @@ pub mod montecarlo;
 pub mod netlist;
 pub mod pop;
 pub mod stability;
+pub mod step;
 pub mod transient;
 
 pub use netlist::{Device, IntegrationMethod, Netlist, TransientOptions};

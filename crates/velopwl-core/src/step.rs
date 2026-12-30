@@ -1,0 +1,337 @@
+//! M10: Zero-startup POP-seeded Load Step & Line Step large-signal transient verification engine.
+
+use crate::netlist::Netlist;
+use crate::pop::{solve_pop_with, state_from_vec, PopOptions};
+use crate::transient::run_transient_from;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+use velopwl_ir::{CircuitIR, Element, NumExpr, Waveform};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepResponseRequest {
+    /// "load" (parallel pulsed current sink on output node) or "line" (input Vsource voltage step)
+    #[serde(default = "default_step_kind")]
+    pub step_kind: String,
+    /// Step magnitude: +A (additional load current) for "load", or +V (Vin delta) for "line"
+    #[serde(default = "default_step_delta")]
+    pub step_delta: f64,
+    /// Pre-step steady-state baseline window (seconds)
+    #[serde(default = "default_pre_time")]
+    pub pre_time_s: f64,
+    /// Step hold duration before returning to baseline (seconds)
+    #[serde(default = "default_pulse_width")]
+    pub pulse_width_s: f64,
+    /// Post-step recovery observation window (seconds)
+    #[serde(default = "default_post_time")]
+    pub post_time_s: f64,
+    /// Rise/fall edge duration of the step (seconds)
+    #[serde(default = "default_edge_time")]
+    pub edge_time_s: f64,
+    /// Settling tolerance band in percent of baseline Vout (default 1.0%)
+    #[serde(default = "default_settle_band_pct")]
+    pub settle_band_pct: f64,
+    /// Max waveform points returned (peak-preserving downsample)
+    #[serde(default = "default_max_points")]
+    pub max_points: usize,
+}
+
+fn default_step_kind() -> String {
+    "load".into()
+}
+fn default_step_delta() -> f64 {
+    1.0
+}
+fn default_pre_time() -> f64 {
+    50e-6
+}
+fn default_pulse_width() -> f64 {
+    300e-6
+}
+fn default_post_time() -> f64 {
+    300e-6
+}
+fn default_edge_time() -> f64 {
+    1e-6
+}
+fn default_settle_band_pct() -> f64 {
+    1.0
+}
+fn default_max_points() -> usize {
+    2400
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepWaveform {
+    pub t: Vec<f64>,
+    pub vout: Vec<f64>,
+    pub il: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepResponseResult {
+    pub converged: bool,
+    pub step_kind: String,
+    pub step_delta: f64,
+    pub target_name: String,
+    pub elapsed_ms: f64,
+    pub vout_pre_v: f64,
+    pub vout_settled_step_v: f64,
+    pub undershoot_v: f64,
+    pub undershoot_pct: f64,
+    pub overshoot_v: f64,
+    pub overshoot_pct: f64,
+    pub settle_time_s: Option<f64>,
+    pub recovery_overshoot_v: f64,
+    pub recovery_undershoot_v: f64,
+    pub recovery_settle_time_s: Option<f64>,
+    pub il_peak_a: f64,
+    pub il_min_a: f64,
+    pub waveform: StepWaveform,
+}
+
+fn avg_in_window(t: &[f64], y: &[f64], t0: f64, t1: f64) -> Option<f64> {
+    let mut area = 0.0_f64;
+    let mut span = 0.0_f64;
+    for i in 0..t.len().saturating_sub(1) {
+        if t[i + 1] < t0 || t[i] > t1 {
+            continue;
+        }
+        let dt = t[i + 1] - t[i];
+        area += 0.5 * (y[i] + y[i + 1]) * dt;
+        span += dt;
+    }
+    if span > 0.0 {
+        Some(area / span)
+    } else {
+        None
+    }
+}
+
+fn calc_settle_time(
+    t: &[f64],
+    y: &[f64],
+    t_edge: f64,
+    t_end: f64,
+    v_target: f64,
+    band_v: f64,
+) -> Option<f64> {
+    let mut last_out: Option<f64> = None;
+    let mut had_any = false;
+    for i in 0..t.len() {
+        if t[i] < t_edge || t[i] > t_end {
+            continue;
+        }
+        had_any = true;
+        if (y[i] - v_target).abs() > band_v {
+            last_out = Some(t[i]);
+        }
+    }
+    if !had_any {
+        return None;
+    }
+    match last_out {
+        None => Some(0.0),
+        Some(tl) if tl >= t_end - 1e-9 => None, // did not settle within window
+        Some(tl) => Some((tl - t_edge).max(0.0)),
+    }
+}
+
+fn peak_downsample_step(
+    samples: &[crate::metrics::Sample],
+    max_points: usize,
+) -> StepWaveform {
+    let n = samples.len();
+    if max_points == 0 || n <= max_points {
+        return StepWaveform {
+            t: samples.iter().map(|s| s.t).collect(),
+            vout: samples.iter().map(|s| s.vout).collect(),
+            il: samples.iter().map(|s| s.il).collect(),
+        };
+    }
+    let buckets = (max_points / 4).max(1);
+    let bs = ((n + buckets - 1) / buckets).max(1);
+    let mut idx = Vec::with_capacity(max_points + 4);
+    for b in (0..n).step_by(bs) {
+        let end = (b + bs).min(n);
+        let mut vmin = b;
+        let mut vmax = b;
+        let mut imin = b;
+        let mut imax = b;
+        for i in b..end {
+            if samples[i].vout < samples[vmin].vout {
+                vmin = i;
+            }
+            if samples[i].vout > samples[vmax].vout {
+                vmax = i;
+            }
+            if samples[i].il < samples[imin].il {
+                imin = i;
+            }
+            if samples[i].il > samples[imax].il {
+                imax = i;
+            }
+        }
+        for k in [vmin, vmax, imin, imax] {
+            idx.push(k);
+        }
+    }
+    idx.sort_unstable();
+    idx.dedup();
+    StepWaveform {
+        t: idx.iter().map(|&i| samples[i].t).collect(),
+        vout: idx.iter().map(|&i| samples[i].vout).collect(),
+        il: idx.iter().map(|&i| samples[i].il).collect(),
+    }
+}
+
+pub fn run_step_response(
+    base_ir: &CircuitIR,
+    req: &StepResponseRequest,
+) -> Result<StepResponseResult, String> {
+    let t_wall = Instant::now();
+    let base_net = Netlist::from_ir(base_ir)?;
+    let pop = solve_pop_with(&base_net, &PopOptions::default());
+    if !pop.converged {
+        return Err("POP steady state did not converge; stabilize circuit before running step response".into());
+    }
+
+    let pre = req.pre_time_s.clamp(5e-6, 10e-3);
+    let width = req.pulse_width_s.clamp(20e-6, 50e-3);
+    let post = req.post_time_s.clamp(20e-6, 50e-3);
+    let edge = req.edge_time_s.clamp(1e-9, width * 0.25);
+    let total_t = pre + width + post;
+    let kind = req.step_kind.trim().to_ascii_lowercase();
+
+    let mut step_ir = base_ir.clone();
+    let gnd = step_ir.ground.clone();
+    let out_node = base_net
+        .node_names
+        .get(base_net.output_node_index())
+        .cloned()
+        .unwrap_or_else(|| "vout".into());
+
+    let target_name: String;
+    if kind == "line" {
+        let mut found = None;
+        for e in &mut step_ir.elements {
+            if let Element::Vsource { id, waveform, .. } = e {
+                let up = id.to_ascii_uppercase();
+                if up.contains("REF") || up.contains("CLK") || up.contains("PWM") {
+                    continue;
+                }
+                if let Waveform::Dc { value } = waveform {
+                    let v0 = crate::netlist::eval(value, &step_ir.parameters)?;
+                    *waveform = Waveform::Pulse {
+                        v1: v0,
+                        v2: v0 + req.step_delta,
+                        delay: pre,
+                        rise: edge,
+                        fall: edge,
+                        width,
+                        period: NumExpr::Number(total_t * 4.0),
+                    };
+                    found = Some(id.clone());
+                    break;
+                }
+            }
+        }
+        target_name = found.ok_or_else(|| "no DC input Vsource found for line step".to_string())?;
+    } else {
+        // Default: parallel pulsed load current step on output node
+        step_ir.elements.push(Element::Isource {
+            id: "__ISTEP".into(),
+            p: out_node.clone(),
+            n: gnd,
+            waveform: Waveform::Pulse {
+                v1: 0.0,
+                v2: req.step_delta,
+                delay: pre,
+                rise: edge,
+                fall: edge,
+                width,
+                period: NumExpr::Number(total_t * 4.0),
+            },
+        });
+        target_name = format!("I({out_node})");
+    }
+
+    // Ensure max_steps & tEnd accommodate the step window cleanly
+    for a in &mut step_ir.analyses {
+        if let velopwl_ir::Analysis::Transient(ta) = a {
+            ta.t_start = 0.0;
+            ta.t_end = total_t;
+        }
+    }
+
+    let step_net = Netlist::from_ir(&step_ir)?;
+    let st0 = state_from_vec(&step_net, &pop.steady_state_vec, 0.0);
+    let (tr, _) = run_transient_from(&step_net, st0, total_t, true);
+    if !tr.converged || tr.samples.len() < 4 {
+        return Err("step transient did not converge".into());
+    }
+
+    let ts: Vec<f64> = tr.samples.iter().map(|s| s.t).collect();
+    let vs: Vec<f64> = tr.samples.iter().map(|s| s.vout).collect();
+    let ils: Vec<f64> = tr.samples.iter().map(|s| s.il).collect();
+
+    let vout_pre = avg_in_window(&ts, &vs, 0.0, pre).unwrap_or(pop.metrics.vout_avg);
+    let ripple_pre = pop.metrics.vout_ripple_pp.abs();
+    let t_step_end = pre + width;
+    let vout_settled_step =
+        avg_in_window(&ts, &vs, t_step_end - width * 0.2, t_step_end).unwrap_or(vout_pre);
+    let vout_settled_post =
+        avg_in_window(&ts, &vs, total_t - post * 0.2, total_t).unwrap_or(vout_pre);
+
+    // Step phase excursions [pre, pre + width]
+    let mut vmin_step = f64::INFINITY;
+    let mut vmax_step = f64::NEG_INFINITY;
+    // Recovery phase excursions [pre + width, total_t]
+    let mut vmin_rec = f64::INFINITY;
+    let mut vmax_rec = f64::NEG_INFINITY;
+    let mut il_peak = f64::NEG_INFINITY;
+    let mut il_min = f64::INFINITY;
+
+    for i in 0..ts.len() {
+        il_peak = il_peak.max(ils[i]);
+        il_min = il_min.min(ils[i]);
+        if ts[i] >= pre && ts[i] <= t_step_end {
+            vmin_step = vmin_step.min(vs[i]);
+            vmax_step = vmax_step.max(vs[i]);
+        } else if ts[i] > t_step_end {
+            vmin_rec = vmin_rec.min(vs[i]);
+            vmax_rec = vmax_rec.max(vs[i]);
+        }
+    }
+
+    let ref_v = vout_pre.abs().max(0.1);
+    let undershoot_v = (vout_pre - vmin_step).max(0.0);
+    let overshoot_v = (vmax_step - vout_pre).max(0.0);
+    let recovery_overshoot_v = (vmax_rec - vout_pre).max(0.0);
+    let recovery_undershoot_v = (vout_pre - vmin_rec).max(0.0);
+
+    let band_v = ((req.settle_band_pct.clamp(0.1, 10.0) / 100.0) * ref_v).max(ripple_pre * 1.25);
+    let settle_time_s = calc_settle_time(&ts, &vs, pre, t_step_end, vout_settled_step, band_v);
+    let recovery_settle_time_s =
+        calc_settle_time(&ts, &vs, t_step_end, total_t, vout_settled_post, band_v);
+
+    Ok(StepResponseResult {
+        converged: true,
+        step_kind: if kind == "line" { "line".into() } else { "load".into() },
+        step_delta: req.step_delta,
+        target_name,
+        elapsed_ms: t_wall.elapsed().as_secs_f64() * 1000.0,
+        vout_pre_v: vout_pre,
+        vout_settled_step_v: vout_settled_step,
+        undershoot_v,
+        undershoot_pct: undershoot_v / ref_v * 100.0,
+        overshoot_v,
+        overshoot_pct: overshoot_v / ref_v * 100.0,
+        settle_time_s,
+        recovery_overshoot_v,
+        recovery_undershoot_v,
+        recovery_settle_time_s,
+        il_peak_a: il_peak,
+        il_min_a: il_min,
+        waveform: peak_downsample_step(&tr.samples, req.max_points),
+    })
+}

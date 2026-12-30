@@ -16,6 +16,7 @@ import {
   SlidersHorizontal,
   Waves,
   X,
+  Zap,
 } from "lucide-react";
 import type uPlot from "uplot";
 import type {
@@ -74,6 +75,7 @@ interface WaveformDockProps {
   compDesignerOpen: boolean;
   onCompDesignerOpenChange: (open: boolean) => void;
   onApplyCompensator: (state: CompDesignState) => void;
+  onOpenStepTest?: () => void;
   onToggleOpen: () => void;
   onResize: (h: number) => void;
   onTabChange: (t: "scope" | "bode" | "stability") => void;
@@ -196,6 +198,7 @@ export function WaveformDock({
   compDesignerOpen,
   onCompDesignerOpenChange,
   onApplyCompensator,
+  onOpenStepTest,
   onToggleOpen,
   onResize,
   onTabChange,
@@ -807,6 +810,16 @@ export function WaveformDock({
               >
                 <BarChart3 size={12} /> FFT
               </button>
+              {onOpenStepTest && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={onOpenStepTest}
+                  title="从 POP 稳态零启动直跑 Load/Line Step 动态阶跃测试"
+                >
+                  <Zap size={12} /> 阶跃
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-xs"

@@ -201,6 +201,24 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "run_step_response",
+            "description": "Run a zero-startup POP-seeded Load Step or Line Step large-signal transient test, automatically measuring undershoot (V/%), overshoot (V/%), settling time (s), recovery excursion, peak inductor current, and returning the step waveform.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "circuit": {"type": "object"},
+                    "path": {"type": "string"},
+                    "step_kind": {"type": "string", "enum": ["load", "line"], "default": "load"},
+                    "step_delta": {"type": "number", "default": 1.0, "description": "Load current step in Amps (for load) or Vin voltage step in Volts (for line)"},
+                    "pre_time_s": {"type": "number", "default": 5e-5},
+                    "pulse_width_s": {"type": "number", "default": 3e-4},
+                    "post_time_s": {"type": "number", "default": 3e-4},
+                    "edge_time_s": {"type": "number", "default": 1e-6},
+                    "settle_band_pct": {"type": "number", "default": 1.0}
+                }
+            }
+        }),
+        json!({
             "name": "get_schematic",
             "description": "Read the current live workbench schematic CircuitIR JSON and topology diagnostics (syncs with running velopwl-server if available).",
             "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}}
