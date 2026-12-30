@@ -152,7 +152,7 @@
       "tEnd": 0.0005,
       "hInit": 1e-8,
       "hMin": 1e-11,
-      "hMax": 5e-7,
+      "hMax": 5e-8,
       "metricsWindowCycles": 5,
       "probes": [
         "v(vout)",

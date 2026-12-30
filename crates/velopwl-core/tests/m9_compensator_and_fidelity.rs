@@ -1,11 +1,13 @@
 use velopwl_core::ac::{sweep_control_to_output, sweep_loop_gain, AcOptions};
 use velopwl_core::compensator::{
-    compute_fft, design_k_factor, extract_pop_waveform_series, measure_series, optimize_design,
-    synthesize_rc_bom, CompensatorSpec, OptParamSpec, OptimizeRequest,
+    compute_fft, design_compensator_closed_loop, design_k_factor, extract_pop_waveform_series,
+    measure_series, optimize_design, synthesize_rc_bom, CompensatorSpec, OptParamSpec,
+    OptimizeRequest,
 };
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::solve_pop;
 use velopwl_core::stability::analyze_stability;
+use velopwl_core::transient::run_transient;
 use velopwl_ir::{CircuitIR, Element, NumExpr};
 
 fn m9_buck_ir() -> CircuitIR {
@@ -47,6 +49,37 @@ fn m9_unified_type3_compensator_regulates_and_tracks_switching_loss() {
     );
     let stab = analyze_stability(&net, &pop, Some(("loop_gain", &ac)));
     assert_eq!(stab.overall_health, "HEALTHY", "M9 Type III Buck should be HEALTHY");
+    // Verify no spurious -360 deg low-frequency phase wrap
+    let min_ph = ac.points.iter().map(|p| p.phase_deg).fold(f64::INFINITY, f64::min);
+    assert!(
+        min_ph > -220.0,
+        "Loop gain phase must not suffer spurious -360 deg wrap, got min_phase={:.1} deg",
+        min_ph
+    );
+
+    // Verify closed-loop refined synthesis hits target fc=15 kHz & PM=60 deg accurately
+    let synth_cl = design_compensator_closed_loop(&ir, "type3", 15_000.0, 60.0, 10_000.0);
+    let act_fc = synth_cl.predicted_fc_hz.expect("verified fc");
+    let act_pm = synth_cl.predicted_phase_margin_deg.expect("verified PM");
+    assert!(
+        (act_fc - 15_000.0).abs() < 450.0 && (act_pm - 60.0).abs() < 1.5,
+        "Closed-loop synthesis must hit 15kHz/60deg accurately, got fc={:.1}Hz PM={:.2}deg",
+        act_fc,
+        act_pm
+    );
+
+    // Verify auto-step protection prevents step-size beat aliasing even when hMax is coarse (500ns)
+    let mut coarse = ir.clone();
+    if let Some(velopwl_ir::Analysis::Transient(ta)) = coarse.analyses.first_mut() {
+        ta.h_max = 5e-7;
+    }
+    let tr = run_transient(&Netlist::from_ir(&coarse).unwrap());
+    assert!(tr.converged);
+    assert!(
+        tr.metrics.vout_ripple_pp < 0.0056,
+        "Auto step clamp must eliminate coarse-step beat ripple, got {:.4} mV",
+        tr.metrics.vout_ripple_pp * 1e3
+    );
 }
 
 #[test]

@@ -403,8 +403,8 @@ pub fn extract_plant_bode(ir: &CircuitIR, f_start: f64, f_stop: f64) -> Result<(
         return Err("closed-loop AC sweep failed".into());
     }
     if let Some(comp) = existing_comp {
-        // Recover G_plant(jw) = T(jw) / H_c_old(jw)
-        let pts: Vec<AcPoint> = loop_ac
+        // Recover G_plant(jw) = T(jw) / H_c_old(jw), and normalize DC phase to (-180, 180]
+        let mut pts: Vec<AcPoint> = loop_ac
             .points
             .iter()
             .map(|p| {
@@ -422,10 +422,162 @@ pub fn extract_plant_bode(ir: &CircuitIR, f_start: f64, f_stop: f64) -> Result<(
                 }
             })
             .collect();
+        if let Some(first) = pts.first() {
+            let mut shift = 0.0_f64;
+            let mut ph0 = first.phase_deg;
+            while ph0 > 180.0 {
+                ph0 -= 360.0;
+                shift -= 360.0;
+            }
+            while ph0 < -180.0 {
+                ph0 += 360.0;
+                shift += 360.0;
+            }
+            if shift.abs() > 1.0 {
+                for p in &mut pts {
+                    p.phase_deg += shift;
+                }
+            }
+        }
         Ok((pts, fsw))
     } else {
         Ok((loop_ac.points, fsw))
     }
+}
+
+/// Closed-loop verified compensator synthesis: starts from K-Factor analytical synthesis
+/// and runs up to 4 fast damped closed-loop Floquet AC iterations to absorb PWM ripple-slope
+/// modulator gain shifts & discrete-step phase effects so actual closed-loop fc & PM hit targets.
+pub fn design_compensator_closed_loop(
+    ir: &CircuitIR,
+    comp_type: &str,
+    target_fc_hz: f64,
+    target_pm_deg: f64,
+    r1_ohm: f64,
+) -> CompDesignResult {
+    let ct = norm_comp_type(comp_type);
+    let (plant_pts, fsw) = extract_plant_bode(ir, 10.0, 500_000.0)
+        .unwrap_or_else(|_| (Vec::new(), 100_000.0));
+    let fc_tgt = target_fc_hz.clamp(20.0, (fsw * 0.35).max(200.0));
+    let pm_tgt = target_pm_deg.clamp(20.0, 82.0);
+    let mut best = design_k_factor(ct, &plant_pts, fc_tgt, pm_tgt, r1_ohm);
+
+    // If the circuit contains a Compensator + VREF, refine against true closed-loop Floquet AC
+    let has_comp = ir.elements.iter().any(|e| matches!(e, Element::Compensator { .. }));
+    let vref_id = ir.elements.iter().find_map(|e| match e {
+        Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => Some(id.clone()),
+        _ => None,
+    });
+    if !has_comp || vref_id.is_none() {
+        return best;
+    }
+    let vref = vref_id.unwrap();
+
+    let eval_closed = |spec: &CompensatorSpec| -> Option<(f64, f64, Option<f64>)> {
+        let mut test_ir = ir.clone();
+        apply_compensator_to_ir(&mut test_ir, spec, None).ok()?;
+        let net = Netlist::from_ir(&test_ir).ok()?;
+        let pop = solve_pop_with(&net, &PopOptions::default());
+        if !pop.converged {
+            return None;
+        }
+        let ac_opt = AcOptions {
+            f_start: (fc_tgt * 0.05).clamp(10.0, 500.0),
+            f_stop: (fsw * 0.45).max(fc_tgt * 3.0),
+            points_per_decade: 28,
+            ..Default::default()
+        };
+        let ac = sweep_loop_gain(&net, &pop, &vref, &ac_opt);
+        if !ac.converged {
+            return None;
+        }
+        let fc = ac.fc_hz?;
+        let pm = ac.phase_margin_deg?;
+        Some((fc, pm, ac.gain_margin_db))
+    };
+
+    let mut cur_spec = best.spec.clone();
+    let mut cur_boost = best.phase_boost_deg;
+    let mut best_err = f64::INFINITY;
+    let mut best_verified: Option<(CompensatorSpec, f64, f64, Option<f64>, f64)> = None;
+
+    for _iter in 0..5 {
+        let Some((fc_act, pm_act, gm_act)) = eval_closed(&cur_spec) else {
+            break;
+        };
+        let fc_rel_err = (fc_act - fc_tgt).abs() / fc_tgt;
+        let pm_err = (pm_act - pm_tgt).abs();
+        let score = fc_rel_err * 40.0 + pm_err;
+        if score < best_err {
+            best_err = score;
+            best_verified = Some((cur_spec.clone(), fc_act, pm_act, gm_act, cur_boost));
+        }
+        if fc_rel_err < 0.015 && (ct == "type1" || pm_err < 0.7) {
+            break;
+        }
+
+        // Update boost for Type II / Type III
+        let (fz1, fp1, fz2, fp2) = match ct {
+            "type1" => (None, None, None, None),
+            "type2" => {
+                cur_boost = (cur_boost + 0.85 * (pm_tgt - pm_act)).clamp(5.0, 82.0);
+                let k = ((45.0 + cur_boost * 0.5).to_radians()).tan().max(1.1);
+                (Some(fc_tgt / k), Some(fc_tgt * k), None, None)
+            }
+            _ => {
+                cur_boost = (cur_boost + 0.85 * (pm_tgt - pm_act)).clamp(10.0, 158.0);
+                let sqrt_k = ((45.0 + cur_boost * 0.25).to_radians()).tan().max(1.1);
+                let fz = fc_tgt / sqrt_k;
+                let fp = fc_tgt * sqrt_k;
+                (Some(fz), Some(fp), Some(fz), Some(fp))
+            }
+        };
+
+        // Keep |Hc(fc_tgt)| scaled proportionally to hit target_fc_hz
+        let old_mag = eval_compensator_freq(&cur_spec, fc_tgt).2;
+        let next_unit = CompensatorSpec {
+            comp_type: ct.to_string(),
+            f_ugf_hz: 1.0,
+            f_z1_hz: fz1,
+            f_p1_hz: fp1,
+            f_z2_hz: fz2,
+            f_p2_hz: fp2,
+            r1_ohm: cur_spec.r1_ohm,
+        };
+        let next_unit_mag = eval_compensator_freq(&next_unit, fc_tgt).2;
+        // Scale crossover gain using actual vs target crossover ratio (~ -20 dB/dec slope near fc)
+        let gain_corr_db = 20.0 * (fc_tgt / fc_act.max(1.0)).log10() * 0.9;
+        let target_comp_mag = old_mag + gain_corr_db;
+        let next_fugf = 10.0_f64
+            .powf((target_comp_mag - next_unit_mag) / 20.0)
+            .clamp(1.0, 1e8);
+
+        cur_spec = CompensatorSpec {
+            comp_type: ct.to_string(),
+            f_ugf_hz: next_fugf,
+            f_z1_hz: fz1,
+            f_p1_hz: fp1,
+            f_z2_hz: fz2,
+            f_p2_hz: fp2,
+            r1_ohm: cur_spec.r1_ohm,
+        };
+    }
+
+    if let Some((spec, fc_act, pm_act, gm_act, boost)) = best_verified {
+        best.spec = spec.clone();
+        best.bom = synthesize_rc_bom(&spec);
+        best.predicted_fc_hz = Some(fc_act);
+        best.predicted_phase_margin_deg = Some(pm_act);
+        best.predicted_gain_margin_db = gm_act;
+        best.phase_boost_deg = boost;
+        if ct == "type2" && (pm_act - pm_tgt).abs() > 5.0 {
+            best.notes.push(format!(
+                "Type II 相位提升已达物理极限（实测 PM={:.1}° < 目标 {:.1}°），建议切换 Type III",
+                pm_act, pm_tgt
+            ));
+        }
+    }
+    best
 }
 
 // ============================================================================

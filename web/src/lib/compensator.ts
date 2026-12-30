@@ -181,8 +181,9 @@ export function recoverPlantPoints(
   existingComp: CompDesignState | null
 ): AcPoint[] {
   if (!acPoints.length) return [];
+  let pts = acPoints;
   if (acMode === "loop_gain" && existingComp) {
-    return acPoints.map((p) => {
+    pts = acPoints.map((p) => {
       const oldC = evalCompensatorBode(existingComp, p.freqHz);
       return {
         ...p,
@@ -191,7 +192,21 @@ export function recoverPlantPoints(
       };
     });
   }
-  return acPoints;
+  // Normalize recovered plant DC phase into physical (-180, 180] branch
+  let ph0 = pts[0].phaseDeg;
+  let shift = 0;
+  while (ph0 > 180) {
+    ph0 -= 360;
+    shift -= 360;
+  }
+  while (ph0 < -180) {
+    ph0 += 360;
+    shift += 360;
+  }
+  if (Math.abs(shift) > 1) {
+    pts = pts.map((p) => ({ ...p, phaseDeg: p.phaseDeg + shift }));
+  }
+  return pts;
 }
 
 function interpPlant(pts: AcPoint[], freqHz: number): { magDb: number; phaseDeg: number } | null {

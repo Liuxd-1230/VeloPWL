@@ -882,6 +882,7 @@ async fn api_canvas_tool(
                 } else {
                     ensure_canvas_circuit(&state)
                 };
+                apply_overrides(&mut ir, args.get("overrides"));
                 let comp_type = args
                     .get("comp_type")
                     .or_else(|| args.get("type"))
@@ -893,9 +894,9 @@ async fn api_canvas_tool(
                     .and_then(|x| x.as_f64())
                     .unwrap_or(10_000.0);
                 let manual_fugf = args.get("f_ugf").or_else(|| args.get("f_ugf_hz")).and_then(|x| x.as_f64());
-                let (plant_pts, fsw) = velopwl_core::compensator::extract_plant_bode(&ir, 10.0, 500_000.0)
-                    .unwrap_or_else(|_| (Vec::new(), 100_000.0));
                 let design = if let Some(f_ugf_hz) = manual_fugf {
+                    let (plant_pts, _) = velopwl_core::compensator::extract_plant_bode(&ir, 10.0, 500_000.0)
+                        .unwrap_or_else(|_| (Vec::new(), 100_000.0));
                     let spec = velopwl_core::compensator::CompensatorSpec {
                         comp_type: comp_type.to_string(),
                         f_ugf_hz,
@@ -917,6 +918,10 @@ async fn api_canvas_tool(
                         notes: vec!["Manual pole-zero specification".into()],
                     }
                 } else {
+                    let fsw = Netlist::from_ir(&ir)
+                        .ok()
+                        .and_then(|n| n.switching_period().map(|p| 1.0 / p))
+                        .unwrap_or(100_000.0);
                     let target_fc = args
                         .get("target_fc_hz")
                         .and_then(|x| x.as_f64())
@@ -925,7 +930,9 @@ async fn api_canvas_tool(
                         .get("target_pm_deg")
                         .and_then(|x| x.as_f64())
                         .unwrap_or(60.0);
-                    velopwl_core::compensator::design_k_factor(comp_type, &plant_pts, target_fc, target_pm, r1_ohm)
+                    velopwl_core::compensator::design_compensator_closed_loop(
+                        &ir, comp_type, target_fc, target_pm, r1_ohm,
+                    )
                 };
                 let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
                 let mut applied_id: Option<String> = None;

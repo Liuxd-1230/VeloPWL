@@ -1721,6 +1721,20 @@ dialog.modal-dialog::backdrop {
   white-space: nowrap;
 }
 
+.pop-unstable-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--ch3) 14%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--ch3) 55%, var(--border));
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
 .toast-err {
   position: absolute;
   bottom: 14px;

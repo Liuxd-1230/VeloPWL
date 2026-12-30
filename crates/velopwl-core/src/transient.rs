@@ -1032,7 +1032,22 @@ pub fn run_transient_from(
     }
 
     let mut method = IntegrationMethod::BackwardEuler;
-    let mut h = opt.h_init.clamp(opt.h_min, opt.h_max);
+    // Automatically tighten max step when a high-frequency Type II/III Compensator is present
+    // to prevent step-size beat aliasing across switching/comparator edges.
+    let has_comp_block = net
+        .controls
+        .iter()
+        .any(|c| matches!(c, ControlBlock::Compensator { order, .. } if *order >= 2));
+    let h_max_eff = if has_comp_block {
+        let mut lim = opt.h_max;
+        if let Some(p) = net.switching_period() {
+            lim = lim.min((p / 60.0).max(opt.h_min));
+        }
+        lim.max(opt.h_min)
+    } else {
+        opt.h_max
+    };
+    let mut h = opt.h_init.clamp(opt.h_min, h_max_eff);
 
     while st.t < t_end {
         if stats.steps > opt.max_steps {
@@ -1059,7 +1074,7 @@ pub fn run_transient_from(
         if let Some(dte) = next_deadtime_edge_after(net, &st, st.t).filter(|&te| te <= t_end + 1e-15) {
             edge = Some(edge.map_or(dte, |b| b.min(dte)));
         }
-        let mut hstep = h.min(opt.h_max).min(rem_end);
+        let mut hstep = h.min(h_max_eff).min(rem_end);
         let mut reaches_edge = false;
         if let Some(te) = edge {
             let rem = te - st.t;
@@ -1187,7 +1202,7 @@ pub fn run_transient_from(
                 let prev_x = if has_dyn_sw { Some(st.x.clone()) } else { None };
                 st.comp_high[bi] = new_high;
                 sync_signal_switches(net, &mut st);
-                let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
+                let h_restart = (h_max_eff / 4.0).clamp(opt.h_min, h_max_eff);
                 let before_diode = st.diode_on.clone();
                 let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
                 if let Some(m) = solve_lcp_modes(net, &st, h_restart, &pref, &mut stats) {
@@ -1263,7 +1278,7 @@ pub fn run_transient_from(
                 );
             }
 
-            let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
+            let h_restart = (h_max_eff / 4.0).clamp(opt.h_min, h_max_eff);
             let before_diode = st.diode_on.clone();
             let mut pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
             if let Some(j) = d.iter().position(|&i| i == dev) {
@@ -1331,7 +1346,7 @@ pub fn run_transient_from(
                 }
             }
             refresh_comparators_after_edge(net, &mut st);
-            let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
+            let h_restart = (h_max_eff / 4.0).clamp(opt.h_min, h_max_eff);
             let before_diode = st.diode_on.clone();
             let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
             if let Some(m) = solve_lcp_modes(net, &st, h_restart, &pref, &mut stats) {
@@ -1380,9 +1395,9 @@ pub fn run_transient_from(
         } else {
             if method == IntegrationMethod::BackwardEuler {
                 method = IntegrationMethod::Trapezoidal;
-                h = (h * 2.0).min(opt.h_max);
+                h = (h * 2.0).min(h_max_eff);
             } else {
-                h = (h * 1.5).min(opt.h_max);
+                h = (h * 1.5).min(h_max_eff);
             }
         }
     }

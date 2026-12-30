@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Check, Crosshair, Sparkles, X } from "lucide-react";
-import type { AcPoint } from "../types";
+import { apiCanvasTool } from "../api";
+import type { AcPoint, CircuitIR } from "../types";
 import {
   designKFactorClient,
   synthesizeRcBom,
@@ -14,6 +15,8 @@ import { formatFreq, formatSI, parseSIInput } from "../lib/format";
 export type CompPickTarget = "fUgf" | "fZ1" | "fP1" | "fZ2" | "fP2" | null;
 
 interface CompensatorDesignerProps {
+  circuit: CircuitIR | null;
+  overrides: Record<string, number>;
   state: CompDesignState;
   pickTarget: CompPickTarget;
   plantPoints: AcPoint[];
@@ -193,6 +196,8 @@ function FreqInputChip({
 }
 
 export function CompensatorDesigner({
+  circuit,
+  overrides,
   state,
   pickTarget,
   plantPoints,
@@ -207,18 +212,64 @@ export function CompensatorDesigner({
   const [targetPm, setTargetPm] = useState("60");
   const [r1Draft, setR1Draft] = useState(formatSI(state.r1Ohm, "", 3));
   const [r1Editing, setR1Editing] = useState(false);
+  const [busyAuto, setBusyAuto] = useState(false);
+  const [synthNote, setSynthNote] = useState<string | null>(null);
 
   const bom = synthesizeRcBom(state);
 
   const setType = (t: CompType) => {
+    setSynthNote(null);
     onChange({ ...state, compType: t });
     if (t === "type1" && pickTarget && pickTarget !== "fUgf") onPickTargetChange("fUgf");
     if (t === "type2" && (pickTarget === "fZ2" || pickTarget === "fP2")) onPickTargetChange("fZ1");
   };
 
-  const handleAutoDesign = () => {
+  const handleAutoDesign = async () => {
     const fc = parseSIInput(targetFc) ?? 15000;
     const pm = Number(targetPm) || 60;
+    setSynthNote(null);
+    if (circuit) {
+      setBusyAuto(true);
+      try {
+        const res = await apiCanvasTool("design_compensator", {
+          circuit,
+          overrides,
+          comp_type: state.compType,
+          target_fc_hz: fc,
+          target_pm_deg: pm,
+          r1_ohm: state.r1Ohm,
+          apply: false,
+        });
+        const sp = res?.design?.spec;
+        if (sp && typeof sp.f_ugf_hz === "number") {
+          onChange({
+            compType: state.compType,
+            fUgf: Number(sp.f_ugf_hz.toPrecision(4)),
+            fZ1: Number((sp.f_z1_hz ?? state.fZ1).toPrecision(4)),
+            fP1: Number((sp.f_p1_hz ?? state.fP1).toPrecision(4)),
+            fZ2: Number((sp.f_z2_hz ?? state.fZ2).toPrecision(4)),
+            fP2: Number((sp.f_p2_hz ?? state.fP2).toPrecision(4)),
+            r1Ohm: state.r1Ohm,
+          });
+          const notes: string[] = res?.design?.notes ?? [];
+          if (notes.length > 0) {
+            setSynthNote(notes[0]);
+          } else if (
+            typeof res?.design?.predicted_fc_hz === "number" &&
+            typeof res?.design?.predicted_phase_margin_deg === "number"
+          ) {
+            setSynthNote(
+              `闭环实测校正：fc=${formatFreq(res.design.predicted_fc_hz)}, PM=${res.design.predicted_phase_margin_deg.toFixed(1)}°`
+            );
+          }
+          return;
+        }
+      } catch {
+        // fallback to client analytical K-Factor below
+      } finally {
+        setBusyAuto(false);
+      }
+    }
     const next = designKFactorClient(state.compType, plantPoints, fc, pm, state.r1Ohm);
     onChange(next);
   };
@@ -301,12 +352,18 @@ export function CompensatorDesigner({
         <button
           type="button"
           className="btn btn-xs primary"
-          onClick={handleAutoDesign}
-          title="根据当前功率级 Bode 曲线自动用 K-Factor 计算零极点与增益"
+          disabled={busyAuto}
+          onClick={() => void handleAutoDesign()}
+          title="基于真实 PWL 闭环 Floquet AC 自洽迭代，精准锁定目标穿越频率与相位裕度"
         >
-          <Sparkles size={11} /> 自动综合
+          <Sparkles size={11} /> {busyAuto ? "校正中…" : "自动综合"}
         </button>
       </div>
+      {synthNote && (
+        <div className="muted numeric" style={{ fontSize: 10.5, lineHeight: 1.35 }}>
+          {synthNote}
+        </div>
+      )}
 
       {/* Pole / Zero interactive pickers */}
       <div className="comp-pz-grid">

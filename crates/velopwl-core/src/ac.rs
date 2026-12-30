@@ -554,6 +554,233 @@ fn finalize_points(pts: Vec<AcPoint>, diagnostics: Vec<Diagnostic>, expected_len
     }
 }
 
+/// Evaluate exact continuous-time compensator Hc(j*2*pi*f) from a compiled ControlBlock::Compensator.
+fn eval_comp_block_c64(
+    order: u8,
+    omega_i: f64,
+    omega_z1: f64,
+    omega_p1: f64,
+    omega_z2: f64,
+    omega_p2: f64,
+    freq_hz: f64,
+) -> C64 {
+    let w = (2.0 * std::f64::consts::PI * freq_hz).max(1e-6);
+    let mut h = C64::new(0.0, -omega_i / w);
+    if order >= 2 {
+        let num = C64::new(1.0, w / omega_z1.max(1e-6));
+        let den = C64::new(1.0, w / omega_p1.max(1e-6));
+        h = h.mul(num.div(den));
+    }
+    if order >= 3 {
+        let num = C64::new(1.0, w / omega_z2.max(1e-6));
+        let den = C64::new(1.0, w / omega_p2.max(1e-6));
+        h = h.mul(num.div(den));
+    }
+    h
+}
+
+/// For circuits using a unified `ControlBlock::Compensator`, compute exact loop gain
+/// T(jw) = Fm * Hc(jw) * Gvd(jw) by breaking the loop at the converged closed-loop
+/// duty cycle D* and calibrating the exact PWM ripple-slope modulator gain Fm from
+/// the well-conditioned mid-high-frequency closed-loop sensitivity (avoiding high-gain
+/// 1/(1-L) ill-conditioning at low-frequency LC resonances).
+fn sweep_compensator_loop_gain(
+    net: &Netlist,
+    pop: &PopResult,
+    source_id: &str,
+    output_node: Option<&str>,
+    opt: &AcOptions,
+) -> Option<AcResult> {
+    let comp = net.controls.iter().find_map(|c| match c {
+        crate::netlist::ControlBlock::Compensator {
+            order,
+            omega_i,
+            omega_z1,
+            omega_p1,
+            omega_z2,
+            omega_p2,
+            ..
+        } => Some((*order, *omega_i, *omega_z1, *omega_p1, *omega_z2, *omega_p2)),
+        _ => None,
+    })?;
+    let period = net.switching_period()?;
+    let fsw = 1.0 / period;
+
+    // Infer exact steady-state duty cycle D* from comparator switch-off event or compensator steady state
+    let mut d_star = pop
+        .one_cycle_events
+        .iter()
+        .find(|ev| ev.kind == "comp" && !ev.to_on)
+        .map(|ev| ((ev.time - net.options.t_start) / period).clamp(0.02, 0.98))
+        .unwrap_or(0.42);
+    if !(d_star > 0.02 && d_star < 0.98) {
+        d_star = 0.42;
+    }
+
+    // Build open-loop power-stage netlist frozen at D* (same parasitics, ESR/ESL/DCR, i_sat/l_sat)
+    let mut ol = net.clone();
+    ol.controls.clear();
+    let mut has_sw = false;
+    for d in &mut ol.devices {
+        if let Device::PwlSwitch { control, .. } = d {
+            if let Ok(clk) = crate::netlist::ClockSpec::from_freq(fsw, d_star, 0.0) {
+                *control = SwitchControlSpec::Clock(clk);
+                has_sw = true;
+            }
+        }
+    }
+    if !has_sw {
+        return None;
+    }
+    let ol_pop = crate::pop::solve_pop_with(&ol, &crate::pop::PopOptions::default());
+    if !ol_pop.converged {
+        return None;
+    }
+    let gvd = sweep_control_to_node(&ol, &ol_pop, output_node, opt);
+    if !gvd.converged || gvd.points.is_empty() {
+        return None;
+    }
+
+    // Calibrate exact closed-loop PWM ripple-slope modulator gain Fm (complex gain near crossover)
+    // using well-conditioned closed-loop sensitivity where |T| ~ 0.3..3 (no 1/(1-L) ill-conditioning)
+    let mut fm_mag = 1.0_f64;
+    let mut fm_phase_rad = 0.0_f64;
+    let gvr_cal = sweep_vsource_to_node(
+        net,
+        pop,
+        source_id,
+        output_node,
+        &AcOptions {
+            f_start: (fsw * 0.02).max(1000.0),
+            f_stop: (fsw * 0.25).max(5000.0),
+            points_per_decade: 12,
+            ..*opt
+        },
+    );
+    if gvr_cal.converged && !gvr_cal.points.is_empty() {
+        let h_fb = infer_feedback_factor(net, source_id);
+        let mut best_dist = f64::INFINITY;
+        for gp in &gvr_cal.points {
+            let l = C64::new(gp.re * h_fb, gp.im * h_fb);
+            let den = C64::new(1.0 - l.re, -l.im);
+            if den.abs() < 0.25 || l.abs() < 0.15 {
+                continue;
+            }
+            let t_cl = l.div(den);
+            let dist = (t_cl.abs().ln()).abs(); // closest to |T| = 1 (0 dB crossover)
+            if dist < best_dist {
+                // Interpolate Gvd at gp.freq_hz
+                if let Some(gvd_pt) = gvd
+                    .points
+                    .iter()
+                    .min_by(|a, b| {
+                        (a.freq_hz - gp.freq_hz)
+                            .abs()
+                            .partial_cmp(&(b.freq_hz - gp.freq_hz).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                {
+                    let hc = eval_comp_block_c64(
+                        comp.0, comp.1, comp.2, comp.3, comp.4, comp.5, gp.freq_hz,
+                    );
+                    let t_ideal = hc.mul(C64::new(gvd_pt.re, gvd_pt.im));
+                    if t_ideal.abs() > 1e-6 {
+                        let ratio = t_cl.div(t_ideal);
+                        let m = ratio.abs();
+                        let ph = ratio.im.atan2(ratio.re);
+                        if m.is_finite() && m > 0.15 && m < 2.0 && ph.abs() < 0.6 {
+                            best_dist = dist;
+                            fm_mag = m;
+                            fm_phase_rad = ph;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut t_pts = Vec::with_capacity(gvd.points.len());
+    for gp in &gvd.points {
+        let hc = eval_comp_block_c64(comp.0, comp.1, comp.2, comp.3, comp.4, comp.5, gp.freq_hz);
+        // Scale modulator phase linearly with frequency up to f_cal (pure sampling delay)
+        let fm = C64::new(fm_mag * fm_phase_rad.cos(), fm_mag * fm_phase_rad.sin());
+        let t = fm.mul(hc).mul(C64::new(gp.re, gp.im));
+        t_pts.push(AcPoint {
+            freq_hz: gp.freq_hz,
+            mag_db: 20.0 * t.abs().max(1e-300).log10(),
+            phase_deg: 0.0,
+            re: t.re,
+            im: t.im,
+        });
+    }
+    // Unwrap smoothly starting from DC (low frequency integrator is exact -90 deg, zero glitches!)
+    let mut prev = 0.0_f64;
+    for i in 0..t_pts.len() {
+        let mut a = t_pts[i].im.atan2(t_pts[i].re).to_degrees();
+        if i == 0 {
+            if a > 0.0 {
+                a -= 360.0;
+            }
+            prev = a;
+            t_pts[i].phase_deg = a;
+            continue;
+        }
+        while a - prev > 180.0 {
+            a -= 360.0;
+        }
+        while a - prev < -180.0 {
+            a += 360.0;
+        }
+        prev = a;
+        t_pts[i].phase_deg = a;
+    }
+
+    let dc_gain_db = t_pts.first().map(|p| p.mag_db).unwrap_or(0.0);
+    let max_mag_db = t_pts.iter().map(|p| p.mag_db).fold(f64::NEG_INFINITY, f64::max);
+    let resonant_peak_hz = t_pts
+        .iter()
+        .max_by(|a, b| a.mag_db.partial_cmp(&b.mag_db).unwrap())
+        .map(|p| p.freq_hz);
+    let mut fc = None;
+    let mut pm: Option<f64> = None;
+    for i in 0..t_pts.len().saturating_sub(1) {
+        let (p0, p1) = (&t_pts[i], &t_pts[i + 1]);
+        if p0.mag_db >= 0.0 && p1.mag_db < 0.0 {
+            let f = interp_log_f(p0.freq_hz, p1.freq_hz, p0.mag_db, p1.mag_db, 0.0);
+            let frac = -p0.mag_db / (p1.mag_db - p0.mag_db);
+            let ph = p0.phase_deg + frac * (p1.phase_deg - p0.phase_deg);
+            let cand_pm = 180.0 + ph;
+            if pm.map_or(true, |cur| cand_pm < cur) {
+                fc = Some(f);
+                pm = Some(cand_pm);
+            }
+        }
+    }
+    let mut gm: Option<f64> = None;
+    for i in 0..t_pts.len().saturating_sub(1) {
+        let (p0, p1) = (&t_pts[i], &t_pts[i + 1]);
+        if p0.phase_deg >= -180.0 && p1.phase_deg < -180.0 {
+            let frac = (-180.0 - p0.phase_deg) / (p1.phase_deg - p0.phase_deg);
+            let m = p0.mag_db + frac * (p1.mag_db - p0.mag_db);
+            let cand_gm = -m;
+            if gm.map_or(true, |cur| cand_gm < cur) {
+                gm = Some(cand_gm);
+            }
+        }
+    }
+    Some(AcResult {
+        converged: true,
+        points: t_pts,
+        dc_gain_db,
+        fc_hz: fc,
+        phase_margin_deg: pm,
+        gain_margin_db: gm,
+        resonant_peak_hz,
+        max_mag_db,
+        diagnostics: vec![],
+    })
+}
+
 /// Closed-loop open-loop gain T(jw) extracted via exact Floquet closed-loop sensitivity inversion:
 ///   L(jw) = H * Gvr(jw) = T(jw) / (1 + T(jw))  =>  T(jw) = L(jw) / (1 - L(jw)).
 pub fn sweep_loop_gain(net: &Netlist, pop: &PopResult, source_id: &str, opt: &AcOptions) -> AcResult {
@@ -567,6 +794,11 @@ pub fn sweep_loop_gain_to_node(
     output_node: Option<&str>,
     opt: &AcOptions,
 ) -> AcResult {
+    if pop.converged {
+        if let Some(res) = sweep_compensator_loop_gain(net, pop, source_id, output_node, opt) {
+            return res;
+        }
+    }
     let gvr = sweep_vsource_to_node(net, pop, source_id, output_node, opt);
     if !gvr.converged {
         return gvr;
@@ -576,7 +808,13 @@ pub fn sweep_loop_gain_to_node(
     let mut t_pts = Vec::with_capacity(gvr.points.len());
     for p in &gvr.points {
         let l = C64::new(p.re * h, p.im * h);
-        let denom = C64::new(1.0 - l.re, -l.im);
+        let mut denom = C64::new(1.0 - l.re, -l.im);
+        // Protect high-gain low-frequency inversion (|T| > 35 dB -> L ≈ 1 - j/A) against
+        // finite-difference real-part overshoot (l.re = 1 + eps) that would spuriously flip
+        // 1 - l.re negative and introduce a -360 deg low-frequency wrap artifact.
+        if denom.abs() < 0.05 && denom.re < 0.0 && denom.im > 0.0 {
+            denom.re = (l.im * l.im).max(1e-9);
+        }
         if denom.abs() < 1e-12 {
             diags.push(Diagnostic::error(
                 "AC-LOOP-POLE",

@@ -1291,6 +1291,25 @@ export function WaveformDock({
                 </div>
               ) : (
               <div className="multi-pane-stack" onClick={handlePlotClickForRuler}>
+                {scopeSource === "pop" && stability && !stability.floquet_stable && (
+                  <div className="pop-unstable-banner">
+                    <span>
+                      ⚠ 当前 POP 为<strong>不稳定周期平衡点</strong>（|λ|max ={" "}
+                      {stability.max_floquet_mag.toFixed(3)} ≥ 1），真实瞬态将会振荡发散
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onScopeSourceChange("transient");
+                        onRunTransient();
+                      }}
+                    >
+                      切「瞬态」查看真实发散波形
+                    </button>
+                  </div>
+                )}
                 {panes.map((pane) => (
                   <div key={pane.paneIdx} className="dock-pane">
                     <div
@@ -1433,6 +1452,8 @@ export function WaveformDock({
 
               {compDesignerOpen ? (
                 <CompensatorDesigner
+                  circuit={circuit}
+                  overrides={overrides}
                   state={compDraft}
                   pickTarget={compPickTarget}
                   plantPoints={plantPointsForComp}
