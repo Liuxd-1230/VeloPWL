@@ -402,6 +402,50 @@ V1 vin 0 DC 1
             ..
         } if set == "s" && reset == "r"
     )));
+
+    for (line, expect_vth) in [
+        (
+            "* @velopwl srlatch id=SR1 out=q out_bar= qb set=s reset=r vth= 1.5 voh=1 vol=0 init_high=false",
+            1.5,
+        ),
+        (
+            "* @velopwl srlatch id=SR1 out=q out_bar = qb set=s reset=r vth=0.5 voh=1 vol=0 init_high=false",
+            0.5,
+        ),
+        (
+            "* @velopwl srlatch id=SR1 out=q out_bar= \"qb\" set=s reset=r vth=0.5 voh=1 vol=0 init_high=false",
+            0.5,
+        ),
+        (
+            "* @velopwl srlatch id=SR1 out=q out_bar = \"qb\" set=s reset=r vth=0.5 voh=1 vol=0 init_high=false",
+            0.5,
+        ),
+    ] {
+        let txt = format!("{line}\nV1 vin 0 DC 1\n.end\n");
+        let spaced = import_spice(&txt);
+        assert!(spaced.ok, "{line}: {:?}", spaced.diagnostics);
+        assert!(
+            spaced.elements.iter().any(|e| matches!(
+                e,
+                Element::SrLatch {
+                    out_bar: Some(qb),
+                    vth,
+                    ..
+                } if qb == "qb" && (*vth - expect_vth).abs() < 1e-12
+            )),
+            "{line}: {:?}",
+            spaced.elements
+        );
+    }
+
+    let trailing = import_spice(
+        "* @velopwl srlatch id=SR1 out=q set=s reset=r vth=0.5 voh=1 vol=0 init_high=false out_bar=\nV1 vin 0 DC 1\n.end\n",
+    );
+    assert!(trailing.ok, "{:?}", trailing.diagnostics);
+    assert!(trailing
+        .elements
+        .iter()
+        .any(|e| matches!(e, Element::SrLatch { out_bar: None, .. })));
 }
 
 fn compensator_ir(comp_type: &str, z2: Option<f64>, p2: Option<f64>) -> CircuitIR {
@@ -487,6 +531,18 @@ V1 vin 0 DC 1
             ..
         } if comp_type == "type2"
     )));
+
+    let spaced_lo = import_spice(
+        "* @velopwl compensator id=COMP1 out=dctrl vref=vin vfb=vin comp_type=type2 f_ugf=1000 f_z1=1500 f_p1=20000 lo= 0.2 hi=0.9 ic=0 r1_ref=10000\nV1 vin 0 DC 1\n.end\n",
+    );
+    assert!(spaced_lo.ok, "{:?}", spaced_lo.diagnostics);
+    assert!(spaced_lo.elements.iter().any(|e| matches!(
+        e,
+        Element::Compensator {
+            lo: NumExpr::Number(lo),
+            ..
+        } if (*lo - 0.2).abs() < 1e-12
+    )));
 }
 
 #[test]
@@ -522,27 +578,26 @@ fn clock_switch_missing_freq_is_imp_e002() {
     )));
 }
 
+fn dc_value(txt: &str) -> f64 {
+    let r = import_spice(txt);
+    assert!(r.ok, "{txt}: {:?}", r.diagnostics);
+    match &r.elements[0] {
+        Element::Vsource {
+            waveform: Waveform::Dc { value },
+            ..
+        } => num(value),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn dc_prefix_only_strips_when_separated() {
-    let bracedless = import_spice(".param Vin=12\nV1 a 0 DC Vin\n.end\n");
-    assert!(bracedless.ok, "{:?}", bracedless.diagnostics);
-    match &bracedless.elements[0] {
-        Element::Vsource {
-            waveform: Waveform::Dc { value },
-            ..
-        } => assert!((num(value) - 12.0).abs() < 1e-12),
-        other => panic!("{other:?}"),
-    }
-
-    let ident = import_spice(".param DC_Vin=7\nV1 a 0 DC_Vin\n.end\n");
-    assert!(ident.ok, "{:?}", ident.diagnostics);
-    match &ident.elements[0] {
-        Element::Vsource {
-            waveform: Waveform::Dc { value },
-            ..
-        } => assert!((num(value) - 7.0).abs() < 1e-12),
-        other => panic!("{other:?}"),
-    }
+    assert!((dc_value(".param Vin=12\nV1 a 0 DC Vin\n.end\n") - 12.0).abs() < 1e-12);
+    assert!((dc_value(".param DC_Vin=7\nV1 a 0 DC_Vin\n.end\n") - 7.0).abs() < 1e-12);
+    assert!((dc_value(".param Vin=12\nV1 a 0 DC{Vin}\n.end\n") - 12.0).abs() < 1e-12);
+    assert!((dc_value("V1 a 0 DC{5}\n.end\n") - 5.0).abs() < 1e-12);
+    assert!((dc_value("V1 a 0 DC5\n.end\n") - 5.0).abs() < 1e-12);
+    assert!((dc_value(".param Vin=12\nV1 a 0 DC$Vin\n.end\n") - 12.0).abs() < 1e-12);
 }
 
 #[test]

@@ -286,8 +286,12 @@ fn parse_waveform(
     let mut tail = rest_after_nodes.trim();
     if tail.len() >= 2 && tail[..2].eq_ignore_ascii_case("dc") {
         let rest = &tail[2..];
-        if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
-            tail = rest.trim();
+        if rest.is_empty() {
+            tail = "";
+        } else if let Some(c) = rest.chars().next() {
+            if c.is_whitespace() || matches!(c, '{' | '$' | '+' | '-' | '.') || c.is_ascii_digit() {
+                tail = rest.trim();
+            }
         }
     }
     if tail.is_empty() {
@@ -606,6 +610,26 @@ fn strip_export_prefix(id: &str, prefix: &str) -> String {
         .to_string()
 }
 
+fn next_token_is_kv_pair(chars: &[char], mut i: usize) -> bool {
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return false;
+    }
+    let start = i;
+    while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i == start {
+        return false;
+    }
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i < chars.len() && chars[i] == '='
+}
+
 fn parse_kv_fields(rest: &str) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     let chars: Vec<char> = rest.chars().collect();
@@ -629,9 +653,13 @@ fn parse_kv_fields(rest: &str) -> BTreeMap<String, String> {
             continue;
         }
         i += 1;
-        // Do not skip whitespace after '=': `key=` followed by space/EOL is an empty value.
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
         let mut val = String::new();
-        if i < chars.len() && chars[i] == '"' {
+        if i >= chars.len() || next_token_is_kv_pair(&chars, i) {
+            // `key=` at EOL, or `key=` followed by another `next_key=...`, is empty.
+        } else if chars[i] == '"' {
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 val.push(chars[i]);
