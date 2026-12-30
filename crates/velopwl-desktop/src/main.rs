@@ -10,10 +10,15 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc;
+#[cfg(any(windows, target_os = "macos"))]
 use tao::dpi::LogicalSize;
+#[cfg(any(windows, target_os = "macos"))]
 use tao::event::{Event, WindowEvent};
+#[cfg(any(windows, target_os = "macos"))]
 use tao::event_loop::{ControlFlow, EventLoop};
+#[cfg(any(windows, target_os = "macos"))]
 use tao::window::WindowBuilder;
+#[cfg(any(windows, target_os = "macos"))]
 use wry::WebViewBuilder;
 
 fn arg_val(args: &[String], key: &str) -> Option<String> {
@@ -55,7 +60,9 @@ fn main() {
     let preferred_port: u16 = arg_val(&args, "--port")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3001);
-    let browser_mode = has_flag(&args, "--browser");
+    // No native window on Linux (wry would need GTK/WebKit system libs):
+    // always serve + open the default browser there.
+    let browser_mode = has_flag(&args, "--browser") || cfg!(not(any(windows, target_os = "macos")));
     let static_dir = arg_val(&args, "--static-dir")
         .map(PathBuf::from)
         .or_else(velopwl_server::discover_static_dir);
@@ -110,6 +117,8 @@ fn main() {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    {
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title(format!("VeloPWL v{} — Power Electronics Workbench", env!("CARGO_PKG_VERSION")))
@@ -154,4 +163,5 @@ fn main() {
             *control_flow = ControlFlow::Exit;
         }
     });
+    }
 }

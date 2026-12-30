@@ -12,5 +12,10 @@ path = "src/main.rs"
 velopwl-server = { path = "../velopwl-server" }
 axum = { version = "0.8" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+
+# Native window (tao + wry/WebView2) only on Windows/macOS.
+# On Linux wry pulls in GTK/WebKit system libraries, so the desktop
+# binary falls back to browser mode there instead of failing to build.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tao = "0.30"
 wry = "0.47"
