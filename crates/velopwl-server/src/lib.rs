@@ -1,6 +1,7 @@
 //! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
 
 pub mod llm;
+pub mod pi_harness;
 pub mod stability_svc;
 pub mod updater;
 
@@ -710,8 +711,16 @@ async fn api_canvas_tool(
         .ok_or_else(|| bad("missing tool name"))?
         .to_string();
     let args = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let res = execute_canvas_tool(state, name, args).await.map_err(bad)?;
+    Ok(Json(res))
+}
 
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+pub(crate) async fn execute_canvas_tool(
+    state: AppState,
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
         match name.as_str() {
             "get_schematic" => {
                 let ir = ensure_canvas_circuit(&state);
@@ -1169,10 +1178,7 @@ async fn api_canvas_tool(
         }
     })
     .await
-    .map_err(|e| bad(e.to_string()))?
-    .map_err(bad)?;
-
-    Ok(Json(res))
+    .map_err(|e| e.to_string())?
 }
 
 fn ws_run(msg: &Value) -> Value {
@@ -1383,7 +1389,11 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/design/report", post(api_design_report))
         .route("/api/export/netlist", post(api_export_netlist))
         .route("/api/llm/status", get(llm::api_llm_status))
+        .route("/api/llm/config", get(llm::api_llm_get_config).post(llm::api_llm_save_config))
+        .route("/api/llm/models", post(llm::api_llm_models))
+        .route("/api/llm/test", post(llm::api_llm_test))
         .route("/api/llm/chat", post(llm::api_llm_chat))
+        .route("/api/agent/pi/stream", post(pi_harness::api_pi_stream))
         .route("/api/update/check", get(updater::api_update_check))
         .route("/api/update/apply", post(updater::api_update_apply))
         .route("/api/canvas", get(api_canvas_get))

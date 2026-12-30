@@ -150,16 +150,82 @@ export interface DetectedLlmProvider {
   key_preview: string;
 }
 
+export type ThinkingLevel = "off" | "low" | "medium" | "high";
+
+export interface PublicSavedLlmConfig {
+  base_url: string;
+  model: string;
+  api_key_display: string;
+  is_env_ref: boolean;
+  has_saved_key: boolean;
+  key_preview: string | null;
+  thinking_level: ThinkingLevel;
+  models: string[];
+}
+
 export interface LlmEnvStatus {
+  harness?: string;
+  harness_version?: string;
   detected: DetectedLlmProvider[];
   default: DetectedLlmProvider | null;
+  saved?: PublicSavedLlmConfig | null;
 }
 
 export async function apiLlmStatus(): Promise<LlmEnvStatus> {
   const r = await fetch("/api/llm/status");
-  if (!r.ok) return { detected: [], default: null };
+  if (!r.ok) return { detected: [], default: null, saved: null };
   return r.json();
 }
+
+export interface RemoteModelInfo {
+  id: string;
+  owned_by?: string;
+}
+
+export const apiLlmModels = (payload: { base_url: string; api_key?: string }) =>
+  post<{
+    ok: boolean;
+    base_url: string;
+    models: RemoteModelInfo[];
+    count: number;
+    latency_ms: number;
+    auth_source?: string;
+    harness?: string;
+  }>("/api/llm/models", payload);
+
+export const apiLlmTest = (payload: {
+  base_url: string;
+  model?: string;
+  api_key?: string;
+  ping_chat?: boolean;
+}) =>
+  post<{
+    ok: boolean;
+    base_url: string;
+    model: string;
+    models: RemoteModelInfo[];
+    models_count: number;
+    latency_ms: number;
+    reply_preview?: string;
+    auth_source?: string;
+    harness?: string;
+    message: string;
+  }>("/api/llm/test", payload);
+
+export const apiLlmSaveConfig = (payload: {
+  base_url: string;
+  model: string;
+  api_key?: string;
+  thinking_level?: ThinkingLevel;
+  models?: string[];
+  clear_saved_key?: boolean;
+}) =>
+  post<{
+    ok: boolean;
+    harness?: string;
+    config: PublicSavedLlmConfig;
+    config_path: string;
+  }>("/api/llm/config", payload);
 
 export const apiLlmChat = (payload: {
   base_url: string;
@@ -169,7 +235,106 @@ export const apiLlmChat = (payload: {
   tools?: AnyObj[];
   tool_choice?: string;
   temperature?: number;
+  thinking_level?: ThinkingLevel;
 }) => post<AnyObj>("/api/llm/chat", payload);
+
+export type PiStreamEvent =
+  | {
+      type: "agent_start";
+      harness: string;
+      harness_version: string;
+      model: string;
+      thinking_level: string;
+      auth_source?: string;
+      max_turns: number;
+    }
+  | { type: "turn_start"; turn: number }
+  | { type: "thinking_delta"; delta: string }
+  | { type: "text_delta"; delta: string }
+  | {
+      type: "tool_execution_start";
+      tool_call_id: string;
+      tool_name: string;
+      arguments: AnyObj;
+    }
+  | {
+      type: "tool_execution_end";
+      tool_call_id: string;
+      tool_name: string;
+      ok: boolean;
+      summary: string;
+      elapsed_ms: number;
+    }
+  | { type: "turn_end"; turn: number; stop_reason: string }
+  | { type: "agent_end"; harness?: string; turns: number; actions: string[] }
+  | { type: "error"; message: string };
+
+/** Stream typed Pi Agent Harness SSE events from `POST /api/agent/pi/stream`. */
+export async function apiPiStream(
+  payload: {
+    base_url: string;
+    model: string;
+    api_key?: string;
+    thinking_level: ThinkingLevel;
+    history: Array<{ role: "user" | "assistant"; content: string }>;
+    prompt: string;
+    context_summary?: string;
+  },
+  onEvent: (ev: PiStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch("/api/agent/pi/stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    let msg = `HTTP ${res.status}`;
+    try {
+      const j = JSON.parse(txt);
+      if (j?.error) msg = j.error;
+    } catch {
+      if (txt) msg = txt;
+    }
+    throw new Error(msg);
+  }
+  if (!res.body) throw new Error("浏览器不支持响应流读取");
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+
+  const flushLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(":")) return;
+    const data = line.startsWith("data:") ? line.slice(5).trim() : line;
+    if (!data || data === "[DONE]") return;
+    try {
+      onEvent(JSON.parse(data) as PiStreamEvent);
+    } catch {
+      // ignore malformed keepalive lines
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl = buf.indexOf("\n");
+    while (nl !== -1) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      flushLine(line);
+      nl = buf.indexOf("\n");
+    }
+  }
+  if (buf.trim()) flushLine(buf);
+}
 
 export const apiDesignSynthesize = (spec: AnyObj) =>
   post<AnyObj>("/api/design/synthesize", spec);

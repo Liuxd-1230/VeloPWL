@@ -2155,11 +2155,176 @@ dialog.modal-dialog::backdrop {
   color: var(--ch2);
 }
 
+.agent-thinking {
+  margin-bottom: 6px;
+  border-radius: 7px;
+  border: 1px dashed var(--border);
+  background: color-mix(in srgb, var(--panel) 70%, var(--surface-2));
+  padding: 4px 7px;
+  font-size: 11px;
+}
+
+.agent-thinking > summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+  user-select: none;
+}
+
+.agent-thinking-body {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.agent-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.agent-tool-pill {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.agent-tool-pill.running {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--accent);
+}
+
+.agent-tool-pill.done {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok);
+}
+
+.agent-tool-pill.error {
+  border-color: color-mix(in srgb, var(--err) 55%, var(--border));
+  color: var(--err);
+}
+
+.agent-msg-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.stream-caret {
+  display: inline-block;
+  width: 6px;
+  height: 12px;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--accent);
+  border-radius: 1px;
+  animation: caret-blink 0.9s steps(1) infinite;
+}
+
+@keyframes caret-blink {
+  50% { opacity: 0; }
+}
+
+.spin {
+  animation: velopwl-spin 0.9s linear infinite;
+}
+
+@keyframes velopwl-spin {
+  to { transform: rotate(360deg); }
+}
+
+.agent-live-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.agent-composer-wrap {
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.agent-composer-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 0;
+}
+
+.agent-mini-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.agent-mini-select:first-child {
+  flex: 1;
+}
+
+.agent-mini-select select {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  outline: none;
+  width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.agent-feedback {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.agent-feedback.ok {
+  background: color-mix(in srgb, var(--ok) 12%, var(--panel));
+  color: var(--ok);
+}
+
+.agent-feedback.err {
+  background: color-mix(in srgb, var(--err) 12%, var(--panel));
+  color: var(--err);
+}
+
+.agent-feedback.info {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+}
+
 .agent-input-row {
   display: flex;
   gap: 6px;
-  padding: 8px;
-  border-top: 1px solid var(--border);
+  padding: 6px 8px 8px;
   background: var(--panel);
 }
 

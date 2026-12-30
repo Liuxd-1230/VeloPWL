@@ -22,6 +22,8 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rayon = "1.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
+futures-util = "0.3"
+tokio-stream = "0.1"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }

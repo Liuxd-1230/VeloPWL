@@ -1,10 +1,31 @@
-import { useEffect, useState } from "react";
-import { Bot, Check, Copy, KeyRound, Plug, Send, Settings, Sparkles, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  apiCanvasTool,
-  apiLlmChat,
+  Bot,
+  Brain,
+  Check,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  Loader2,
+  Plug,
+  RefreshCw,
+  Save,
+  Send,
+  Settings,
+  Sparkles,
+  Square,
+  Wifi,
+  X,
+  XCircle,
+} from "lucide-react";
+import {
+  apiLlmModels,
+  apiLlmSaveConfig,
   apiLlmStatus,
+  apiLlmTest,
+  apiPiStream,
   type DetectedLlmProvider,
+  type ThinkingLevel,
 } from "../api";
 import type { CircuitIR, StabilityReport } from "../types";
 
@@ -14,40 +35,111 @@ interface AgentPanelProps {
   onClose: () => void;
 }
 
+interface ToolRunCard {
+  id: string;
+  name: string;
+  status: "running" | "done" | "error";
+  summary?: string;
+  elapsedMs?: number;
+}
+
 interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
-  actions?: string[];
+  thinking?: string;
+  tools?: ToolRunCard[];
+  streaming?: boolean;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
 }
 
 interface LlmConfig {
   baseUrl: string;
   model: string;
   apiKey: string;
+  thinkingLevel: ThinkingLevel;
+  models: string[];
+  hasSavedKey: boolean;
+  savedKeyPreview: string | null;
 }
 
-const LLM_STORAGE_KEY = "velopwl.agent.llm";
+const LLM_STORAGE_KEY = "velopwl.agent.llm.v2";
 
-function loadLlmConfig(): LlmConfig {
+const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string }> = [
+  { value: "off", label: "关闭" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+];
+
+const DEFAULT_MODEL_SUGGESTIONS = [
+  "gpt-4o-mini",
+  "gpt-4o",
+  "o3-mini",
+  "deepseek-chat",
+  "deepseek-reasoner",
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+];
+
+function loadLocalLlmConfig(): LlmConfig {
   try {
-    const raw = localStorage.getItem(LLM_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(LLM_STORAGE_KEY) || localStorage.getItem("velopwl.agent.llm");
     if (raw) {
       const p = JSON.parse(raw);
       return {
         baseUrl: typeof p.baseUrl === "string" ? p.baseUrl : "https://api.openai.com/v1",
         model: typeof p.model === "string" ? p.model : "gpt-4o-mini",
         apiKey: typeof p.apiKey === "string" ? p.apiKey : "",
+        thinkingLevel:
+          p.thinkingLevel === "off" ||
+          p.thinkingLevel === "low" ||
+          p.thinkingLevel === "medium" ||
+          p.thinkingLevel === "high"
+            ? p.thinkingLevel
+            : "medium",
+        models: Array.isArray(p.models)
+          ? p.models.filter((x: unknown): x is string => typeof x === "string" && x.trim() !== "")
+          : [],
+        hasSavedKey: Boolean(p.hasSavedKey),
+        savedKeyPreview: typeof p.savedKeyPreview === "string" ? p.savedKeyPreview : null,
       };
     }
   } catch {
-    // ignore
+    // ignore storage errors
   }
   return {
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-4o-mini",
     apiKey: "",
+    thinkingLevel: "medium",
+    models: [],
+    hasSavedKey: false,
+    savedKeyPreview: null,
   };
+}
+
+function persistLocalLlmConfig(cfg: LlmConfig) {
+  try {
+    // Only store non-secret / $ENV_VAR config in localStorage; literal keys live safely on backend disk
+    const isEnv = /^\$\{?[A-Za-z0-9_]+\}?$/.test(cfg.apiKey.trim());
+    localStorage.setItem(
+      LLM_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        apiKey: isEnv ? cfg.apiKey.trim() : "",
+        thinkingLevel: cfg.thinkingLevel,
+        models: cfg.models,
+        hasSavedKey: cfg.hasSavedKey,
+        savedKeyPreview: cfg.savedKeyPreview,
+      })
+    );
+  } catch {
+    // ignore
+  }
 }
 
 const MCP_SNIPPET = `{
@@ -62,393 +154,60 @@ const MCP_SNIPPET = `{
   }
 }`;
 
-/** OpenAI function-calling tool definitions backed directly by live /api/canvas/tool -> WS broadcast */
-const LIVE_TOOLS = [
-  {
-    type: "function",
-    function: {
-      name: "get_schematic",
-      description: "Read the current live workbench schematic CircuitIR JSON and topology diagnostics.",
-      parameters: { type: "object", properties: {} },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "new_schematic",
-      description: "Create a new blank, buck_ol, or boost_ol schematic on the live canvas.",
-      parameters: {
-        type: "object",
-        properties: {
-          template: { type: "string", enum: ["blank", "buck_ol", "boost_ol"] },
-          name: { type: "string" },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "add_element",
-      description:
-        "Add any power, port/net_label, control, or digital logic gate element (resistor, capacitor, inductor, transformer, diode, pwl_switch, vsource, isource, vcvs, vccs, net_label, compensator, comparator, sawtooth, summer, gain, integrator, limiter, and, or, nand, nor, xor, not, sr_latch, deadtime) directly onto the live canvas.",
-      parameters: {
-        type: "object",
-        properties: { element: { type: "object" } },
-        required: ["element"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "transform_element",
-      description:
-        "Set CAD layout geometry on an element (or subcircuit group): x/y canvas coordinates, rot (0/90/180/270 degrees), flipX, flipY.",
-      parameters: {
-        type: "object",
-        properties: {
-          id: { type: "string" },
-          x: { type: "number" },
-          y: { type: "number" },
-          rot: { type: "number" },
-          flipX: { type: "boolean" },
-          flipY: { type: "boolean" },
-        },
-        required: ["id"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "manage_subcircuit",
-      description:
-        "Package elements into a hierarchical collapsible Subcircuit macro block (action: group, collapse, expand, ungroup).",
-      parameters: {
-        type: "object",
-        properties: {
-          action: { type: "string", enum: ["group", "collapse", "expand", "ungroup"] },
-          group_id: { type: "string" },
-          name: { type: "string" },
-          members: { type: "array", items: { type: "string" } },
-          collapsed: { type: "boolean" },
-        },
-        required: ["action"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "update_element",
-      description: "Patch an existing element's parameters, pins, new_id, ESR/ESL/DCR, weights, waveform, or control mode.",
-      parameters: {
-        type: "object",
-        properties: {
-          id: { type: "string" },
-          patch: { type: "object" },
-        },
-        required: ["id", "patch"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "remove_element",
-      description: "Remove an element by ID from the live schematic.",
-      parameters: {
-        type: "object",
-        properties: { id: { type: "string" } },
-        required: ["id"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "connect_pins",
-      description: "Wire two element pins onto a shared net/signal, or tie a single pin to gnd/net.",
-      parameters: {
-        type: "object",
-        properties: {
-          src_id: { type: "string" },
-          src_pin: { type: "string" },
-          dst_id: { type: "string" },
-          dst_pin: { type: "string" },
-          net: { type: "string" },
-        },
-        required: ["src_id", "src_pin"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "add_port",
-      description: "Add an input port to a multi-port element (summer with weight, and/or/nand/nor/xor) or add a waveform probe (element_id='probe', net='v(sw)').",
-      parameters: {
-        type: "object",
-        properties: {
-          element_id: { type: "string" },
-          net: { type: "string" },
-          weight: { type: "number" },
-        },
-        required: ["element_id", "net"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "set_parameter",
-      description: "Set or create a $Param value on the live schematic and re-run live simulation.",
-      parameters: {
-        type: "object",
-        properties: {
-          param: { type: "string" },
-          value: { type: "number" },
-        },
-        required: ["param", "value"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "run_simulation",
-      description: "Run POP, AC Bode, transient, and stability analysis on the live schematic and push results to the UI.",
-      parameters: {
-        type: "object",
-        properties: {
-          mode: { type: "string", enum: ["all", "pop", "ac", "transient", "stability"] },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "analyze_stability",
-      description: "Inspect Floquet eigenvalues, damping ratio zeta, subharmonic risk, per-cycle multi-toggle, and AC margins.",
-      parameters: { type: "object", properties: {} },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "run_monte_carlo",
-      description: "Run parallel Monte Carlo tolerance & worst-case corner yield analysis across parameter tolerances.",
-      parameters: {
-        type: "object",
-        properties: {
-          tolerances: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                param: { type: "string" },
-                tolerancePct: { type: "number" },
-                distribution: { type: "string", enum: ["gaussian", "uniform"] },
-              },
-              required: ["param", "tolerancePct"],
-            },
-          },
-          samples: { type: "integer" },
-          includeStability: { type: "boolean" },
-        },
-        required: ["tolerances"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "design_compensator",
-      description:
-        "Synthesize a Type I/II/III compensator via K-Factor (target_fc_hz, target_pm_deg) or manual poles/zeros (f_ugf, f_z1, f_p1, f_z2, f_p2), returning op-amp RC BOM (R1..R3, C1..C3) and optionally applying live to the schematic.",
-      parameters: {
-        type: "object",
-        properties: {
-          comp_type: { type: "string", enum: ["type1", "type2", "type3"] },
-          target_fc_hz: { type: "number" },
-          target_pm_deg: { type: "number" },
-          f_ugf: { type: "number" },
-          f_z1: { type: "number" },
-          f_p1: { type: "number" },
-          f_z2: { type: "number" },
-          f_p2: { type: "number" },
-          r1_ohm: { type: "number" },
-          apply: { type: "boolean" },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "run_fft_spectrum",
-      description:
-        "Compute Hann-windowed Radix-2 FFT spectrum of a POP steady-state signal (vout, il, iin, or probe), returning DC, fundamental f1, THD %, and subharmonic f1/2 dBc.",
-      parameters: {
-        type: "object",
-        properties: {
-          signal: { type: "string" },
-          cycles: { type: "integer" },
-          n_bins: { type: "integer" },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "measure_waveform",
-      description:
-        "Measure min, max, pk-pk, avg, RMS, and optional A/B dual-cursor readout (t_a, t_b -> dt, freq_hz, dv) on any waveform signal.",
-      parameters: {
-        type: "object",
-        properties: {
-          signal: { type: "string" },
-          cycles: { type: "integer" },
-          t_a: { type: "number" },
-          t_b: { type: "number" },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "optimize_design",
-      description:
-        "Parallel multi-parameter design optimizer (coordinate search over parameters or element fields like COMP1.f_ugf, L, C) targeting vout, max_ripple_v, min_phase_margin_deg, min_efficiency_pct, optionally applying to live canvas.",
-      parameters: {
-        type: "object",
-        properties: {
-          params: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                name: { type: "string" },
-                min: { type: "number" },
-                max: { type: "number" },
-                log_scale: { type: "boolean" },
-              },
-              required: ["name", "min", "max"],
-            },
-          },
-          target_vout: { type: "number" },
-          max_ripple_v: { type: "number" },
-          min_phase_margin_deg: { type: "number" },
-          min_efficiency_pct: { type: "number" },
-          max_iterations: { type: "integer" },
-          apply: { type: "boolean" },
-        },
-        required: ["params"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "run_step_response",
-      description:
-        "Run a zero-startup POP-seeded Load Step or Line Step large-signal transient verification, measuring undershoot (V/%), overshoot (V/%), settling time (s), recovery excursion, and peak inductor current.",
-      parameters: {
-        type: "object",
-        properties: {
-          step_kind: { type: "string", enum: ["load", "line"] },
-          step_delta: { type: "number" },
-          pre_time_s: { type: "number" },
-          pulse_width_s: { type: "number" },
-          post_time_s: { type: "number" },
-          edge_time_s: { type: "number" },
-          settle_band_pct: { type: "number" },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "synthesize_converter",
-      description:
-        "Spec-to-Circuit automated converter synthesizer (auto/buck/boost/flyback): sizes L/C/ESR/DCR, designs closed-loop Type II/III compensator + Op-Amp RC BOM, runs full POP/AC/Stability/Load Step/Monte Carlo sign-off, and loads onto the live canvas.",
-      parameters: {
-        type: "object",
-        properties: {
-          topology: { type: "string", enum: ["auto", "buck", "boost", "flyback"] },
-          vin: { type: "number" },
-          vout: { type: "number" },
-          iout: { type: "number" },
-          fswHz: { type: "number" },
-          maxRipplePct: { type: "number" },
-          targetPmDeg: { type: "number" },
-          loadStepPct: { type: "number" },
-          runMonteCarlo: { type: "boolean" },
-          apply: { type: "boolean" },
-        },
-        required: ["vin", "vout", "iout"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "generate_design_report",
-      description:
-        "Generate an engineering design review report (Markdown + printable HTML/PDF) for the live schematic with sign-off checklist, POP loss breakdown, Bode/Floquet stability, load step, and power/RC BOM.",
-      parameters: { type: "object", properties: {} },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "export_netlist",
-      description:
-        "Reverse-export the live schematic to standard SPICE (.cir) netlist or LTspice (.asc) schematic.",
-      parameters: {
-        type: "object",
-        properties: {
-          format: { type: "string", enum: ["spice", "ltspice"] },
-        },
-      },
-    },
-  },
-];
-
-const SYSTEM_PROMPT = `You are the live EDA Agent inside VeloPWL (a PWL power electronics simulator).
-You have 100% parity with every human workbench tool: read/draw/wire schematics, design Type I/II/III compensators with op-amp RC BOMs, run POP/transient/AC/FFT/waveform measurements/Monte Carlo/stability audits, and run parallel multi-parameter design optimization directly on the live canvas.
-Always respond concisely in Chinese.
-When asked to build, compensate, or optimize a circuit, call the live canvas tools step by step so the user watches the schematic and waveforms update in real time.
-Supported element kinds: resistor, capacitor (esr, esl), inductor (dcr, i_sat, l_sat), transformer (p1/n1/p2/n2, n_ratio, lm, lk, dcr), diode, pwl_switch (t_rise, t_fall, c_oss), vsource, isource, vcvs, vccs, compensator (type1/type2/type3, vref, vfb, out, f_ugf, f_z1, f_p1, f_z2, f_p2, r1_ref), sawtooth, summer, gain, integrator, limiter, comparator, and, or, nand, nor, xor, not, sr_latch, deadtime (in, out_hi, out_lo, t_dead).`;
-
 export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const [tab, setTab] = useState<"chat" | "config">("chat");
-  const [cfg, setCfg] = useState<LlmConfig>(loadLlmConfig);
+  const [cfg, setCfg] = useState<LlmConfig>(loadLocalLlmConfig);
   const [envProviders, setEnvProviders] = useState<DetectedLlmProvider[]>([]);
+  const [harnessTag, setHarnessTag] = useState<string>("pi-harness/1.0");
   const [copiedMcp, setCopiedMcp] = useState(false);
+
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [savingCfg, setSavingCfg] = useState(false);
+  const [configFeedback, setConfigFeedback] = useState<{
+    kind: "ok" | "err" | "info";
+    text: string;
+  } | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [running, setRunning] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const msgsEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Auto-detect backend OS environment API keys (OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / VELOPWL_LLM_API_KEY ...)
+  // Sync saved backend config + OS environment API keys + confirm Pi Harness version
   useEffect(() => {
     let active = true;
     void apiLlmStatus().then((st) => {
       if (!active) return;
       setEnvProviders(st.detected ?? []);
-      if (st.default && !localStorage.getItem(LLM_STORAGE_KEY)) {
-        setCfg({
+      if (st.harness_version) setHarnessTag(st.harness_version);
+
+      if (st.saved && st.saved.base_url) {
+        const next: LlmConfig = {
+          baseUrl: st.saved.base_url,
+          model: st.saved.model || "gpt-4o-mini",
+          apiKey: st.saved.api_key_display || "",
+          thinkingLevel: st.saved.thinking_level || "medium",
+          models: st.saved.models ?? [],
+          hasSavedKey: st.saved.has_saved_key,
+          savedKeyPreview: st.saved.key_preview,
+        };
+        setCfg(next);
+        persistLocalLlmConfig(next);
+      } else if (st.default && !localStorage.getItem(LLM_STORAGE_KEY)) {
+        const next: LlmConfig = {
           baseUrl: st.default.base_url,
           model: st.default.model,
           apiKey: `$${st.default.env_var}`,
-        });
+          thinkingLevel: "medium",
+          models: [st.default.model],
+          hasSavedKey: true,
+          savedKeyPreview: `$${st.default.env_var}`,
+        };
+        setCfg(next);
+        persistLocalLlmConfig(next);
       }
     });
     return () => {
@@ -456,22 +215,162 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
     };
   }, []);
 
+  useEffect(() => {
+    msgsEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, liveStatus]);
+
   const isLocalOllama = /localhost|127\.0\.0\.1/.test(cfg.baseUrl);
   const isEnvRef = /^\$\{?[A-Za-z0-9_]+\}?$/.test(cfg.apiKey.trim());
   const hasAutoEnv = envProviders.length > 0;
   const isConfigured = Boolean(
     cfg.baseUrl.trim() &&
       cfg.model.trim() &&
-      (cfg.apiKey.trim() || isLocalOllama || hasAutoEnv)
+      (cfg.apiKey.trim() || cfg.hasSavedKey || isLocalOllama || hasAutoEnv)
   );
 
-  const saveCfg = (next: LlmConfig) => {
-    setCfg(next);
-    try {
-      localStorage.setItem(LLM_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore
+  // Deduplicated model dropdown options: fetched remote models first, then current model, then presets if empty
+  const selectableModels = useMemo(() => {
+    const set = new Set<string>();
+    if (cfg.model.trim()) set.add(cfg.model.trim());
+    for (const m of cfg.models) {
+      if (m.trim()) set.add(m.trim());
     }
+    if (set.size <= 1) {
+      for (const m of DEFAULT_MODEL_SUGGESTIONS) set.add(m);
+    }
+    return Array.from(set);
+  }, [cfg.model, cfg.models]);
+
+  const patchCfg = (partial: Partial<LlmConfig>) => {
+    setCfg((prev) => {
+      const next = { ...prev, ...partial };
+      persistLocalLlmConfig(next);
+      return next;
+    });
+  };
+
+  // Persist model / thinking level changes made directly in the chat bar to backend as well
+  const handleQuickChatSetting = (partial: Partial<Pick<LlmConfig, "model" | "thinkingLevel">>) => {
+    const next = { ...cfg, ...partial };
+    setCfg(next);
+    persistLocalLlmConfig(next);
+    void apiLlmSaveConfig({
+      base_url: next.baseUrl.trim(),
+      model: next.model.trim(),
+      api_key: next.apiKey.trim(),
+      thinking_level: next.thinkingLevel,
+      models: next.models,
+    }).catch(() => {
+      // keep local state even if backend save skipped
+    });
+  };
+
+  const handleFetchModels = async () => {
+    if (!cfg.baseUrl.trim()) {
+      setConfigFeedback({ kind: "err", text: "请先输入 Base URL" });
+      return;
+    }
+    setFetchingModels(true);
+    setConfigFeedback({ kind: "info", text: "正在从远端接口拉取可用模型列表…" });
+    try {
+      const res = await apiLlmModels({
+        base_url: cfg.baseUrl.trim(),
+        api_key: cfg.apiKey.trim() || undefined,
+      });
+      const ids = res.models.map((m) => m.id);
+      const nextModel =
+        ids.length > 0 && (!cfg.model.trim() || !ids.includes(cfg.model.trim()))
+          ? ids[0]
+          : cfg.model;
+      patchCfg({ models: ids, model: nextModel });
+      setConfigFeedback({
+        kind: "ok",
+        text: `已获取 ${res.count} 个模型（${res.latency_ms.toFixed(0)} ms）`,
+      });
+    } catch (e) {
+      setConfigFeedback({
+        kind: "err",
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const handleTestConnectivity = async () => {
+    if (!cfg.baseUrl.trim()) {
+      setConfigFeedback({ kind: "err", text: "请先输入 Base URL" });
+      return;
+    }
+    setTestingConn(true);
+    setConfigFeedback({ kind: "info", text: "正在验证接口连通性与模型推理响应…" });
+    try {
+      const res = await apiLlmTest({
+        base_url: cfg.baseUrl.trim(),
+        model: cfg.model.trim() || undefined,
+        api_key: cfg.apiKey.trim() || undefined,
+        ping_chat: true,
+      });
+      const ids = res.models?.map((m) => m.id) ?? [];
+      if (ids.length > 0) {
+        patchCfg({ models: ids, model: res.model || cfg.model });
+      }
+      setConfigFeedback({
+        kind: "ok",
+        text: `${res.message}${res.models_count > 0 ? ` · 共 ${res.models_count} 个模型` : ""}`,
+      });
+    } catch (e) {
+      setConfigFeedback({
+        kind: "err",
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    if (!cfg.baseUrl.trim()) {
+      setConfigFeedback({ kind: "err", text: "Base URL 不能为空" });
+      return;
+    }
+    setSavingCfg(true);
+    try {
+      const res = await apiLlmSaveConfig({
+        base_url: cfg.baseUrl.trim(),
+        model: cfg.model.trim() || "gpt-4o-mini",
+        api_key: cfg.apiKey.trim(),
+        thinking_level: cfg.thinkingLevel,
+        models: cfg.models,
+      });
+      const next: LlmConfig = {
+        baseUrl: res.config.base_url,
+        model: res.config.model,
+        apiKey: res.config.api_key_display,
+        thinkingLevel: res.config.thinking_level,
+        models: res.config.models,
+        hasSavedKey: res.config.has_saved_key,
+        savedKeyPreview: res.config.key_preview,
+      };
+      setCfg(next);
+      persistLocalLlmConfig(next);
+      setConfigFeedback({
+        kind: "ok",
+        text: `配置已保存至后端与本地（${next.model} · 思考:${THINKING_OPTIONS.find((o) => o.value === next.thinkingLevel)?.label}）`,
+      });
+    } catch (e) {
+      setConfigFeedback({
+        kind: "err",
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setSavingCfg(false);
+    }
+  };
+
+  const handleStop = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
   };
 
   const handleSend = async (raw?: string) => {
@@ -480,90 +379,134 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
     if (!raw) setInput("");
 
     const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: "user", text };
-    setMessages((prev) => [...prev, userMsg]);
-    setRunning(true);
-    setLiveStatus("思考中…");
+    const assistantId = `a-${Date.now() + 1}`;
+    const assistantInit: ChatMessage = {
+      id: assistantId,
+      role: "assistant",
+      text: "",
+      thinking: "",
+      tools: [],
+      streaming: true,
+      model: cfg.model,
+      thinkingLevel: cfg.thinkingLevel,
+    };
 
-    const actionLog: string[] = [];
+    const historySnapshot = messages
+      .slice(-8)
+      .filter((m) => m.text.trim().length > 0)
+      .map((m) => ({ role: m.role, content: m.text }));
+
+    setMessages((prev) => [...prev, userMsg, assistantInit]);
+    setRunning(true);
+    setLiveStatus("Pi Harness 连接流式通道…");
+
     const contextSummary = circuit
       ? `Current schematic "${circuit.meta?.name ?? "untitled"}": ${circuit.elements.length} elements, nodes=[${circuit.nodes.join(", ")}], params=${JSON.stringify(circuit.parameters)}. Latest stability=${stability ? `${stability.overall_health}, |λ|max=${stability.max_floquet_mag.toFixed(4)}, ζ=${stability.dominant_damping_ratio?.toFixed(3) ?? "n/a"}, subharmonic=${stability.subharmonic_risk}, multi_toggle=${stability.cycle_events.multi_toggle_detected}` : "not run yet"}.`
       : "No schematic loaded yet.";
 
-    const apiMessages: any[] = [
-      { role: "system", content: `${SYSTEM_PROMPT}\n\n${contextSummary}` },
-      ...messages.slice(-8).map((m) => ({ role: m.role, content: m.text })),
-      { role: "user", content: text },
-    ];
+    const ac = new AbortController();
+    abortRef.current = ac;
+
+    const updateAssistant = (fn: (m: ChatMessage) => ChatMessage) => {
+      setMessages((prev) => prev.map((m) => (m.id === assistantId ? fn(m) : m)));
+    };
 
     try {
-      let finalText = "";
-      for (let round = 0; round < 8; round++) {
-        const data = await apiLlmChat({
+      await apiPiStream(
+        {
           base_url: cfg.baseUrl.trim(),
           model: cfg.model.trim(),
           api_key: cfg.apiKey.trim() || undefined,
-          messages: apiMessages,
-          tools: LIVE_TOOLS,
-          tool_choice: "auto",
-          temperature: 0.2,
-        });
-        const choiceMsg = data?.choices?.[0]?.message;
-        if (!choiceMsg) throw new Error("LLM 返回格式异常（无 message）");
-
-        const toolCalls = choiceMsg.tool_calls;
-        if (Array.isArray(toolCalls) && toolCalls.length > 0) {
-          apiMessages.push(choiceMsg);
-          for (const tc of toolCalls) {
-            const fnName: string = tc?.function?.name ?? "";
-            let fnArgs: Record<string, any> = {};
-            try {
-              fnArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
-            } catch {
-              fnArgs = {};
-            }
-            setLiveStatus(`正在执行 ${fnName}…`);
-            actionLog.push(fnName);
-            let toolRes: any;
-            try {
-              toolRes = await apiCanvasTool(fnName, fnArgs);
-            } catch (e: any) {
-              toolRes = { error: String(e?.message ?? e) };
-            }
-            apiMessages.push({
-              role: "tool",
-              tool_call_id: tc.id,
-              content: JSON.stringify(toolRes),
-            });
+          thinking_level: cfg.thinkingLevel,
+          history: historySnapshot,
+          prompt: text,
+          context_summary: contextSummary,
+        },
+        (ev) => {
+          switch (ev.type) {
+            case "agent_start":
+              setLiveStatus(`Pi · ${ev.model} · 思考:${ev.thinking_level}`);
+              break;
+            case "turn_start":
+              setLiveStatus(ev.turn > 1 ? `第 ${ev.turn} 轮工具协同推理中…` : "流式生成中…");
+              break;
+            case "thinking_delta":
+              setLiveStatus("思考推理中…");
+              updateAssistant((m) => ({
+                ...m,
+                thinking: (m.thinking ?? "") + ev.delta,
+              }));
+              break;
+            case "text_delta":
+              setLiveStatus("流式输出中…");
+              updateAssistant((m) => ({
+                ...m,
+                text: m.text + ev.delta,
+              }));
+              break;
+            case "tool_execution_start":
+              setLiveStatus(`正在执行工具 ${ev.tool_name}…`);
+              updateAssistant((m) => ({
+                ...m,
+                tools: [
+                  ...(m.tools ?? []),
+                  { id: ev.tool_call_id, name: ev.tool_name, status: "running" },
+                ],
+              }));
+              break;
+            case "tool_execution_end":
+              updateAssistant((m) => ({
+                ...m,
+                tools: (m.tools ?? []).map((t) =>
+                  t.id === ev.tool_call_id
+                    ? {
+                        ...t,
+                        status: ev.ok ? "done" : "error",
+                        summary: ev.summary,
+                        elapsedMs: ev.elapsed_ms,
+                      }
+                    : t
+                ),
+              }));
+              break;
+            case "error":
+              updateAssistant((m) => ({
+                ...m,
+                text: m.text ? `${m.text}\n\n错误：${ev.message}` : `请求失败：${ev.message}`,
+                streaming: false,
+              }));
+              break;
+            case "agent_end":
+              updateAssistant((m) => ({
+                ...m,
+                text:
+                  m.text ||
+                  ((m.tools?.length ?? 0) > 0 ? "已完成画布工具调用与仿真更新。" : "（无输出）"),
+                streaming: false,
+              }));
+              break;
           }
-          continue;
-        }
-
-        finalText = choiceMsg.content || "已完成画布操作。";
-        break;
-      }
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: "assistant",
-          text: finalText || "已执行完最大步数工具调用。",
-          actions: actionLog.length > 0 ? actionLog : undefined,
         },
-      ]);
-    } catch (e: any) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `e-${Date.now()}`,
-          role: "assistant",
-          text: `请求失败：${String(e?.message ?? e)}`,
-          actions: actionLog.length > 0 ? actionLog : undefined,
-        },
-      ]);
+        ac.signal
+      );
+    } catch (e: unknown) {
+      const aborted = e instanceof DOMException && e.name === "AbortError";
+      updateAssistant((m) => ({
+        ...m,
+        text: aborted
+          ? m.text
+            ? `${m.text}\n\n（已手动停止生成）`
+            : "已停止生成。"
+          : m.text
+            ? `${m.text}\n\n请求失败：${String(e instanceof Error ? e.message : e)}`
+            : `请求失败：${String(e instanceof Error ? e.message : e)}`,
+        streaming: false,
+      }));
     } finally {
+      abortRef.current = null;
       setRunning(false);
       setLiveStatus(null);
+      updateAssistant((m) => ({ ...m, streaming: false }));
     }
   };
 
@@ -593,7 +536,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           </button>
         </div>
 
-        <button type="button" className="icon-btn" onClick={onClose} title="返回属性面板" aria-label="返回属性面板">
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onClose}
+          title="返回属性面板"
+          aria-label="返回属性面板"
+        >
           <X size={14} />
         </button>
       </div>
@@ -604,10 +553,10 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
             <div className="agent-setup-card">
               <div className="row" style={{ justifyContent: "flex-start", gap: 6 }}>
                 <Bot size={16} className="c2" />
-                <strong>连接真实大模型或外部 MCP</strong>
+                <strong>连接大模型或外部 MCP</strong>
               </div>
               <p className="muted" style={{ margin: "6px 0 10px", lineHeight: 1.5 }}>
-                Agent 通过标准 Tool Calling 直接操作当前画布（放置器件、加逻辑门与端口、连线、运行仿真与稳定性分析），实时同步到原理图与波形。
+                后端采用 <strong>Pi Agent Harness</strong> 驱动流式推理与工具调用，支持直接操作画布（放器件、连线、补偿器综合与运行仿真）并实时同步到原理图与波形。
               </p>
               <div className="btn-group" style={{ flexWrap: "wrap", marginBottom: 8 }}>
                 <button
@@ -615,7 +564,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                   className="btn btn-xs primary"
                   onClick={() => setTab("config")}
                 >
-                  <Settings size={11} /> 配置模型 API / Ollama
+                  <Settings size={11} /> 配置 URL / API Key 与获取模型
                 </button>
                 <button
                   type="button"
@@ -625,7 +574,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                     setTab("config");
                   }}
                 >
-                  <Plug size={11} /> 复制 MCP 实时接入配置
+                  <Plug size={11} /> 复制 MCP 配置
                 </button>
               </div>
               <div className="muted" style={{ fontSize: 10.5 }}>
@@ -637,12 +586,12 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               <div className="agent-msgs">
                 {messages.length === 0 && (
                   <div className="muted pad-sm" style={{ lineHeight: 1.6 }}>
-                    已连接 <strong>{cfg.model}</strong>。可直接指令绘制或修改当前电路，例如：
+                    已就绪（<strong>{cfg.model}</strong> · Pi 流式引擎）。可直接指令绘制、补偿或分析电路：
                     <div className="agent-prompts">
                       {[
-                        "给当前电路增加一个 SR 锁存器与比较器保护逻辑并仿真",
-                        "新建一个 24V 转 12V Buck，加 ESR 阻尼并运行稳定性分析",
-                        "给当前加减器新增一个前馈端口并观察波特图变化",
+                        "分析当前电路的稳定性、相位裕度与次谐波风险",
+                        "新建一个 24V 转 12V Buck，加 ESR 阻尼并运行仿真",
+                        "按 10 kHz 穿越频率与 60° 相位裕度自动综合 Type III 补偿器",
                       ].map((q) => (
                         <button
                           key={q}
@@ -659,48 +608,153 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
 
                 {messages.map((m) => (
                   <div key={m.id} className={`agent-msg ${m.role}`}>
-                    {m.actions && (
-                      <div className="agent-actions muted numeric">
-                        执行：{m.actions.join(" → ")}
+                    {m.thinking && m.thinking.trim().length > 0 && (
+                      <details className="agent-thinking" open={m.streaming && !m.text}>
+                        <summary>
+                          <Brain size={11} />
+                          <span>{m.streaming && !m.text ? "正在思考…" : "思考过程"}</span>
+                        </summary>
+                        <div className="agent-thinking-body">{m.thinking}</div>
+                      </details>
+                    )}
+
+                    {m.tools && m.tools.length > 0 && (
+                      <div className="agent-tool-list">
+                        {m.tools.map((t) => (
+                          <div key={t.id} className={`agent-tool-pill ${t.status}`}>
+                            {t.status === "running" ? (
+                              <Loader2 size={11} className="spin" />
+                            ) : t.status === "done" ? (
+                              <CheckCircle2 size={11} />
+                            ) : (
+                              <XCircle size={11} />
+                            )}
+                            <span className="numeric">{t.name}</span>
+                            {t.summary && <span className="muted">· {t.summary}</span>}
+                            {t.elapsedMs !== undefined && (
+                              <span className="muted numeric">{t.elapsedMs.toFixed(0)}ms</span>
+                            )}
+                          </div>
+                        ))}
                       </div>
                     )}
-                    <div>{m.text}</div>
+
+                    <div className="agent-msg-text">
+                      {m.text}
+                      {m.streaming && <span className="stream-caret" aria-hidden="true" />}
+                    </div>
                   </div>
                 ))}
 
-                {liveStatus && <div className="muted pad-sm">{liveStatus}</div>}
+                {liveStatus && (
+                  <div className="agent-live-bar muted">
+                    <Loader2 size={11} className="spin" />
+                    <span>{liveStatus}</span>
+                  </div>
+                )}
+                <div ref={msgsEndRef} />
               </div>
 
-              <form
-                className="agent-input-row"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleSend();
-                }}
-              >
-                <input
-                  type="text"
-                  className="input"
-                  style={{ flex: 1 }}
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  placeholder="指令 Agent 绘电路、加端口或调参…"
-                />
-                <button
-                  type="submit"
-                  className="btn primary"
-                  disabled={running || !input.trim()}
-                  aria-label="发送"
+              <div className="agent-composer-wrap">
+                <div className="agent-composer-controls">
+                  <label className="agent-mini-select" title="切换当前对话模型">
+                    <span className="muted">模型</span>
+                    <select
+                      aria-label="选择对话模型"
+                      value={cfg.model}
+                      disabled={running}
+                      onChange={(e) => handleQuickChatSetting({ model: e.target.value })}
+                    >
+                      {selectableModels.map((id) => (
+                        <option key={id} value={id}>
+                          {id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="agent-mini-select" title="设置推理思考等级（reasoning_effort）">
+                    <Brain size={11} className="muted" />
+                    <select
+                      aria-label="选择思考等级"
+                      value={cfg.thinkingLevel}
+                      disabled={running}
+                      onChange={(e) =>
+                        handleQuickChatSetting({
+                          thinkingLevel: e.target.value as ThinkingLevel,
+                        })
+                      }
+                    >
+                      {THINKING_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          思考:{opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <form
+                  className="agent-input-row"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSend();
+                  }}
                 >
-                  <Send size={13} />
-                </button>
-              </form>
+                  <input
+                    type="text"
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    placeholder="指令 Agent 绘电路、加端口、设计补偿或分析…"
+                  />
+                  {running ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={handleStop}
+                      title="停止流式生成"
+                      aria-label="停止生成"
+                    >
+                      <Square size={12} />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="btn primary"
+                      disabled={!input.trim()}
+                      aria-label="发送"
+                    >
+                      <Send size={13} />
+                    </button>
+                  )}
+                </form>
+              </div>
             </>
           )}
         </div>
       ) : (
         <div className="inspector-body">
-          <div className="section-label">LLM 接口（支持环境变量自动识别 & 后端安全代理）</div>
+          <div className="row" style={{ marginBottom: 6 }}>
+            <span className="section-label" style={{ marginBottom: 0 }}>
+              模型接口配置
+            </span>
+            <span
+              className="numeric"
+              style={{
+                fontSize: 10,
+                padding: "2px 6px",
+                borderRadius: 999,
+                background: "color-mix(in srgb, var(--accent) 12%, var(--surface-2))",
+                color: "var(--accent)",
+                fontWeight: 600,
+              }}
+              title="后端 Agent 循环由 Pi Agent Harness 驱动，支持 SSE 流式输出与 28 项工具调用"
+            >
+              Harness: Pi ({harnessTag})
+            </span>
+          </div>
 
           {envProviders.length > 0 ? (
             <div className="env-detect-box">
@@ -715,7 +769,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                     type="button"
                     className={`btn btn-xs ${cfg.apiKey.trim() === `$${ep.env_var}` ? "primary" : ""}`}
                     onClick={() =>
-                      saveCfg({
+                      patchCfg({
                         baseUrl: ep.base_url,
                         model: ep.model,
                         apiKey: `$${ep.env_var}`,
@@ -730,7 +784,8 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
             </div>
           ) : (
             <div className="muted" style={{ marginBottom: 8, fontSize: 11, lineHeight: 1.5 }}>
-              提示：在系统/终端设置 <code>DEEPSEEK_API_KEY</code>、<code>OPENAI_API_KEY</code>、<code>GEMINI_API_KEY</code> 或 <code>VELOPWL_LLM_API_KEY</code> 后重启服务即可自动识别；也可直接在下方填 <code>$变量名</code>。
+              提示：支持直接填 API Key，或在系统环境变量设置 <code>DEEPSEEK_API_KEY</code> /{" "}
+              <code>OPENAI_API_KEY</code> / <code>GEMINI_API_KEY</code> 并填 <code>$变量名</code>。
             </div>
           )}
 
@@ -739,10 +794,12 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               type="button"
               className="btn btn-xs"
               onClick={() =>
-                saveCfg({
+                patchCfg({
                   baseUrl: "https://api.openai.com/v1",
                   model: "gpt-4o-mini",
-                  apiKey: envProviders.some((e) => e.env_var === "OPENAI_API_KEY") ? "$OPENAI_API_KEY" : cfg.apiKey,
+                  apiKey: envProviders.some((e) => e.env_var === "OPENAI_API_KEY")
+                    ? "$OPENAI_API_KEY"
+                    : cfg.apiKey,
                 })
               }
             >
@@ -752,10 +809,12 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               type="button"
               className="btn btn-xs"
               onClick={() =>
-                saveCfg({
+                patchCfg({
                   baseUrl: "https://api.deepseek.com/v1",
                   model: "deepseek-chat",
-                  apiKey: envProviders.some((e) => e.env_var === "DEEPSEEK_API_KEY") ? "$DEEPSEEK_API_KEY" : cfg.apiKey,
+                  apiKey: envProviders.some((e) => e.env_var === "DEEPSEEK_API_KEY")
+                    ? "$DEEPSEEK_API_KEY"
+                    : cfg.apiKey,
                 })
               }
             >
@@ -765,10 +824,12 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               type="button"
               className="btn btn-xs"
               onClick={() =>
-                saveCfg({
+                patchCfg({
                   baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
                   model: "gemini-2.5-flash",
-                  apiKey: envProviders.some((e) => e.env_var === "GEMINI_API_KEY") ? "$GEMINI_API_KEY" : cfg.apiKey,
+                  apiKey: envProviders.some((e) => e.env_var === "GEMINI_API_KEY")
+                    ? "$GEMINI_API_KEY"
+                    : cfg.apiKey,
                 })
               }
             >
@@ -777,7 +838,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
             <button
               type="button"
               className="btn btn-xs"
-              onClick={() => saveCfg({ baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b", apiKey: "" })}
+              onClick={() =>
+                patchCfg({
+                  baseUrl: "http://127.0.0.1:11434/v1",
+                  model: "qwen2.5:14b",
+                  apiKey: "",
+                })
+              }
             >
               Ollama 本地
             </button>
@@ -789,28 +856,115 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               <input
                 className="input numeric"
                 value={cfg.baseUrl}
-                onChange={(e) => saveCfg({ ...cfg, baseUrl: e.target.value })}
+                onChange={(e) => patchCfg({ baseUrl: e.target.value })}
                 placeholder="https://api.openai.com/v1"
               />
             </label>
+
             <label className="field">
-              <span>Model</span>
-              <input
-                className="input numeric"
-                value={cfg.model}
-                onChange={(e) => saveCfg({ ...cfg, model: e.target.value })}
-                placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash"
-              />
-            </label>
-            <label className="field">
-              <span>API Key（支持 <code>$ENV_VAR</code> 引用系统变量，或留空自动匹配）</span>
+              <span>
+                API Key
+                {cfg.hasSavedKey && !cfg.apiKey.trim() && cfg.savedKeyPreview && (
+                  <span className="c4 numeric" style={{ marginLeft: 6, fontSize: 10 }}>
+                    (后端已保存 {cfg.savedKeyPreview})
+                  </span>
+                )}
+              </span>
               <input
                 type={isEnvRef ? "text" : "password"}
                 className="input numeric"
                 value={cfg.apiKey}
-                onChange={(e) => saveCfg({ ...cfg, apiKey: e.target.value })}
-                placeholder="$DEEPSEEK_API_KEY 或 sk-..."
+                onChange={(e) => patchCfg({ apiKey: e.target.value })}
+                placeholder={
+                  cfg.hasSavedKey && cfg.savedKeyPreview
+                    ? `留空继续使用已保存密钥 (${cfg.savedKeyPreview})`
+                    : "$DEEPSEEK_API_KEY 或 sk-..."
+                }
               />
+            </label>
+
+            <div className="btn-group" style={{ flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => void handleFetchModels()}
+                disabled={fetchingModels || testingConn}
+              >
+                {fetchingModels ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />}
+                获取模型
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => void handleTestConnectivity()}
+                disabled={testingConn || fetchingModels}
+              >
+                {testingConn ? <Loader2 size={11} className="spin" /> : <Wifi size={11} />}
+                验证连通性
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs primary"
+                onClick={() => void handleSaveConfig()}
+                disabled={savingCfg}
+              >
+                {savingCfg ? <Loader2 size={11} className="spin" /> : <Save size={11} />}
+                保存配置
+              </button>
+            </div>
+
+            {configFeedback && (
+              <div className={`agent-feedback ${configFeedback.kind}`}>
+                {configFeedback.kind === "ok" ? (
+                  <CheckCircle2 size={12} />
+                ) : configFeedback.kind === "err" ? (
+                  <XCircle size={12} />
+                ) : (
+                  <Loader2 size={12} className="spin" />
+                )}
+                <span>{configFeedback.text}</span>
+              </div>
+            )}
+
+            <label className="field">
+              <span>
+                默认模型{cfg.models.length > 0 ? `（已拉取 ${cfg.models.length} 个）` : ""}
+              </span>
+              {cfg.models.length > 0 ? (
+                <select
+                  className="input numeric"
+                  value={cfg.model}
+                  onChange={(e) => patchCfg({ model: e.target.value })}
+                >
+                  {selectableModels.map((id) => (
+                    <option key={id} value={id}>
+                      {id}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input numeric"
+                  value={cfg.model}
+                  onChange={(e) => patchCfg({ model: e.target.value })}
+                  placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash"
+                />
+              )}
+            </label>
+
+            <label className="field">
+              <span>默认思考等级（Thinking / Reasoning Effort）</span>
+              <select
+                className="input"
+                value={cfg.thinkingLevel}
+                onChange={(e) => patchCfg({ thinkingLevel: e.target.value as ThinkingLevel })}
+              >
+                {THINKING_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label} ({opt.value})
+                  </option>
+                ))}
+              </select>
             </label>
           </div>
 
@@ -825,14 +979,9 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               </button>
             </div>
             <p className="muted" style={{ margin: "0 0 6px" }}>
-              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、一键规格综合、生成评审报告、导出 SPICE/LTspice 并同步至本页面：
+              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、一键规格综合、生成评审报告、导出 SPICE/LTspice/SIMPLIS 并同步至本页面：
             </p>
             <pre className="json-mini">{MCP_SNIPPET}</pre>
-            <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
-              <strong>画布绘图 (12)：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · transform_element · manage_subcircuit · connect_pins · add_port · set_parameter · run_simulation
-              <br />
-              <strong>仿真、设计与导出 (16)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · run_step_response · synthesize_converter · generate_design_report · export_netlist · import_model
-            </div>
           </div>
         </div>
       )}
