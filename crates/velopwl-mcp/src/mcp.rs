@@ -356,6 +356,52 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["action"]
             }
         }),
+        json!({
+            "name": "synthesize_converter",
+            "description": "End-to-end spec-to-circuit power converter synthesizer: selects topology (auto/buck/boost/flyback), sizes L/C/ESR/DCR, synthesizes closed-loop Type II/III compensator + RC BOM, runs POP+AC+Stability+Load Step+Monte Carlo sign-off, and optionally pushes live to canvas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topology": {"type": "string", "enum": ["auto", "buck", "boost", "flyback"], "default": "auto"},
+                    "vin": {"type": "number", "description": "Input voltage (V)"},
+                    "vout": {"type": "number", "description": "Target output voltage (V)"},
+                    "iout": {"type": "number", "description": "Rated output load current (A)"},
+                    "fswHz": {"type": "number", "default": 200000},
+                    "maxRipplePct": {"type": "number", "default": 1.0},
+                    "targetPmDeg": {"type": "number", "default": 55.0},
+                    "targetFcHz": {"type": "number"},
+                    "loadStepPct": {"type": "number", "default": 50.0},
+                    "runMonteCarlo": {"type": "boolean", "default": true},
+                    "mcSamples": {"type": "integer", "default": 24},
+                    "apply": {"type": "boolean", "default": true}
+                },
+                "required": ["vin", "vout", "iout"]
+            }
+        }),
+        json!({
+            "name": "generate_design_report",
+            "description": "Generate a complete engineering design review report (Markdown + print-ready HTML/PDF) for the live or supplied CircuitIR including sign-off checklist, POP loss breakdown, Bode/Floquet stability, load step, Op-Amp RC BOM, and power BOM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "circuit": {"type": "object"},
+                    "path": {"type": "string"},
+                    "schematic_svg": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "export_netlist",
+            "description": "Reverse-export the live or supplied CircuitIR into a standard SPICE (.cir) netlist or LTspice (.asc) schematic file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": {"type": "string", "enum": ["spice", "ltspice"], "default": "spice"},
+                    "circuit": {"type": "object"},
+                    "path": {"type": "string"}
+                }
+            }
+        }),
     ]
 }
 

@@ -13,7 +13,7 @@ use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 25] = [
+pub const TOOL_NAMES: [&str; 28] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
@@ -27,6 +27,9 @@ pub const TOOL_NAMES: [&str; 25] = [
     "measure_waveform",
     "optimize_design",
     "run_step_response",
+    "synthesize_converter",
+    "generate_design_report",
+    "export_netlist",
     "get_schematic",
     "new_schematic",
     "set_schematic",
@@ -825,6 +828,59 @@ pub fn run_step_response_tool(args: &Value) -> Result<Value, String> {
     Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
 }
 
+pub fn synthesize_converter_tool(args: &Value) -> Result<Value, String> {
+    if let Some(res) = try_forward_to_live_server("synthesize_converter", args) {
+        return res;
+    }
+    let spec: velopwl_core::design::DesignSpec =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid synthesize_converter args: {e}"))?;
+    let report = velopwl_core::design::synthesize_converter(&spec)?;
+    let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(true);
+    if apply {
+        *local_canvas().lock().unwrap() = Some(report.circuit.clone());
+    }
+    Ok(json!({
+        "ok": true,
+        "applied": apply,
+        "report": serde_json::to_value(&report).unwrap_or(Value::Null)
+    }))
+}
+
+pub fn generate_design_report_tool(args: &Value) -> Result<Value, String> {
+    let ir = if args.get("circuit").is_some() || args.get("path").is_some() {
+        get_circuit(args)?
+    } else {
+        if let Some(res) = try_forward_to_live_server("generate_design_report", args) {
+            return res;
+        }
+        ensure_local_canvas()
+    };
+    let svg = args.get("schematic_svg").and_then(|x| x.as_str());
+    let doc = velopwl_core::design::generate_design_report(&ir, svg)?;
+    Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
+}
+
+pub fn export_netlist_tool(args: &Value) -> Result<Value, String> {
+    let ir = if args.get("circuit").is_some() || args.get("path").is_some() {
+        get_circuit(args)?
+    } else {
+        if let Some(res) = try_forward_to_live_server("export_netlist", args) {
+            return res;
+        }
+        ensure_local_canvas()
+    };
+    let fmt = args
+        .get("format")
+        .and_then(|x| x.as_str())
+        .unwrap_or("spice");
+    let exported = if fmt.eq_ignore_ascii_case("ltspice") || fmt.eq_ignore_ascii_case("asc") {
+        velopwl_importer::export_ltspice_asc(&ir)
+    } else {
+        velopwl_importer::export_spice_netlist(&ir)
+    };
+    Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
+}
+
 pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "validate_circuit" => validate_circuit(args),
@@ -840,6 +896,9 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "measure_waveform" => measure_waveform_tool(args),
         "optimize_design" => optimize_design_tool(args),
         "run_step_response" => run_step_response_tool(args),
+        "synthesize_converter" => synthesize_converter_tool(args),
+        "generate_design_report" => generate_design_report_tool(args),
+        "export_netlist" => export_netlist_tool(args),
         "get_schematic"
         | "new_schematic"
         | "set_schematic"

@@ -141,3 +141,65 @@ export const apiMonteCarlo = (
     includeStability,
     specs: specs ?? {},
   });
+
+export interface DetectedLlmProvider {
+  env_var: string;
+  provider: string;
+  base_url: string;
+  model: string;
+  key_preview: string;
+}
+
+export interface LlmEnvStatus {
+  detected: DetectedLlmProvider[];
+  default: DetectedLlmProvider | null;
+}
+
+export async function apiLlmStatus(): Promise<LlmEnvStatus> {
+  const r = await fetch("/api/llm/status");
+  if (!r.ok) return { detected: [], default: null };
+  return r.json();
+}
+
+export const apiLlmChat = (payload: {
+  base_url: string;
+  model: string;
+  api_key?: string;
+  messages: AnyObj[];
+  tools?: AnyObj[];
+  tool_choice?: string;
+  temperature?: number;
+}) => post<AnyObj>("/api/llm/chat", payload);
+
+export const apiDesignSynthesize = (spec: AnyObj) =>
+  post<AnyObj>("/api/design/synthesize", spec);
+
+export const apiDesignReport = (
+  circuit: CircuitIR,
+  overrides?: Record<string, number>,
+  schematicSvg?: string | null
+) =>
+  post<{
+    title: string;
+    elapsedMs: number;
+    markdown: string;
+    html: string;
+    bom: Array<{ id: string; kind: string; value: string; notes: string }>;
+    rcBom: AnyObj | null;
+    checks: Array<{ id: string; label: string; target: string; actual: string; passed: boolean }>;
+    allPassed: boolean;
+  }>("/api/design/report", {
+    circuit,
+    overrides,
+    schematicSvg: schematicSvg || undefined,
+  });
+
+export const apiExportNetlist = (
+  circuit: CircuitIR,
+  format: "spice" | "ltspice",
+  overrides?: Record<string, number>
+) =>
+  post<{ format: string; filename: string; content: string; warnings: string[] }>(
+    "/api/export/netlist",
+    { circuit, format, overrides }
+  );

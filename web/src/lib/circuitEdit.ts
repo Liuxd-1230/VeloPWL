@@ -1028,3 +1028,55 @@ export function updateWireOffsetInCircuit(
   }
   return { ...circuit, wireOffsets };
 }
+
+export type AlignMode = "left" | "top" | "center-x" | "center-y" | "dist-x" | "dist-y";
+
+export function alignElementsInCircuit(
+  circuit: CircuitIR,
+  ids: string[],
+  currentPos: Record<string, { x: number; y: number }>,
+  mode: AlignMode
+): CircuitIR {
+  if (ids.length < 2) return circuit;
+  const snap16 = (v: number) => Math.round(v / 16) * 16;
+  const items = ids.map((id) => {
+    const p = currentPos[id] ?? {
+      x: circuit.layout?.[id]?.x ?? 0,
+      y: circuit.layout?.[id]?.y ?? 0,
+    };
+    return { id, x: p.x, y: p.y };
+  });
+
+  const layout = { ...(circuit.layout ?? {}) };
+  const setPos = (id: string, x: number, y: number) => {
+    layout[id] = { ...(layout[id] ?? {}), x: snap16(x), y: snap16(y) };
+  };
+
+  if (mode === "left") {
+    const minX = Math.min(...items.map((i) => i.x));
+    for (const it of items) setPos(it.id, minX, it.y);
+  } else if (mode === "top") {
+    const minY = Math.min(...items.map((i) => i.y));
+    for (const it of items) setPos(it.id, it.x, minY);
+  } else if (mode === "center-x") {
+    const avgX = items.reduce((s, i) => s + i.x, 0) / items.length;
+    for (const it of items) setPos(it.id, avgX, it.y);
+  } else if (mode === "center-y") {
+    const avgY = items.reduce((s, i) => s + i.y, 0) / items.length;
+    for (const it of items) setPos(it.id, it.x, avgY);
+  } else if (mode === "dist-x" && items.length >= 3) {
+    const sorted = [...items].sort((a, b) => a.x - b.x);
+    const first = sorted[0].x;
+    const last = sorted[sorted.length - 1].x;
+    const step = (last - first) / (sorted.length - 1);
+    sorted.forEach((it, idx) => setPos(it.id, first + idx * step, it.y));
+  } else if (mode === "dist-y" && items.length >= 3) {
+    const sorted = [...items].sort((a, b) => a.y - b.y);
+    const first = sorted[0].y;
+    const last = sorted[sorted.length - 1].y;
+    const step = (last - first) / (sorted.length - 1);
+    sorted.forEach((it, idx) => setPos(it.id, it.x, first + idx * step));
+  }
+
+  return { ...circuit, layout };
+}

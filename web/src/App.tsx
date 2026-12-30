@@ -4,7 +4,9 @@ import {
   Braces,
   Crosshair,
   Download,
+  FileCode2,
   FilePlus2,
+  FileText,
   FolderOpen,
   ImageDown,
   Moon,
@@ -20,10 +22,21 @@ import {
   SunMoon,
   Trash2,
   Undo2,
+  Wand2,
 } from "lucide-react";
-import { apiAc, apiCanvasSync, apiPop, apiStability, apiTransient, apiValidate, getExamples } from "./api";
+import {
+  apiAc,
+  apiCanvasSync,
+  apiExportNetlist,
+  apiPop,
+  apiStability,
+  apiTransient,
+  apiValidate,
+  getExamples,
+} from "./api";
 import { AgentPanel } from "./components/AgentPanel";
 import { ComponentPalette } from "./components/ComponentPalette";
+import { DesignWizardDialog, type DesignDialogTab } from "./components/DesignWizardDialog";
 import { ImportDialog } from "./components/ImportDialog";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { JsonEditorDialog } from "./components/JsonEditorDialog";
@@ -34,6 +47,7 @@ import { WaveformDock } from "./components/WaveformDock";
 import { exportSchematicSvg } from "./lib/exportSvg";
 import { deleteLocalProject, listLocalProjects, saveLocalProject, type SavedProject } from "./lib/projects";
 import {
+  alignElementsInCircuit,
   connectElementPins,
   createElementInCircuit,
   createTemplateSchematic,
@@ -51,6 +65,7 @@ import {
   ungroupSubcircuit,
   updateElementPin,
   updateWireOffsetInCircuit,
+  type AlignMode,
 } from "./lib/circuitEdit";
 import {
   buildMacroFromGroup,
@@ -218,6 +233,8 @@ export default function App() {
 
   const [showSweep, setShowSweep] = useState(false);
   const [sweepInitMode, setSweepInitMode] = useState<AnalysisDialogMode>("sweep");
+  const [showDesignWizard, setShowDesignWizard] = useState(false);
+  const [designInitTab, setDesignInitTab] = useState<DesignDialogTab>("wizard");
   const [showImport, setShowImport] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -750,6 +767,33 @@ export default function App() {
     setSavedMacros(deleteSubcircuitMacro(id));
   }, []);
 
+  const handleAlignElements = useCallback(
+    (ids: string[], positions: Record<string, { x: number; y: number }>, mode: AlignMode) => {
+      if (!circuit) return;
+      commitCircuitEdit(alignElementsInCircuit(circuit, ids, positions, mode));
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleExportExternalNetlist = useCallback(
+    async (format: "spice" | "ltspice") => {
+      if (!circuit) return;
+      try {
+        const res = await apiExportNetlist(circuit, format, overrides);
+        const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.filename;
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch (e: any) {
+        setErr(String(e?.message ?? e));
+      }
+    },
+    [circuit, overrides]
+  );
+
   const handleCreateNewSchematic = () => {
     const cir = createTemplateSchematic(newTpl, newName.trim() || "new-schematic");
     if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
@@ -1235,6 +1279,18 @@ export default function App() {
         <div className="btn-group">
           <button
             type="button"
+            className="btn"
+            onClick={() => {
+              setDesignInitTab("wizard");
+              setShowDesignWizard(true);
+            }}
+            title="一键电源设计向导（输规格自动综合闭环电路 + 签核）与工程评审报告导出"
+          >
+            <Wand2 size={13} /> 设计向导
+          </button>
+
+          <button
+            type="button"
             className={`btn ${rightPane === "agent" ? "primary" : ""}`}
             onClick={() => setRightPane((p) => (p === "agent" ? "inspector" : "agent"))}
             title="切换右侧面板到实时 AI Agent（支持直接绘电路、加端口与运行仿真）"
@@ -1292,6 +1348,34 @@ export default function App() {
                   }}
                 >
                   <Download size={13} /> 下载原理图 (.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setDesignInitTab("report");
+                    setShowDesignWizard(true);
+                  }}
+                >
+                  <FileText size={13} /> 导出工程评审报告 (MD/PDF)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void handleExportExternalNetlist("spice");
+                  }}
+                >
+                  <FileCode2 size={13} /> 导出 SPICE 网表 (.cir)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void handleExportExternalNetlist("ltspice");
+                  }}
+                >
+                  <FileCode2 size={13} /> 导出 LTspice 原理图 (.asc)
                 </button>
                 <button
                   type="button"
@@ -1384,6 +1468,7 @@ export default function App() {
               onToggleSubcircuit={handleToggleSubcircuit}
               onUngroupSubcircuit={handleUngroupSubcircuit}
               onSaveSubcircuitMacro={handleSaveSubcircuitMacro}
+              onAlignElements={handleAlignElements}
             />
             {err && (
               <div className="toast-err" role="alert">
@@ -1493,6 +1578,15 @@ export default function App() {
           onRunAc={(opts) => void runAcOnly(opts)}
         />
       </main>
+
+      <DesignWizardDialog
+        open={showDesignWizard}
+        initialTab={designInitTab}
+        circuit={circuit}
+        overrides={overrides}
+        onLoadCircuit={handleLoadCircuit}
+        onClose={() => setShowDesignWizard(false)}
+      />
 
       <SweepDialog
         open={showSweep}

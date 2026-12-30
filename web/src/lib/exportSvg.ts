@@ -15,9 +15,9 @@ function escapeXml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-export function exportSchematicSvg(circuitName = "velopwl-schematic"): boolean {
+export function captureSchematicSvgString(): string | null {
   const viewport = document.querySelector(".react-flow__viewport") as HTMLElement | null;
-  if (!viewport) return false;
+  if (!viewport) return null;
 
   const cs = getComputedStyle(document.documentElement);
   const bg = cs.getPropertyValue("--bg").trim() || "#0b0d10";
@@ -26,7 +26,7 @@ export function exportSchematicSvg(circuitName = "velopwl-schematic"): boolean {
   const wire = cs.getPropertyValue("--wire").trim() || "#94a3b8";
 
   const nodes = Array.from(viewport.querySelectorAll(".react-flow__node")) as HTMLElement[];
-  if (nodes.length === 0) return false;
+  if (nodes.length === 0) return null;
 
   let minX = Infinity;
   let minY = Infinity;
@@ -147,7 +147,13 @@ export function exportSchematicSvg(circuitName = "velopwl-schematic"): boolean {
   }
 
   parts.push("</svg>");
-  const blob = new Blob([parts.join("\n")], { type: "image/svg+xml;charset=utf-8" });
+  return parts.join("\n");
+}
+
+export function exportSchematicSvg(circuitName = "velopwl-schematic"): boolean {
+  const svgStr = captureSchematicSvgString();
+  if (!svgStr) return false;
+  const blob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

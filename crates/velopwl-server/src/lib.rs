@@ -1,5 +1,6 @@
 //! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
 
+pub mod llm;
 pub mod stability_svc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -1081,6 +1082,49 @@ async fn api_canvas_tool(
                     "groups": serde_json::to_value(&ir.groups).unwrap_or(Value::Null)
                 }))
             }
+            "synthesize_converter" => {
+                let spec: velopwl_core::design::DesignSpec =
+                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid DesignSpec: {e}"))?;
+                let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(true);
+                let report = velopwl_core::design::synthesize_converter(&spec)?;
+                if apply {
+                    *state.canvas.write().unwrap() = Some(report.circuit.clone());
+                    let sim = run_live_simulation(&report.circuit, "all").ok();
+                    broadcast_canvas(&state, "synthesize_converter", &report.circuit, sim);
+                }
+                Ok(json!({
+                    "ok": true,
+                    "applied": apply,
+                    "report": serde_json::to_value(&report).unwrap_or(Value::Null)
+                }))
+            }
+            "generate_design_report" => {
+                let ir = if args.get("circuit").is_some() {
+                    parse_circuit(&args["circuit"])?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let svg = args.get("schematic_svg").and_then(|x| x.as_str());
+                let doc = velopwl_core::design::generate_design_report(&ir, svg)?;
+                Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
+            }
+            "export_netlist" => {
+                let ir = if args.get("circuit").is_some() {
+                    parse_circuit(&args["circuit"])?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let fmt = args
+                    .get("format")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("spice");
+                let exported = if fmt.eq_ignore_ascii_case("ltspice") || fmt.eq_ignore_ascii_case("asc") {
+                    velopwl_importer::export_ltspice_asc(&ir)
+                } else {
+                    velopwl_importer::export_spice_netlist(&ir)
+                };
+                Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
+            }
             _ => Err(format!("unknown canvas tool: {name}")),
         }
     })
@@ -1228,6 +1272,60 @@ async fn no_cache_html(
     resp
 }
 
+async fn api_design_synthesize(
+    ExtractJson(body): ExtractJson<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let spec: velopwl_core::design::DesignSpec =
+            serde_json::from_value(body).map_err(|e| format!("invalid design spec: {e}"))?;
+        let report = velopwl_core::design::synthesize_converter(&spec)?;
+        Ok(serde_json::to_value(&report).unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    Ok(Json(res))
+}
+
+async fn api_design_report(
+    ExtractJson(body): ExtractJson<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut ir = circuit_from_body(&body)?;
+        apply_overrides(&mut ir, body.get("overrides"));
+        let svg = body.get("schematicSvg").and_then(|x| x.as_str());
+        let doc = velopwl_core::design::generate_design_report(&ir, svg)?;
+        Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    Ok(Json(res))
+}
+
+async fn api_export_netlist(
+    ExtractJson(body): ExtractJson<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut ir = circuit_from_body(&body)?;
+        apply_overrides(&mut ir, body.get("overrides"));
+        let fmt = body
+            .get("format")
+            .and_then(|x| x.as_str())
+            .unwrap_or("spice");
+        let exported = if fmt.eq_ignore_ascii_case("ltspice") || fmt.eq_ignore_ascii_case("asc") {
+            velopwl_importer::export_ltspice_asc(&ir)
+        } else {
+            velopwl_importer::export_spice_netlist(&ir)
+        };
+        Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    Ok(Json(res))
+}
+
 pub fn build_router(static_dir: Option<PathBuf>) -> Router {
     let state = AppState::new();
     let api = Router::new()
@@ -1241,6 +1339,11 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/montecarlo", post(api_montecarlo))
         .route("/api/import", post(api_import))
         .route("/api/stability", post(api_stability))
+        .route("/api/design/synthesize", post(api_design_synthesize))
+        .route("/api/design/report", post(api_design_report))
+        .route("/api/export/netlist", post(api_export_netlist))
+        .route("/api/llm/status", get(llm::api_llm_status))
+        .route("/api/llm/chat", post(llm::api_llm_chat))
         .route("/api/canvas", get(api_canvas_get))
         .route("/api/canvas/sync", post(api_canvas_sync))
         .route("/api/canvas/tool", post(api_canvas_tool))

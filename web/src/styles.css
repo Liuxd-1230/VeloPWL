@@ -2483,3 +2483,13 @@ dialog.modal-dialog::backdrop {
   border-color: var(--accent);
   color: var(--accent);
 }
+
+
+/* ── M12 Env API Key Detection Banner ── */
+.env-detect-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--ch4) 55%, var(--border));
+  background: color-mix(in srgb, var(--ch4) 10%, var(--bg));
+  margin-bottom: 10px;
+}

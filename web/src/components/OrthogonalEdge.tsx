@@ -7,11 +7,46 @@ import {
   type EdgeProps,
 } from "@xyflow/react";
 
+export interface RoutingObstacle {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface OrthogonalEdgeData extends Record<string, unknown> {
   edgeKind: "net" | "signal";
   netName: string;
   wireOffset?: number;
+  obstacles?: RoutingObstacle[];
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
+}
+
+function horizSegHitsBox(x1: number, x2: number, y: number, b: RoutingObstacle): boolean {
+  const lo = Math.min(x1, x2);
+  const hi = Math.max(x1, x2);
+  return hi > b.x + 6 && lo < b.x + b.w - 6 && y > b.y + 4 && y < b.y + b.h - 4;
+}
+
+function autoDetourY(
+  sx: number,
+  tx: number,
+  y: number,
+  sourceId: string,
+  targetId: string,
+  obstacles?: RoutingObstacle[]
+): number {
+  if (!obstacles || obstacles.length === 0) return 0;
+  const hits = obstacles.filter(
+    (b) => b.id !== sourceId && b.id !== targetId && horizSegHitsBox(sx, tx, y, b)
+  );
+  if (hits.length === 0) return 0;
+  const minTop = Math.min(...hits.map((b) => b.y)) - 18;
+  const maxBot = Math.max(...hits.map((b) => b.y + b.h)) + 18;
+  const upDelta = minTop - y;
+  const downDelta = maxBot - y;
+  return Math.abs(upDelta) <= Math.abs(downDelta) ? upDelta : downDelta;
 }
 
 /**
@@ -153,6 +188,8 @@ function buildOrthogonalPath(
 
 export function OrthogonalEdge({
   id,
+  source,
+  target,
   sourceX,
   sourceY,
   targetX,
@@ -169,7 +206,13 @@ export function OrthogonalEdge({
 }: EdgeProps) {
   const { getZoom } = useReactFlow();
   const d = data as OrthogonalEdgeData | undefined;
-  const offset = typeof d?.wireOffset === "number" ? d.wireOffset : 0;
+  const rawOffset = typeof d?.wireOffset === "number" ? d.wireOffset : 0;
+  // Auto-avoid crossing intermediate component bodies when user has not set a manual waypoint offset
+  const autoOff =
+    Math.abs(rawOffset) < 0.5 && Math.abs(sourceY - targetY) < 4
+      ? autoDetourY(sourceX, targetX, (sourceY + targetY) / 2, source, target, d?.obstacles)
+      : 0;
+  const offset = Math.abs(rawOffset) >= 0.5 ? rawOffset : autoOff;
   const startRef = useRef<{ clientX: number; clientY: number; baseOffset: number } | null>(null);
 
   const geom = buildOrthogonalPath(

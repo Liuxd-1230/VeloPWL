@@ -18,7 +18,7 @@ pub struct PowerSample {
     pub p_r_other: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct LossBreakdown {
     pub switch_cond_w: f64,
     pub switch_sw_w: f64,
@@ -26,7 +26,7 @@ pub struct LossBreakdown {
     pub resistor_other_w: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Metrics {
     pub mode: String,
     pub vout_avg: f64,

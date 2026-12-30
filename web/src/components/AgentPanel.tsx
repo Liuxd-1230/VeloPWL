@@ -1,6 +1,11 @@
-import { useState } from "react";
-import { Bot, Check, Copy, Plug, Send, Settings, Sparkles, X } from "lucide-react";
-import { apiCanvasTool } from "../api";
+import { useEffect, useState } from "react";
+import { Bot, Check, Copy, KeyRound, Plug, Send, Settings, Sparkles, X } from "lucide-react";
+import {
+  apiCanvasTool,
+  apiLlmChat,
+  apiLlmStatus,
+  type DetectedLlmProvider,
+} from "../api";
 import type { CircuitIR, StabilityReport } from "../types";
 
 interface AgentPanelProps {
@@ -366,6 +371,53 @@ const LIVE_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "synthesize_converter",
+      description:
+        "Spec-to-Circuit automated converter synthesizer (auto/buck/boost/flyback): sizes L/C/ESR/DCR, designs closed-loop Type II/III compensator + Op-Amp RC BOM, runs full POP/AC/Stability/Load Step/Monte Carlo sign-off, and loads onto the live canvas.",
+      parameters: {
+        type: "object",
+        properties: {
+          topology: { type: "string", enum: ["auto", "buck", "boost", "flyback"] },
+          vin: { type: "number" },
+          vout: { type: "number" },
+          iout: { type: "number" },
+          fswHz: { type: "number" },
+          maxRipplePct: { type: "number" },
+          targetPmDeg: { type: "number" },
+          loadStepPct: { type: "number" },
+          runMonteCarlo: { type: "boolean" },
+          apply: { type: "boolean" },
+        },
+        required: ["vin", "vout", "iout"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_design_report",
+      description:
+        "Generate an engineering design review report (Markdown + printable HTML/PDF) for the live schematic with sign-off checklist, POP loss breakdown, Bode/Floquet stability, load step, and power/RC BOM.",
+      parameters: { type: "object", properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "export_netlist",
+      description:
+        "Reverse-export the live schematic to standard SPICE (.cir) netlist or LTspice (.asc) schematic.",
+      parameters: {
+        type: "object",
+        properties: {
+          format: { type: "string", enum: ["spice", "ltspice"] },
+        },
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the live EDA Agent inside VeloPWL (a PWL power electronics simulator).
@@ -377,6 +429,7 @@ Supported element kinds: resistor, capacitor (esr, esl), inductor (dcr, i_sat, l
 export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const [tab, setTab] = useState<"chat" | "config">("chat");
   const [cfg, setCfg] = useState<LlmConfig>(loadLlmConfig);
+  const [envProviders, setEnvProviders] = useState<DetectedLlmProvider[]>([]);
   const [copiedMcp, setCopiedMcp] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -384,8 +437,33 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const [running, setRunning] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
 
+  // Auto-detect backend OS environment API keys (OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / VELOPWL_LLM_API_KEY ...)
+  useEffect(() => {
+    let active = true;
+    void apiLlmStatus().then((st) => {
+      if (!active) return;
+      setEnvProviders(st.detected ?? []);
+      if (st.default && !localStorage.getItem(LLM_STORAGE_KEY)) {
+        setCfg({
+          baseUrl: st.default.base_url,
+          model: st.default.model,
+          apiKey: `$${st.default.env_var}`,
+        });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const isLocalOllama = /localhost|127\.0\.0\.1/.test(cfg.baseUrl);
-  const isConfigured = Boolean(cfg.baseUrl.trim() && cfg.model.trim() && (cfg.apiKey.trim() || isLocalOllama));
+  const isEnvRef = /^\$\{?[A-Za-z0-9_]+\}?$/.test(cfg.apiKey.trim());
+  const hasAutoEnv = envProviders.length > 0;
+  const isConfigured = Boolean(
+    cfg.baseUrl.trim() &&
+      cfg.model.trim() &&
+      (cfg.apiKey.trim() || isLocalOllama || hasAutoEnv)
+  );
 
   const saveCfg = (next: LlmConfig) => {
     setCfg(next);
@@ -418,27 +496,17 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
     ];
 
     try {
-      const endpoint = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (cfg.apiKey.trim()) headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
-
       let finalText = "";
       for (let round = 0; round < 8; round++) {
-        const resp = await fetch(endpoint, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            model: cfg.model.trim(),
-            messages: apiMessages,
-            tools: LIVE_TOOLS,
-            tool_choice: "auto",
-            temperature: 0.2,
-          }),
+        const data = await apiLlmChat({
+          base_url: cfg.baseUrl.trim(),
+          model: cfg.model.trim(),
+          api_key: cfg.apiKey.trim() || undefined,
+          messages: apiMessages,
+          tools: LIVE_TOOLS,
+          tool_choice: "auto",
+          temperature: 0.2,
         });
-        if (!resp.ok) {
-          throw new Error(`LLM HTTP ${resp.status}: ${(await resp.text()).slice(0, 220)}`);
-        }
-        const data = await resp.json();
         const choiceMsg = data?.choices?.[0]?.message;
         if (!choiceMsg) throw new Error("LLM 返回格式异常（无 message）");
 
@@ -632,21 +700,79 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
         </div>
       ) : (
         <div className="inspector-body">
-          <div className="section-label">LLM 接口（OpenAI 兼容 Tool Calling）</div>
+          <div className="section-label">LLM 接口（支持环境变量自动识别 & 后端安全代理）</div>
+
+          {envProviders.length > 0 ? (
+            <div className="env-detect-box">
+              <div className="row" style={{ justifyContent: "flex-start", gap: 5 }}>
+                <KeyRound size={12} className="c4" />
+                <strong style={{ fontSize: 11.5 }}>已自动识别系统环境变量</strong>
+              </div>
+              <div className="btn-group" style={{ marginTop: 6, flexWrap: "wrap" }}>
+                {envProviders.map((ep) => (
+                  <button
+                    key={ep.env_var}
+                    type="button"
+                    className={`btn btn-xs ${cfg.apiKey.trim() === `$${ep.env_var}` ? "primary" : ""}`}
+                    onClick={() =>
+                      saveCfg({
+                        baseUrl: ep.base_url,
+                        model: ep.model,
+                        apiKey: `$${ep.env_var}`,
+                      })
+                    }
+                    title={`使用系统环境变量 ${ep.env_var} (${ep.key_preview})，密钥永不回传前端`}
+                  >
+                    ${ep.env_var} ({ep.key_preview})
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="muted" style={{ marginBottom: 8, fontSize: 11, lineHeight: 1.5 }}>
+              提示：在系统/终端设置 <code>DEEPSEEK_API_KEY</code>、<code>OPENAI_API_KEY</code>、<code>GEMINI_API_KEY</code> 或 <code>VELOPWL_LLM_API_KEY</code> 后重启服务即可自动识别；也可直接在下方填 <code>$变量名</code>。
+            </div>
+          )}
+
           <div className="btn-group" style={{ marginBottom: 8, flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn btn-xs"
-              onClick={() => saveCfg({ ...cfg, baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" })}
+              onClick={() =>
+                saveCfg({
+                  baseUrl: "https://api.openai.com/v1",
+                  model: "gpt-4o-mini",
+                  apiKey: envProviders.some((e) => e.env_var === "OPENAI_API_KEY") ? "$OPENAI_API_KEY" : cfg.apiKey,
+                })
+              }
             >
               OpenAI
             </button>
             <button
               type="button"
               className="btn btn-xs"
-              onClick={() => saveCfg({ ...cfg, baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" })}
+              onClick={() =>
+                saveCfg({
+                  baseUrl: "https://api.deepseek.com/v1",
+                  model: "deepseek-chat",
+                  apiKey: envProviders.some((e) => e.env_var === "DEEPSEEK_API_KEY") ? "$DEEPSEEK_API_KEY" : cfg.apiKey,
+                })
+              }
             >
               DeepSeek
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() =>
+                saveCfg({
+                  baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+                  model: "gemini-2.5-flash",
+                  apiKey: envProviders.some((e) => e.env_var === "GEMINI_API_KEY") ? "$GEMINI_API_KEY" : cfg.apiKey,
+                })
+              }
+            >
+              Gemini
             </button>
             <button
               type="button"
@@ -673,17 +799,17 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                 className="input numeric"
                 value={cfg.model}
                 onChange={(e) => saveCfg({ ...cfg, model: e.target.value })}
-                placeholder="gpt-4o-mini / deepseek-chat / qwen2.5"
+                placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash"
               />
             </label>
             <label className="field">
-              <span>API Key（本地 Ollama 可留空，仅存浏览器本地）</span>
+              <span>API Key（支持 <code>$ENV_VAR</code> 引用系统变量，或留空自动匹配）</span>
               <input
-                type="password"
+                type={isEnvRef ? "text" : "password"}
                 className="input numeric"
                 value={cfg.apiKey}
                 onChange={(e) => saveCfg({ ...cfg, apiKey: e.target.value })}
-                placeholder="sk-..."
+                placeholder="$DEEPSEEK_API_KEY 或 sk-..."
               />
             </label>
           </div>
@@ -691,7 +817,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           <div className="el-section">
             <div className="row" style={{ marginBottom: 6 }}>
               <span className="section-label" style={{ marginBottom: 0 }}>
-                MCP 实时画布接入（25 个工具）
+                MCP 实时画布接入（28 个工具）
               </span>
               <button type="button" className="btn btn-xs" onClick={handleCopyMcp}>
                 {copiedMcp ? <Check size={11} /> : <Copy size={11} />}
@@ -699,13 +825,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               </button>
             </div>
             <p className="muted" style={{ margin: "0 0 6px" }}>
-              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、设计 I/II/III 型补偿、跑负载/线性阶跃、FFT/蒙特卡洛/优化并同步至本页面：
+              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、一键规格综合、生成评审报告、导出 SPICE/LTspice 并同步至本页面：
             </p>
             <pre className="json-mini">{MCP_SNIPPET}</pre>
             <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
               <strong>画布绘图 (12)：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · transform_element · manage_subcircuit · connect_pins · add_port · set_parameter · run_simulation
               <br />
-              <strong>仿真与设计 (13)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · run_step_response · import_model
+              <strong>仿真、设计与导出 (16)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · run_step_response · synthesize_converter · generate_design_report · export_netlist · import_model
             </div>
           </div>
         </div>

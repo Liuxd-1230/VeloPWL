@@ -2,6 +2,7 @@
 
 pub mod ac;
 pub mod compensator;
+pub mod design;
 pub mod integrate;
 pub mod metrics;
 pub mod mna;

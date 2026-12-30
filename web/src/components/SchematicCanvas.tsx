@@ -15,6 +15,12 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignHorizontalDistributeCenter,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  AlignVerticalDistributeCenter,
   BoxSelect,
   Copy,
   FlipHorizontal2,
@@ -28,6 +34,7 @@ import {
   Trash2,
   Ungroup,
 } from "lucide-react";
+import type { AlignMode } from "../lib/circuitEdit";
 import type { CircuitElement, CircuitIR, ElementLayout, ProbeSubMode, SimMetrics, ViewSettings } from "../types";
 import {
   buildCircuitGraph,
@@ -91,6 +98,11 @@ interface SchematicCanvasProps {
   onToggleSubcircuit: (groupId: string) => void;
   onUngroupSubcircuit: (groupId: string) => void;
   onSaveSubcircuitMacro: (groupId: string) => void;
+  onAlignElements: (
+    ids: string[],
+    positions: Record<string, { x: number; y: number }>,
+    mode: AlignMode
+  ) => void;
 }
 
 export function SchematicCanvas({
@@ -120,6 +132,7 @@ export function SchematicCanvas({
   onToggleSubcircuit,
   onUngroupSubcircuit,
   onSaveSubcircuitMacro,
+  onAlignElements,
 }: SchematicCanvasProps) {
   const [customPos, setCustomPos] = useState<Record<string, { x: number; y: number }>>({});
   const [boxSelect, setBoxSelect] = useState(false);
@@ -595,6 +608,84 @@ export function SchematicCanvas({
               </button>
               {selectedElementIds.length >= 2 && (
                 <>
+                  <span className="cad-sep" />
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      const posMap: Record<string, { x: number; y: number }> = {};
+                      for (const n of nodes) posMap[n.id] = n.position;
+                      onAlignElements(selectedElementIds, posMap, "left");
+                    }}
+                    title="左对齐 (16px 栅格)"
+                  >
+                    <AlignStartVertical size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      const posMap: Record<string, { x: number; y: number }> = {};
+                      for (const n of nodes) posMap[n.id] = n.position;
+                      onAlignElements(selectedElementIds, posMap, "top");
+                    }}
+                    title="顶对齐 (16px 栅格)"
+                  >
+                    <AlignStartHorizontal size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      const posMap: Record<string, { x: number; y: number }> = {};
+                      for (const n of nodes) posMap[n.id] = n.position;
+                      onAlignElements(selectedElementIds, posMap, "center-x");
+                    }}
+                    title="水平居中对齐"
+                  >
+                    <AlignCenterVertical size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      const posMap: Record<string, { x: number; y: number }> = {};
+                      for (const n of nodes) posMap[n.id] = n.position;
+                      onAlignElements(selectedElementIds, posMap, "center-y");
+                    }}
+                    title="垂直居中对齐"
+                  >
+                    <AlignCenterHorizontal size={12} />
+                  </button>
+                  {selectedElementIds.length >= 3 && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => {
+                          const posMap: Record<string, { x: number; y: number }> = {};
+                          for (const n of nodes) posMap[n.id] = n.position;
+                          onAlignElements(selectedElementIds, posMap, "dist-x");
+                        }}
+                        title="水平等距分布"
+                      >
+                        <AlignHorizontalDistributeCenter size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => {
+                          const posMap: Record<string, { x: number; y: number }> = {};
+                          for (const n of nodes) posMap[n.id] = n.position;
+                          onAlignElements(selectedElementIds, posMap, "dist-y");
+                        }}
+                        title="垂直等距分布"
+                      >
+                        <AlignVerticalDistributeCenter size={12} />
+                      </button>
+                    </>
+                  )}
+                  <span className="cad-sep" />
                   {showGroupInput ? (
                     <span className="btn-group">
                       <input

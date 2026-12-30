@@ -54,6 +54,7 @@ export interface CircuitEdgeData extends Record<string, unknown> {
   edgeKind: "net" | "signal";
   netName: string;
   wireOffset?: number;
+  obstacles?: Array<{ id: string; x: number; y: number; w: number; h: number }>;
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
 }
 
@@ -696,12 +697,28 @@ export function buildCircuitGraph(
 
   const wireOffsetOf = (eid: string) => circuit.wireOffsets?.[eid] ?? 0;
 
+  // Snapshot bounding boxes of rendered components so orthogonal wires auto-avoid crossing symbols
+  const obstacles = nodes
+    .filter((n) => n.type === "circuit" || n.type === "subcircuit")
+    .map((n) => {
+      if (n.type === "subcircuit") {
+        return { id: n.id, x: n.position.x, y: n.position.y, w: 152, h: 80 };
+      }
+      const cd = n.data as CircuitNodeData;
+      return cd.isVerticalGnd
+        ? { id: n.id, x: n.position.x, y: n.position.y, w: 44, h: 74 }
+        : { id: n.id, x: n.position.x, y: n.position.y, w: 84, h: 72 };
+    });
+
   const edges: Edge<CircuitEdgeData>[] = [];
   const edgeKeys = new Set<string>();
   const addEdge = (edge: Edge<CircuitEdgeData>) => {
     const k = `${edge.source}:${edge.sourceHandle ?? ""}->${edge.target}:${edge.targetHandle ?? ""}:${edge.data?.netName ?? ""}`;
     if (edgeKeys.has(k)) return;
     edgeKeys.add(k);
+    if (edge.data) {
+      edge.data.obstacles = obstacles;
+    }
     edges.push(edge);
   };
 
