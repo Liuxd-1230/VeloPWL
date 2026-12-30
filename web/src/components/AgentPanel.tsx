@@ -17,6 +17,7 @@ import {
   Wifi,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import {
   apiLlmModels,
@@ -42,6 +43,9 @@ interface ToolRunCard {
   status: "running" | "done" | "error";
   summary?: string;
   elapsedMs?: number;
+  code?: string;
+  logs?: string[];
+  innerCalls?: string[];
 }
 
 interface ChatMessage {
@@ -206,6 +210,24 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
+  const [ptcMode, setPtcMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("velopwl.agent.ptc") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const togglePtcMode = () => {
+    setPtcMode((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("velopwl.agent.ptc", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [running, setRunning] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -478,6 +500,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           model: cfg.model.trim(),
           api_key: cfg.apiKey.trim() || undefined,
           thinking_level: cfg.thinkingLevel,
+          ptc_mode: ptcMode,
           history: historySnapshot,
           prompt: text,
           context_summary: contextSummary,
@@ -505,12 +528,24 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               }));
               break;
             case "tool_execution_start":
-              setLiveStatus(`正在执行工具 ${ev.tool_name}…`);
+              setLiveStatus(
+                ev.tool_name === "run_ptc"
+                  ? "PTC 代码沙箱执行中…"
+                  : `正在执行 ${ev.tool_name}…`
+              );
               updateAssistant((m) => ({
                 ...m,
                 tools: [
                   ...(m.tools ?? []),
-                  { id: ev.tool_call_id, name: ev.tool_name, status: "running" },
+                  {
+                    id: ev.tool_call_id,
+                    name: ev.tool_name,
+                    status: "running",
+                    code:
+                      ev.tool_name === "run_ptc" && typeof ev.arguments?.code === "string"
+                        ? ev.arguments.code
+                        : undefined,
+                  },
                 ],
               }));
               break;
@@ -524,6 +559,8 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                         status: ev.ok ? "done" : "error",
                         summary: ev.summary,
                         elapsedMs: ev.elapsed_ms,
+                        logs: Array.isArray(ev.logs) ? ev.logs : undefined,
+                        innerCalls: Array.isArray(ev.tool_calls) ? ev.tool_calls : undefined,
                       }
                     : t
                 ),
@@ -682,10 +719,23 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                             ) : (
                               <XCircle size={11} />
                             )}
-                            <span className="numeric">{t.name}</span>
+                            <span className="numeric">
+                              {t.name === "run_ptc" ? "⚡ PTC" : t.name}
+                            </span>
                             {t.summary && <span className="muted">· {t.summary}</span>}
                             {t.elapsedMs !== undefined && (
                               <span className="muted numeric">{t.elapsedMs.toFixed(0)}ms</span>
+                            )}
+                            {(t.code || (t.logs && t.logs.length > 0)) && (
+                              <details className="ptc-detail" style={{ width: "100%" }}>
+                                <summary className="muted">
+                                  查看脚本{t.logs?.length ? ` & 日志 (${t.logs.length})` : ""}
+                                </summary>
+                                {t.code && <pre className="ptc-pre">{t.code}</pre>}
+                                {t.logs && t.logs.length > 0 && (
+                                  <pre className="ptc-pre ptc-logs">{t.logs.join("\n")}</pre>
+                                )}
+                              </details>
                             )}
                           </div>
                         ))}
@@ -757,6 +807,23 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                         />
                       ))}
                     </span>
+                  </button>
+
+                  {/* DSH / PTC Programmatic Tool Calling mode toggle */}
+                  <button
+                    type="button"
+                    className={`ptc-pill ${ptcMode ? "on" : ""}`}
+                    disabled={running}
+                    onClick={togglePtcMode}
+                    title={
+                      ptcMode
+                        ? "PTC 代码编排模式已开启：单轮 JS 沙箱一次完成完整电路搭建、仿真与闭环调参"
+                        : "PTC 模式已关闭（逐工具调用模式），点击开启 PTC"
+                    }
+                    aria-label="切换 PTC 模式"
+                  >
+                    <Zap size={11} />
+                    <span>PTC</span>
                   </button>
                 </div>
 

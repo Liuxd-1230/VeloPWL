@@ -3,6 +3,7 @@
 pub mod llm;
 pub mod pi_harness;
 pub mod plugins;
+pub mod ptc;
 pub mod stability_svc;
 pub mod updater;
 
@@ -721,8 +722,59 @@ pub(crate) async fn execute_canvas_tool(
     name: String,
     args: Value,
 ) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        match name.as_str() {
+    tokio::task::spawn_blocking(move || execute_canvas_tool_sync(&state, &name, &args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn parse_and_normalize_circuit(raw: &Value) -> Result<CircuitIR, String> {
+    let mut v = raw.clone();
+    if let Some(obj) = v.as_object_mut() {
+        obj.entry("schemaVersion".to_string())
+            .or_insert_with(|| json!("0.1.0"));
+        obj.entry("ground".to_string())
+            .or_insert_with(|| json!("gnd"));
+        obj.entry("nodes".to_string())
+            .or_insert_with(|| json!(["gnd"]));
+        obj.entry("signals".to_string())
+            .or_insert_with(|| json!([]));
+        obj.entry("parameters".to_string())
+            .or_insert_with(|| json!({}));
+        obj.entry("meta".to_string())
+            .or_insert_with(|| json!({ "name": "ptc-circuit", "description": "" }));
+        if !obj.contains_key("analyses") {
+            obj.insert(
+                "analyses".to_string(),
+                json!([{
+                    "id": "tran",
+                    "kind": "transient",
+                    "tStart": 0.0,
+                    "tEnd": 200e-6,
+                    "hInit": 2e-9,
+                    "hMin": 1e-12,
+                    "hMax": 20e-9,
+                    "metricsWindowCycles": 5,
+                    "probes": ["v(vout)", "i(L1)"]
+                }]),
+            );
+        }
+        if let Some(els) = obj.get_mut("elements").and_then(|x| x.as_array_mut()) {
+            for el in els.iter_mut() {
+                *el = velopwl_ir::edit::normalize_element_json(el.clone());
+            }
+        }
+    }
+    let mut ir = parse_circuit(&v)?;
+    velopwl_ir::edit::sync_nets(&mut ir);
+    Ok(ir)
+}
+
+pub(crate) fn execute_canvas_tool_sync(
+    state: &AppState,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    match name {
             "get_schematic" => {
                 let ir = ensure_canvas_circuit(&state);
                 let diags = velopwl_ir::validate(&ir);
@@ -748,7 +800,7 @@ pub(crate) async fn execute_canvas_tool(
                 }))
             }
             "set_schematic" => {
-                let ir = parse_circuit(args.get("circuit").unwrap_or(&args))?;
+                let ir = parse_and_normalize_circuit(args.get("circuit").unwrap_or(args))?;
                 let diags = velopwl_ir::validate(&ir);
                 *state.canvas.write().unwrap() = Some(ir.clone());
                 let sim = if diags.is_empty() {
@@ -756,12 +808,52 @@ pub(crate) async fn execute_canvas_tool(
                 } else {
                     None
                 };
-                broadcast_canvas(&state, "set_schematic", &ir, sim.clone());
+                broadcast_canvas(state, "set_schematic", &ir, sim.clone());
                 Ok(json!({
                     "ok": true,
                     "valid": diags.is_empty(),
+                    "elements": ir.elements.len(),
+                    "nodes": ir.nodes,
+                    "signals": ir.signals,
                     "diagnostics": diag_json(&diags),
                     "simulation": sim
+                }))
+            }
+            "batch_add_elements" => {
+                let mut ir = ensure_canvas_circuit(state);
+                let arr = args
+                    .get("elements")
+                    .and_then(|x| x.as_array())
+                    .ok_or("missing array argument: elements")?;
+                let mut added = Vec::new();
+                for el in arr {
+                    let id = velopwl_ir::edit::add_element(&mut ir, el.clone())?;
+                    added.push(id);
+                }
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(state, "batch_add_elements", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "added": added,
+                    "elements": ir.elements.len(),
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags)
+                }))
+            }
+            "run_ptc" => {
+                let code = args
+                    .get("code")
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: code")?;
+                let out = crate::ptc::execute_ptc_blocking(state.clone(), code.to_string());
+                Ok(json!({
+                    "ok": out.ok,
+                    "result": out.result,
+                    "logs": out.logs,
+                    "toolCalls": out.tool_calls,
+                    "elapsedMs": out.elapsed_ms,
+                    "error": out.error
                 }))
             }
             "add_element" => {
@@ -1177,9 +1269,6 @@ pub(crate) async fn execute_canvas_tool(
             }
             _ => Err(format!("unknown canvas tool: {name}")),
         }
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 fn ws_run(msg: &Value) -> Value {

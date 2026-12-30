@@ -1797,7 +1797,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.0"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.1"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">

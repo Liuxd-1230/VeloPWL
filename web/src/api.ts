@@ -265,6 +265,8 @@ export type PiStreamEvent =
       ok: boolean;
       summary: string;
       elapsed_ms: number;
+      logs?: string[];
+      tool_calls?: string[];
     }
   | { type: "turn_end"; turn: number; stop_reason: string }
   | { type: "agent_end"; harness?: string; turns: number; actions: string[] }
@@ -277,6 +279,7 @@ export async function apiPiStream(
     model: string;
     api_key?: string;
     thinking_level: ThinkingLevel;
+    ptc_mode?: boolean;
     history: Array<{ role: "user" | "assistant"; content: string }>;
     prompt: string;
     context_summary?: string;

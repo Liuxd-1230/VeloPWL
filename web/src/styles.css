@@ -2958,6 +2958,61 @@ dialog.modal-dialog::backdrop {
   box-shadow: 0 1px 0 rgba(15, 23, 42, 0.06);
 }
 
+/* PTC Mode Pill & Expandable Code/Logs */
+.ptc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.15s ease;
+}
+
+.ptc-pill.on {
+  color: #0ea5e9;
+  border-color: rgba(14, 165, 233, 0.45);
+  background: rgba(14, 165, 233, 0.11);
+  box-shadow: 0 0 10px rgba(14, 165, 233, 0.16);
+}
+
+.ptc-detail {
+  margin-top: 4px;
+  font-size: 10.5px;
+}
+
+.ptc-detail > summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.ptc-pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.ptc-pre.ptc-logs {
+  color: var(--ch4);
+}
+
 .stream-caret {
   display: inline-block;
   width: 6px;

@@ -29,28 +29,30 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-const MAX_PI_TURNS: usize = 10;
+const MAX_PI_TURNS: usize = 24;
 
 const PI_SYSTEM_PROMPT: &str = "\
-You are the live EDA Agent inside VeloPWL (a high-speed PWL power electronics simulator), powered by the Pi Agent Harness.\n\
-You have 100% parity with every human workbench tool: read/draw/wire schematics, design Type I/II/III compensators with op-amp RC BOMs, run POP/transient/AC/FFT/waveform measurements/Monte Carlo/stability audits, synthesize converters from specs, export SPICE/LTspice/SIMPLIS netlists, and run parallel multi-parameter design optimization directly on the live canvas.\n\
+You are the live EDA Agent inside VeloPWL (a high-speed PWL power electronics simulator), powered by the Pi Agent Harness with **DSH / PTC (Programmatic Tool Calling)**.\n\
 Always respond concisely in Chinese (Markdown and LaTeX `$...$` / `$$...$$` are rendered cleanly).\n\
-When building circuits, ALWAYS use exact `add_element` JSON fields so every call succeeds on the first try:\n\
-- resistor: {\"kind\":\"resistor\",\"id\":\"R1\",\"p\":\"n1\",\"n\":\"gnd\",\"r\":1000}\n\
-- capacitor: {\"kind\":\"capacitor\",\"id\":\"C1\",\"p\":\"vout\",\"n\":\"gnd\",\"c\":100e-6,\"esr\":0.01,\"ic\":0}\n\
-- inductor: {\"kind\":\"inductor\",\"id\":\"L1\",\"p\":\"sw\",\"n\":\"vout\",\"l\":47e-6,\"dcr\":0.03,\"ic\":0}\n\
-- diode: {\"kind\":\"diode\",\"id\":\"D1\",\"anode\":\"gnd\",\"cathode\":\"sw\",\"vf\":0.35,\"ron\":0.02,\"roff\":1e7}\n\
-- pwl_switch: {\"kind\":\"pwl_switch\",\"id\":\"S1\",\"p\":\"vin\",\"n\":\"sw\",\"on\":{\"r\":0.02},\"off\":{\"r\":1e7},\"control\":{\"type\":\"signal\",\"signal\":\"gate\",\"vth\":0.5}}\n\
-- vsource (DC): {\"kind\":\"vsource\",\"id\":\"V1\",\"p\":\"vin\",\"n\":\"gnd\",\"waveform\":{\"type\":\"dc\",\"value\":12}}\n\
-- comparator: {\"kind\":\"comparator\",\"id\":\"CMP1\",\"inp\":\"vref\",\"inn\":\"vfb\",\"out\":\"trig\",\"voh\":1.0,\"vol\":0.0,\"hyst\":0.0}\n\
-- sr_latch: {\"kind\":\"sr_latch\",\"id\":\"SR1\",\"set\":\"trig\",\"reset\":\"timeout\",\"out\":\"gate\",\"out_bar\":\"gate_n\",\"vth\":0.5,\"voh\":1.0,\"vol\":0.0}\n\
-- logic gates (and/or/nand/nor/xor): {\"kind\":\"and\",\"id\":\"U1\",\"ins\":[\"a\",\"b\"],\"out\":\"y\",\"vth\":0.5,\"voh\":1.0,\"vol\":0.0}\n\
-- not: {\"kind\":\"not\",\"id\":\"INV1\",\"in\":\"a\",\"out\":\"y\",\"vth\":0.5,\"voh\":1.0,\"vol\":0.0}\n\
-- sawtooth: {\"kind\":\"sawtooth\",\"id\":\"RAMP\",\"out\":\"ramp\",\"freq\":200e3,\"amp\":1.0}\n\
-- gain/integrator/limiter/summer: {\"kind\":\"gain\",\"id\":\"G1\",\"in\":\"x\",\"out\":\"y\",\"k\":10}, {\"kind\":\"integrator\",\"id\":\"INT1\",\"in\":\"x\",\"out\":\"y\",\"k\":1000}, {\"kind\":\"summer\",\"id\":\"SUM1\",\"ins\":[\"a\",\"b\"],\"weights\":[1,-1],\"out\":\"y\"}\n\
-- compensator: {\"kind\":\"compensator\",\"id\":\"COMP1\",\"comp_type\":\"type3\",\"vref\":\"vref\",\"vfb\":\"vout\",\"out\":\"dctrl\",\"f_ugf\":1500,\"f_z1\":1500,\"f_p1\":60000,\"f_z2\":2500,\"f_p2\":90000,\"lo\":0.05,\"hi\":0.95}\n\
-- COT (Constant On-Time) One-Shot Timer recipe: use a physical RC timer (`isource` or `vcvs` charging a small timing capacitor `C_ton` through `R_ton`, discharged to `gnd` by a `pwl_switch` driven by `gate_n` from `sr_latch.out_bar`, plus a `comparator` comparing `v(v_ton)` against `V_th` to generate `cot_timeout` feeding `sr_latch.reset`, where $T_{\\text{on}} = C_{\\text{ton}} V_{\\text{th}} / I_{\\text{chg}}$)!\n\
-After placing elements, call `run_simulation` to verify topology and waveforms before reporting completion.";
+\n\
+### GOLDEN RULE: USE `run_ptc` FOR ANY FULL CIRCUIT DESIGN OR MULTI-STEP WORKFLOW!\n\
+NEVER waste 15+ turns calling `add_element` one component at a time when building a circuit from scratch! Instead, write **ONE `run_ptc` JavaScript program** that:\n\
+1. Calculates all component & control values mathematically in JS (`L`, `C`, `ESR`, `DCR`, `Ton`, `Cton`, `Rload`).\n\
+2. Assembles the ENTIRE complete `CircuitIR` object (all power switches, inductor, caps, load, feedback/timing/control blocks, probes) and calls `velopwl.setSchematic(ir)` in ONE atomic step (`setSchematic` automatically syncs `nodes` & `signals`!).\n\
+3. Verifies `setRes.valid === true` (if any diagnostics appear, fixes them right inside JS!).\n\
+4. Runs `velopwl.runTransient()` (recommended for variable-frequency COT/ACOT hysteretic converters!) or `velopwl.runPop()` / `velopwl.analyzeStability()` inside the SAME script, inspects `probeStats` (`v(vout).avg`, `i(L1).avg`, ripple `pp`) and iteratively tunes parameters in a `for` loop if needed!\n\
+5. Returns the final verified engineering metrics object.\n\
+\n\
+### PTC JavaScript API (`velopwl.*`):\n\
+- `velopwl.setSchematic(ir)` -> atomically replaces entire canvas, auto-syncs nets, validates & broadcasts to UI\n\
+- `velopwl.getSchematic()` / `velopwl.newSchematic(tpl, name)` / `velopwl.addElements([...])` / `velopwl.setParameter(name, val)`\n\
+- `velopwl.runTransient()` -> returns `{ valid, transient: { converged, metrics, probeStats: { \"v(vout)\": { min, max, avg, pp }, ... } } }`\n\
+- `velopwl.runPop()` / `velopwl.runSimulation(\"all\")` / `velopwl.analyzeStability()` / `velopwl.designCompensator(opts)` / `velopwl.synthesizeConverter(spec)` / `velopwl.runStepResponse(opts)`\n\
+\n\
+### Proven ACOT / COT Sync-Buck Blueprint (works at 500 kHz, 20 A, 18 V -> 1 V!):\n\
+- Power stage: `V1` (`vin->gnd`), `CIN` (`vin->gnd`, esr=2mΩ), `S_HS` (`vin->sw`, signal `gate_hs`), `S_LS` (`sw->gnd`, signal `gate_ls`), `L1` (`sw->vout`, ic=`Iout`), `COUT` (`vout->gnd`, esr >= `Ton/(2*C)` for COT stability, ic=`Vout`), `Rload` (`vout->gnd`, r=`Vout/Iout`).\n\
+- Physical COT One-Shot Timer: `VREF` (`vref->gnd`, value=`Vout`), `CMP_FB` (`inp:vref, inn:vout, out:cot_trig, hyst:0.002`), `SR_COT` (`set:cot_trig, reset:cot_timeout, out:gate_hs, out_bar:gate_ls`), `I_TON` (`p:gnd, n:v_ton, dc:1e-3`), `C_TON` (`p:v_ton, n:gnd, c:Ton*1e-3/1.0`), `S_RST` (`p:v_ton, n:gnd, on.r:1, signal:gate_ls`), `V_TH` (`v_th->gnd, dc:1.0`), `CMP_TON` (`inp:v_ton, inn:v_th, out:cot_timeout`).\n\
+- Verify ACOT/COT with `velopwl.runTransient()` (e.g. `tEnd: 60e-6`, `hMax: 10e-9`) and report actual `v(vout)` avg/ripple and `i(L1)` avg/peak-valley!";
 
 #[derive(Debug, Deserialize)]
 pub struct PiStreamRequest {
@@ -68,6 +70,8 @@ pub struct PiStreamRequest {
     pub context_summary: Option<String>,
     #[serde(default)]
     pub max_turns: Option<usize>,
+    #[serde(default)]
+    pub ptc_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,9 +87,35 @@ struct PartialToolCall {
     arguments: String,
 }
 
-/// Complete live tool schema catalog exposed to the Pi Harness (matches all live canvas tools).
-pub fn pi_tool_definitions() -> Value {
-    json!([
+/// Complete live tool schema catalog exposed to the Pi Harness (matches all live canvas tools + PTC).
+pub fn pi_tool_definitions(ptc_enabled: bool) -> Value {
+    let mut val = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "set_schematic",
+                "description": "Atomically replace the entire live workbench schematic with a complete CircuitIR JSON (auto-syncs nodes & signals, validates, simulates, and broadcasts live). Prefer this or `run_ptc` over adding 10+ elements one by one.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "circuit": { "type": "object" } },
+                    "required": ["circuit"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "batch_add_elements",
+                "description": "Add multiple power/control/logic elements to the current schematic in ONE atomic call.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "elements": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["elements"]
+                }
+            }
+        },
         {
             "type": "function",
             "function": {
@@ -429,7 +459,32 @@ pub fn pi_tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if ptc_enabled {
+        if let Some(arr) = val.as_array_mut() {
+            arr.insert(
+                0,
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "run_ptc",
+                        "description": "DSH / Programmatic Tool Calling (PTC) sandboxed JavaScript orchestrator. Write ONE JS script using `velopwl.setSchematic(ir)`, `velopwl.addElements([...])`, `velopwl.setParameter(k,v)`, `velopwl.runTransient()`, `velopwl.runPop()`, `velopwl.analyzeStability()`, `velopwl.synthesizeConverter(spec)`, `console.log(...)`, and `return { ... }` to design, build, simulate, and iteratively tune a complete circuit in a single fast turn!",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "code": {
+                                    "type": "string",
+                                    "description": "Standard ES2023 JavaScript body (supports top-level `return`). Call `velopwl.*` methods synchronously."
+                                }
+                            },
+                            "required": ["code"]
+                        }
+                    }
+                }),
+            );
+        }
+    }
+    val
 }
 
 async fn emit(tx: &mpsc::Sender<Result<Event, Infallible>>, payload: Value) -> bool {
@@ -517,6 +572,9 @@ fn summarize_tool_result(res: &Value) -> String {
             return "拓扑校验存在错误".to_string();
         }
     }
+    if let Some(calls) = res.get("toolCalls").and_then(|x| x.as_array()) {
+        return format!("PTC 完成（内部执行 {} 次工具）", calls.len());
+    }
     if let Some(el) = res.get("elements").and_then(|x| x.as_u64()) {
         return format!("画布已更新（{el} 元件）");
     }
@@ -550,7 +608,8 @@ pub async fn api_pi_stream(
         let (base_url, model) =
             resolve_effective_endpoint(req.base_url.as_deref(), req.model.as_deref());
         let thinking = normalize_thinking_level(req.thinking_level.as_deref());
-        let max_turns = req.max_turns.unwrap_or(MAX_PI_TURNS).clamp(1, 16);
+        let max_turns = req.max_turns.unwrap_or(MAX_PI_TURNS).clamp(1, 32);
+        let ptc_enabled = req.ptc_mode.unwrap_or(true);
 
         let (resolved_key, auth_source) = match resolve_api_key(req.api_key.as_deref(), &base_url) {
             Ok(v) => v,
@@ -604,10 +663,11 @@ pub async fn api_pi_stream(
         }
         messages.push(json!({ "role": "user", "content": req.prompt }));
 
-        let tools = pi_tool_definitions();
+        let tools = pi_tool_definitions(ptc_enabled);
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let mut action_log: Vec<String> = Vec::new();
         let mut turns_completed = 0usize;
+        let mut ended_with_pending_tools = false;
         let mut strip_reasoning_effort = thinking == "off";
 
         for turn in 1..=max_turns {
@@ -782,6 +842,7 @@ pub async fn api_pi_stream(
             turns_completed = turn;
 
             if tool_calls.is_empty() {
+                ended_with_pending_tools = false;
                 let _ = emit(
                     &tx,
                     json!({
@@ -793,6 +854,7 @@ pub async fn api_pi_stream(
                 .await;
                 break;
             }
+            ended_with_pending_tools = true;
 
             // Record assistant tool_call turn in conversation history
             let formatted_tcs: Vec<Value> = tool_calls
@@ -851,8 +913,11 @@ pub async fn api_pi_stream(
                     Err(e) => json!({ "error": e }),
                 };
                 let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-                let ok = tool_val.get("error").is_none();
+                let ok = tool_val.get("error").is_none()
+                    && tool_val.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                 let summary = summarize_tool_result(&tool_val);
+                let ptc_logs = tool_val.get("logs").cloned();
+                let ptc_calls = tool_val.get("toolCalls").cloned();
 
                 if !emit(
                     &tx,
@@ -862,7 +927,9 @@ pub async fn api_pi_stream(
                         "tool_name": fn_name,
                         "ok": ok,
                         "summary": summary,
-                        "elapsed_ms": elapsed_ms
+                        "elapsed_ms": elapsed_ms,
+                        "logs": ptc_logs,
+                        "tool_calls": ptc_calls
                     }),
                 )
                 .await
@@ -888,11 +955,23 @@ pub async fn api_pi_stream(
             .await;
         }
 
+        if ended_with_pending_tools {
+            let _ = emit(
+                &tx,
+                json!({
+                    "type": "text_delta",
+                    "delta": format!("\n\n> ⚠️ 已达到单次最大编排轮次（{max_turns} 轮），请回复「继续」以完成剩余步骤。")
+                }),
+            )
+            .await;
+        }
+
         let _ = emit(
             &tx,
             json!({
                 "type": "agent_end",
                 "harness": HARNESS_NAME,
+                "ptc_mode": ptc_enabled,
                 "turns": turns_completed,
                 "actions": action_log
             }),

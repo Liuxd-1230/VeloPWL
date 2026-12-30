@@ -1349,8 +1349,14 @@ export function WaveformDock({
                 {scopeSource === "pop" && stability && !stability.floquet_stable && (
                   <div className="pop-unstable-banner">
                     <span>
-                      ⚠ 当前 POP 为<strong>不稳定周期平衡点</strong>（|λ|max ={" "}
-                      {stability.max_floquet_mag.toFixed(3)} ≥ 1），真实瞬态将会振荡发散
+                      {!pop?.converged || stability.max_floquet_mag < 1e-3 ? (
+                        <>⚠ 当前电路 <strong>POP 未收敛或非固定周期拓扑</strong>（如 COT/变频电路），请切换至「瞬态」查看真实时域波形</>
+                      ) : (
+                        <>
+                          ⚠ 当前 POP 为<strong>不稳定周期平衡点</strong>（|λ|max ={" "}
+                          {stability.max_floquet_mag.toFixed(3)} ≥ 1），真实瞬态将会振荡发散
+                        </>
+                      )}
                     </span>
                     <button
                       type="button"
