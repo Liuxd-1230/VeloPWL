@@ -152,6 +152,8 @@ fn main() {
             }
         }
         "import" => {
+            // CLI import is an explicit local user action and may read the path they typed.
+            std::env::set_var("VELOPWL_IMPORT_ALLOW_ABSOLUTE", "1");
             let mode = opt(&args, "--mode").unwrap_or("spice");
             let mut a = json!({"mode": mode});
             if let Some(t) = opt(&args, "--text") {

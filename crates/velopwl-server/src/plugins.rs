@@ -15,12 +15,16 @@ use axum::extract::Path as AxumPath;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+const MAX_PLUGIN_ZIP_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,8 +373,131 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn is_blocked_plugin_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_plugin_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_plugin_ipv4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || is_ipv6_unicast_link_local(v6)
+        }
+    }
+}
+
+fn is_blocked_plugin_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o == [169, 254, 169, 254]
+}
+
+fn is_ipv6_unicast_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn hostname_is_blocked(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h == "metadata.google.internal"
+        || h == "metadata"
+        || crate::auth::is_loopback_host(&h)
+}
+
+pub fn validate_plugin_download_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "插件 URL 无效".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("插件 URL 仅允许 http(s)".to_string());
+    }
+    let host = url.host_str().ok_or_else(|| "插件 URL 缺少主机名".to_string())?;
+    if hostname_is_blocked(host) {
+        return Err("插件 URL 指向本机或链路本地地址，已拒绝".to_string());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_plugin_ip(ip) {
+            return Err("插件 URL 指向内网/保留地址，已拒绝".to_string());
+        }
+    }
+    if host.chars().all(|c| c.is_ascii_digit()) {
+        return Err("插件 URL 主机名无效".to_string());
+    }
+    Ok(url)
+}
+
+async fn resolve_public_plugin_addrs(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {
+    let host = url.host_str().ok_or_else(|| "插件 URL 缺少主机名".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("解析插件主机失败：{e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("插件主机没有可用地址".to_string());
+    }
+    for addr in &addrs {
+        if is_blocked_plugin_ip(addr.ip()) {
+            return Err("插件 URL 解析到内网/保留地址，已拒绝".to_string());
+        }
+    }
+    Ok(addrs)
+}
+
+async fn download_plugin_zip(url: &str) -> Result<Vec<u8>, String> {
+    let parsed = validate_plugin_download_url(url)?;
+    let _ = resolve_public_plugin_addrs(&parsed).await?;
+    let client = reqwest::Client::builder()
+        .user_agent(format!("VeloPWL/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("下载插件包失败：{e}"))?;
+    if resp.status().is_redirection() {
+        return Err("插件下载拒绝跟随重定向".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("下载插件包返回 HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_PLUGIN_ZIP_BYTES {
+            return Err("插件包超过 32 MB 上限".to_string());
+        }
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读取插件包失败：{e}"))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_PLUGIN_ZIP_BYTES {
+            return Err("插件包超过 32 MB 上限".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 pub fn install_plugin_from_zip_bytes(zip_bytes: &[u8]) -> Result<InstalledPluginInfo, String> {
-    if zip_bytes.len() > 32 * 1024 * 1024 {
+    if zip_bytes.len() > MAX_PLUGIN_ZIP_BYTES {
         return Err("插件包超过 32 MB 上限".to_string());
     }
     let tmp = std::env::temp_dir().join(format!(
@@ -384,10 +511,12 @@ pub fn install_plugin_from_zip_bytes(zip_bytes: &[u8]) -> Result<InstalledPlugin
     std::fs::create_dir_all(&tmp).map_err(|e| format!("create staging dir failed: {e}"))?;
 
     let extract_res = (|| -> Result<InstalledPluginInfo, String> {
-        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
-            .map_err(|e| format!("插件 ZIP 格式无效：{e}"))?;
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| format!("插件 ZIP 格式无效：{e}"))?;
         for i in 0..archive.len() {
-            let mut file = archive.by_index(i).map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
+            let mut file = archive
+                .by_index(i)
+                .map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
             let Some(rel) = file.enclosed_name().map(|p| p.to_path_buf()) else {
                 return Err(format!("插件包包含非法路径穿越条目：{}", file.name()));
             };
@@ -409,14 +538,13 @@ pub fn install_plugin_from_zip_bytes(zip_bytes: &[u8]) -> Result<InstalledPlugin
         };
         let manifest_txt = std::fs::read_to_string(root.join("plugin.json"))
             .map_err(|e| format!("读取 plugin.json 失败：{e}"))?;
-        let manifest: PluginManifest = serde_json::from_str(&manifest_txt)
-            .map_err(|e| format!("plugin.json 格式错误：{e}"))?;
+        let manifest: PluginManifest =
+            serde_json::from_str(&manifest_txt).map_err(|e| format!("plugin.json 格式错误：{e}"))?;
         validate_manifest(&manifest)?;
 
         let dest = user_plugins_dir().join(&manifest.id);
         if dest.exists() {
-            std::fs::remove_dir_all(&dest)
-                .map_err(|e| format!("替换旧版插件目录失败：{e}"))?;
+            std::fs::remove_dir_all(&dest).map_err(|e| format!("替换旧版插件目录失败：{e}"))?;
         }
         copy_dir_recursive(&root, &dest)?;
 
@@ -447,8 +575,16 @@ pub fn scaffold_starter_plugin(
     if !is_valid_plugin_id(clean_id) {
         return Err("插件 ID 须为 3-80 位字母、数字、点、短横线或下划线（如 community.my-tool）".to_string());
     }
-    let clean_name = if name.trim().is_empty() { clean_id } else { name.trim() };
-    let clean_author = if author.trim().is_empty() { "Community" } else { author.trim() };
+    let clean_name = if name.trim().is_empty() {
+        clean_id
+    } else {
+        name.trim()
+    };
+    let clean_author = if author.trim().is_empty() {
+        "Community"
+    } else {
+        author.trim()
+    };
     let clean_desc = if description.trim().is_empty() {
         "由 VeloPWL 插件脚手架生成的社区扩展模板".to_string()
     } else {
@@ -690,25 +826,9 @@ pub async fn api_plugins_install(
                 .url
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| bad("请输入合法的 http(s):// 插件 ZIP 地址".into()))?;
-            let client = reqwest::Client::builder()
-                .user_agent(format!("VeloPWL/{}", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(60))
-                .build()
-                .map_err(|e| bad(e.to_string()))?;
-            let resp = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| bad(format!("下载插件包失败：{e}")))?;
-            if !resp.status().is_success() {
-                return Err(bad(format!("下载插件包返回 HTTP {}", resp.status())));
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| bad(format!("读取插件包失败：{e}")))?;
+            let bytes = download_plugin_zip(url).await.map_err(bad)?;
             let info = install_plugin_from_zip_bytes(&bytes).map_err(bad)?;
             Ok(Json(json!({ "ok": true, "plugin": info })))
         }
@@ -758,7 +878,10 @@ pub async fn api_plugins_delete(
 pub async fn api_plugins_sdk() -> Response {
     (
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
         ],
         PLUGIN_SDK_JS,
@@ -815,6 +938,21 @@ mod tests {
         assert!(!is_valid_plugin_id("bad/slash"));
         assert!(validate_rel_asset_path("ui/index.html").is_ok());
         assert!(validate_rel_asset_path("../secret.txt").is_err());
+    }
+
+    #[test]
+    fn plugin_url_blocks_ssrf_targets() {
+        assert!(validate_plugin_download_url("https://example.com/plugin.zip").is_ok());
+        assert!(validate_plugin_download_url("http://127.0.0.1/plugin.zip").is_err());
+        assert!(validate_plugin_download_url("http://localhost/plugin.zip").is_err());
+        assert!(validate_plugin_download_url("http://192.168.1.9/plugin.zip").is_err());
+        assert!(validate_plugin_download_url("http://10.0.0.5/plugin.zip").is_err());
+        assert!(validate_plugin_download_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_plugin_download_url("file:///etc/passwd").is_err());
+        assert!(validate_plugin_download_url("http://[::1]/plugin.zip").is_err());
+        assert!(is_blocked_plugin_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_plugin_ip("10.1.2.3".parse().unwrap()));
+        assert!(!is_blocked_plugin_ip("1.1.1.1".parse().unwrap()));
     }
 
     #[test]
