@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "tsx --test src/lib/format.test.ts src/lib/fft.test.ts"
+    "test": "tsx --test src/lib/format.test.ts src/lib/fft.test.ts src/lib/schematicLint.test.ts src/lib/paramValidate.test.ts src/lib/reviewFixes.test.ts"
   },
   "dependencies": {
     "@xyflow/react": "^12.0.0",

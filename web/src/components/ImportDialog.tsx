@@ -9,6 +9,7 @@ interface ImportDialogProps {
   onClose: () => void;
   onLoadCircuit: (circuit: CircuitIR) => void;
   onAppendElements: (elements: CircuitElement[]) => void;
+  onImportFailed?: () => void;
 }
 
 const SAMPLE_SPICE_BUCK = `* VeloPWL Plain-Text SPICE Buck Example (12V -> 5V)
@@ -36,6 +37,7 @@ export function ImportDialog({
   onClose,
   onLoadCircuit,
   onAppendElements,
+  onImportFailed,
 }: ImportDialogProps) {
   const [mode, setMode] = useState<"spice" | "datasheet">("spice");
   const [spiceText, setSpiceText] = useState<string>(SAMPLE_SPICE_BUCK);
@@ -117,6 +119,7 @@ export function ImportDialog({
       }
     } catch (e: any) {
       setErr(String(e?.message ?? e));
+      onImportFailed?.();
     } finally {
       setBusy(false);
     }

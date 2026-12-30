@@ -117,7 +117,28 @@ body {
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   z-index: 20;
-  overflow: visible;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.topbar .run-pill,
+.topbar .btn,
+.topbar .icon-btn,
+.topbar .btn-group {
+  flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    gap: 4px;
+    padding: 0 6px;
+  }
+}
+
+@media (max-width: 375px) {
+  .topbar .brand {
+    font-size: 12px;
+  }
 }
 
 .topbar .spacer {
@@ -1833,8 +1854,8 @@ dialog.modal-dialog::backdrop {
 
 .snode-vert {
   position: relative;
-  width: 44px;
-  height: 74px;
+  width: 48px;
+  height: 80px;
   color: var(--ink);
   border-radius: 6px;
   border: 1.5px solid transparent;
@@ -1858,8 +1879,8 @@ dialog.modal-dialog::backdrop {
 
 .snode-vert-meta {
   position: absolute;
-  left: 46px;
-  top: 12px;
+  left: 52px;
+  top: 16px;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -1884,8 +1905,8 @@ dialog.modal-dialog::backdrop {
   display: flex;
   flex-direction: column;
   align-items: center;
-  min-width: 78px;
-  padding: 4px 6px;
+  min-width: 96px;
+  padding: 4px 8px;
   border-radius: 8px;
   background: transparent;
   border: 1.5px solid transparent;
@@ -1909,8 +1930,8 @@ dialog.modal-dialog::backdrop {
 }
 
 .snode-horiz .snode-label-top {
-  height: 18px;
-  line-height: 18px;
+  height: 16px;
+  line-height: 16px;
   margin-bottom: 2px;
 }
 
@@ -1968,6 +1989,13 @@ dialog.modal-dialog::backdrop {
 /* Topbar overflow menu */
 .more-menu-wrap {
   position: relative;
+}
+
+.doc-popover.is-portal,
+.more-menu.is-portal {
+  position: fixed;
+  right: auto;
+  z-index: 80;
 }
 
 .more-menu {

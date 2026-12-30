@@ -121,7 +121,7 @@ export function computeOrthogonalWaypoints(
   const sDir = sPos === "left" ? -1 : sPos === "right" ? 1 : sPos === "top" ? -1 : 1;
   const tDir = tPos === "left" ? -1 : tPos === "right" ? 1 : tPos === "top" ? -1 : 1;
   const exclude = new Set([sourceId, targetId]);
-  const stub = 18;
+  const stub = 16;
 
   // 1. User manually dragged a waypoint offset -> honor explicit userOffset directly
   if (Math.abs(userOffset) >= 0.5) {
@@ -413,12 +413,15 @@ export function computeOrthogonalWaypoints(
 }
 
 /** Remove redundant collinear intermediate points from an orthogonal polyline. */
+const snap8 = (v: number) => Math.round(v / 8) * 8;
+
 export function simplifyOrtho(pts: Point2D[]): Point2D[] {
-  if (pts.length <= 2) return pts;
-  const out: Point2D[] = [pts[0]];
-  for (let i = 1; i < pts.length; i++) {
+  const snapped = pts.map((p) => ({ x: snap8(p.x), y: snap8(p.y) }));
+  if (snapped.length <= 2) return snapped;
+  const out: Point2D[] = [snapped[0]];
+  for (let i = 1; i < snapped.length; i++) {
     const prev = out[out.length - 1];
-    const cur = pts[i];
+    const cur = snapped[i];
     if (Math.hypot(cur.x - prev.x, cur.y - prev.y) < 0.5) continue;
     if (out.length >= 2) {
       const pp = out[out.length - 2];

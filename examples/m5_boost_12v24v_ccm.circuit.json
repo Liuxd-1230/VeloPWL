@@ -1,7 +1,7 @@
 {
   "schemaVersion": "0.1.0",
   "meta": {
-    "name": "m5-boost-12v24v-ccm",
+    "name": "Boost 12V→24V CCM",
     "description": "12V to 24V synchronous-like PWL Boost converter in CCM with RHPZ",
     "tags": [
       "M5",
@@ -11,12 +11,12 @@
     ]
   },
   "parameters": {
-    "Vin": 12.0,
+    "Vin": 12,
     "D": 0.5,
-    "fsw": 200000.0,
+    "fsw": 200000,
     "L": 0.0001,
     "C": 0.0001,
-    "Rload": 20.0
+    "Rload": 20
   },
   "nodes": [
     "gnd",
@@ -42,7 +42,7 @@
       "p": "vin",
       "n": "sw",
       "l": "$L",
-      "ic": 0.0
+      "ic": 0
     },
     {
       "id": "S1",
@@ -53,13 +53,13 @@
         "r": 0.04
       },
       "off": {
-        "r": 10000000.0
+        "r": 10000000
       },
       "control": {
         "type": "clock",
         "freq": "$fsw",
         "duty": "$D",
-        "phaseDeg": 0.0
+        "phaseDeg": 0
       }
     },
     {
@@ -69,7 +69,7 @@
       "cathode": "vout",
       "vf": 0.35,
       "ron": 0.03,
-      "roff": 100000000.0
+      "roff": 100000000
     },
     {
       "id": "C1",
@@ -77,7 +77,7 @@
       "p": "vout",
       "n": "gnd",
       "c": "$C",
-      "ic": 0.0
+      "ic": 0
     },
     {
       "id": "R1",
@@ -102,5 +102,31 @@
         "v(sw)"
       ]
     }
-  ]
+  ],
+  "layout": {
+    "V1": {
+      "x": 72,
+      "y": 96
+    },
+    "L1": {
+      "x": 192,
+      "y": 56
+    },
+    "S1": {
+      "x": 360,
+      "y": 96
+    },
+    "D1": {
+      "x": 512,
+      "y": 56
+    },
+    "C1": {
+      "x": 648,
+      "y": 96
+    },
+    "R1": {
+      "x": 840,
+      "y": 96
+    }
+  }
 }

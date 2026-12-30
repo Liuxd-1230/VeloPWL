@@ -95,6 +95,7 @@ interface SchematicCanvasProps {
     layout: Record<string, ElementLayout>
   ) => string[];
   onWireOffsetChange: (edgeId: string, nextOffset: number) => void;
+  onWireOffsetCommit?: (edgeId: string, nextOffset: number) => void;
   onGroupSubcircuit: (memberIds: string[], name?: string) => void;
   onToggleSubcircuit: (groupId: string) => void;
   onUngroupSubcircuit: (groupId: string) => void;
@@ -129,6 +130,7 @@ export function SchematicCanvas({
   onDeleteElements,
   onDuplicateElements,
   onWireOffsetChange,
+  onWireOffsetCommit,
   onGroupSubcircuit,
   onToggleSubcircuit,
   onUngroupSubcircuit,
@@ -170,12 +172,13 @@ export function SchematicCanvas({
   } | null>(null);
 
   const circuitNameSig = circuit?.meta?.name ?? "";
+  const layoutSig = JSON.stringify(circuit?.layout ?? {});
   useEffect(() => {
     setCustomPos({});
     setSelectedEdge(null);
     setSelectedIds([]);
     setShowGroupInput(false);
-  }, [circuitNameSig]);
+  }, [circuitNameSig, layoutSig]);
 
   // Keep selectedIds in sync only when parent clears selection or selects a brand-new element outside current multi-selection
   useEffect(() => {
@@ -211,7 +214,7 @@ export function SchematicCanvas({
     });
   }, [lastAddedId]);
 
-  const { nodes: computedNodes, edges } = useMemo(
+  const { nodes: computedNodes, edges: rawEdges } = useMemo(
     () =>
       buildCircuitGraph(
         circuit,
@@ -243,6 +246,14 @@ export function SchematicCanvas({
       customPos,
       onWireOffsetChange,
     ]
+  );
+  const edges = useMemo(
+    () =>
+      rawEdges.map((e) => ({
+        ...e,
+        data: e.data ? { ...e.data, onWireOffsetCommit } : e.data,
+      })),
+    [rawEdges, onWireOffsetCommit]
   );
 
   const [nodes, setNodes] = useState<AnySchematicNode[]>(computedNodes);
@@ -375,11 +386,19 @@ export function SchematicCanvas({
       const batch: Record<string, { x: number; y: number }> = {};
       for (const n of draggedNodes) {
         if (!n.id.startsWith("__junc_")) {
-          batch[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+          batch[n.id] = {
+            x: Math.round(n.position.x / 8) * 8,
+            y: Math.round(n.position.y / 8) * 8,
+          };
         }
       }
       if (Object.keys(batch).length > 0) {
         onCommitPositions(batch);
+        setCustomPos((prev) => {
+          const next = { ...prev };
+          for (const id of Object.keys(batch)) delete next[id];
+          return next;
+        });
       }
     },
     [onCommitPositions]
@@ -518,10 +537,20 @@ export function SchematicCanvas({
           const batch: Record<string, { x: number; y: number }> = {};
           for (const n of selNodes) {
             if (!n.id.startsWith("__junc_")) {
-              batch[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+              batch[n.id] = {
+            x: Math.round(n.position.x / 8) * 8,
+            y: Math.round(n.position.y / 8) * 8,
+          };
             }
           }
-          if (Object.keys(batch).length > 0) onCommitPositions(batch);
+          if (Object.keys(batch).length > 0) {
+            onCommitPositions(batch);
+            setCustomPos((prev) => {
+              const next = { ...prev };
+              for (const id of Object.keys(batch)) delete next[id];
+              return next;
+            });
+          }
         }}
         onSelectionChange={handleSelectionChange}
         onNodeClick={handleNodeClick}

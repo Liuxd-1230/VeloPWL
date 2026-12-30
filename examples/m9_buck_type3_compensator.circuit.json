@@ -1,13 +1,14 @@
 {
   "schemaVersion": "0.1.0",
   "meta": {
-    "name": "m9-buck-type3-compensator",
+    "name": "Buck Type-III 补偿器",
     "tags": [
       "M9",
       "closed-loop",
       "type3-compensator",
       "fidelity"
-    ]
+    ],
+    "description": "Closed-loop Buck with Type-III compensator"
   },
   "parameters": {
     "Vin": 12,
@@ -15,7 +16,8 @@
     "fsw": 200000,
     "L": 0.000047,
     "C": 0.0001,
-    "Rload": 2.5
+    "Rload": 2.5,
+    "Resr": 0.015
   },
   "nodes": [
     "gnd",
@@ -68,7 +70,7 @@
         "vth": 0.5
       },
       "t_rise": 1.5e-8,
-      "t_fall": 2.0e-8,
+      "t_fall": 2e-8,
       "c_oss": 1.5e-10
     },
     {
@@ -86,10 +88,10 @@
       "p": "sw",
       "n": "vout",
       "l": "$L",
-      "ic": 2.0,
+      "ic": 2,
       "dcr": 0.03,
-      "i_sat": 6.0,
-      "l_sat": 1.2e-5
+      "i_sat": 6,
+      "l_sat": 0.000012
     },
     {
       "id": "C1",
@@ -97,8 +99,8 @@
       "p": "vout",
       "n": "gnd",
       "c": "$C",
-      "ic": 5.0,
-      "esr": 0.015
+      "ic": 5,
+      "esr": "$Resr"
     },
     {
       "id": "R1",
@@ -162,5 +164,47 @@
         "gate"
       ]
     }
-  ]
+  ],
+  "layout": {
+    "V1": {
+      "x": 72,
+      "y": 96
+    },
+    "VREF": {
+      "x": 72,
+      "y": 336
+    },
+    "S1": {
+      "x": 192,
+      "y": 56
+    },
+    "D1": {
+      "x": 360,
+      "y": 96
+    },
+    "L1": {
+      "x": 512,
+      "y": 56
+    },
+    "C1": {
+      "x": 648,
+      "y": 96
+    },
+    "R1": {
+      "x": 840,
+      "y": 96
+    },
+    "COMP1": {
+      "x": 400,
+      "y": 296
+    },
+    "RAMP": {
+      "x": 80,
+      "y": 424
+    },
+    "CMP1": {
+      "x": 720,
+      "y": 296
+    }
+  }
 }

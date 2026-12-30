@@ -28,6 +28,7 @@ export interface OrthogonalEdgeData extends Record<string, unknown> {
   obstacles?: RoutingObstacle[];
   verticalCrossings?: VerticalWireSegment[];
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
+  onWireOffsetCommit?: (edgeId: string, nextOffset: number) => void;
 }
 
 export function OrthogonalEdge({
@@ -84,7 +85,15 @@ export function OrthogonalEdge({
       const snapped = Math.round((startRef.current.baseOffset + deltaPx) / 8) * 8;
       onChange(id, snapped);
     };
-    const onUp = () => {
+    const onUp = (ev: PointerEvent) => {
+      if (startRef.current) {
+        const deltaPx =
+          geom.dragAxis === "x"
+            ? (ev.clientX - startRef.current.clientX) / zoom
+            : (ev.clientY - startRef.current.clientY) / zoom;
+        const snapped = Math.round((startRef.current.baseOffset + deltaPx) / 8) * 8;
+        d?.onWireOffsetCommit?.(id, snapped);
+      }
       startRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
@@ -125,6 +134,7 @@ export function OrthogonalEdge({
             onDoubleClick={(e) => {
               e.stopPropagation();
               d.onWireOffsetChange?.(id, 0);
+              d.onWireOffsetCommit?.(id, 0);
             }}
             title="拖拽调节正交导线拐点位置 · 双击复位智能避障走线"
             aria-label="调节导线拐点"

@@ -20,6 +20,7 @@ import {
   parseSIInput,
   resolveNumExpr,
 } from "../lib/format";
+import { validateParamValue } from "../lib/paramValidate";
 import { getElementReferencedParams } from "../lib/circuitLayout";
 import { getEditablePinFields, LOGIC_KINDS, MULTI_INPUT_LOGIC_KINDS } from "../lib/circuitEdit";
 
@@ -63,6 +64,7 @@ function ParamSliderRow({
   const unit = paramUnitHint(name);
   const bounds = paramSliderBounds(name, baseValue);
   const [draft, setDraft] = useState(formatSI(currentValue, "", 4));
+  const [paramErr, setParamErr] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(formatSI(currentValue, "", 4));
@@ -91,6 +93,12 @@ function ParamSliderRow({
             onChange={(e) => setDraft(e.target.value)}
             onBlur={() => {
               const parsed = parseSIInput(draft);
+              const problem = validateParamValue(name, parsed);
+              if (problem) {
+                setParamErr(problem);
+                return;
+              }
+              setParamErr(null);
               if (parsed !== null && parsed !== currentValue) {
                 onChange(parsed);
               } else {
@@ -100,10 +108,21 @@ function ParamSliderRow({
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 const parsed = parseSIInput(draft);
+                const problem = validateParamValue(name, parsed);
+                if (problem) {
+                  setParamErr(problem);
+                  return;
+                }
+                setParamErr(null);
                 if (parsed !== null) onChange(parsed);
               }
             }}
           />
+          {paramErr && (
+            <div className="alert-err" role="alert" style={{ marginTop: 4, fontSize: 11 }}>
+              {paramErr}
+            </div>
+          )}
           {isOverridden && (
             <button
               type="button"

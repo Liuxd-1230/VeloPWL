@@ -49,28 +49,14 @@ export function SubcircuitNode({ data, selected }: NodeProps) {
       style={{ minHeight: bodyH }}
       title={`子电路 ${d.name} (${d.memberCount} 个内部元件) · 双击展开`}
     >
-      {balancedLeft.map((p, idx) => (
-        <Handle
-          key={`L-${p.net}`}
-          type="target"
-          id={`port:${p.net}`}
-          position={Position.Left}
-          className="shandle"
-          style={{ top: 34 + idx * 20 }}
-          title={`端口 ${p.net}`}
-        />
-      ))}
-      {balancedRight.map((p, idx) => (
-        <Handle
-          key={`R-${p.net}`}
-          type="source"
-          id={`port:${p.net}`}
-          position={Position.Right}
-          className="shandle"
-          style={{ top: 34 + idx * 20 }}
-          title={`端口 ${p.net}`}
-        />
-      ))}
+      {balancedLeft.flatMap((p, idx) => [
+        <Handle key={`L-${p.net}-src`} type="source" id={`port:${p.net}`} position={Position.Left} className="shandle" style={{ top: 34 + idx * 20 }} title={`端口 ${p.net}`} />,
+        <Handle key={`L-${p.net}-tgt`} type="target" id={`port:${p.net}-tgt`} position={Position.Left} className="shandle" style={{ top: 34 + idx * 20 }} title={`端口 ${p.net}`} />,
+      ])}
+      {balancedRight.flatMap((p, idx) => [
+        <Handle key={`R-${p.net}-src`} type="source" id={`port:${p.net}`} position={Position.Right} className="shandle" style={{ top: 34 + idx * 20 }} title={`端口 ${p.net}`} />,
+        <Handle key={`R-${p.net}-tgt`} type="target" id={`port:${p.net}-tgt`} position={Position.Right} className="shandle" style={{ top: 34 + idx * 20 }} title={`端口 ${p.net}`} />,
+      ])}
       <div className="subckt-head">
         <span className="subckt-badge">SUB</span>
         <strong className="subckt-name">{d.name}</strong>
@@ -104,10 +90,24 @@ export function JunctionNode({ data }: NodeProps) {
   const d = data as JunctionNodeData;
   return (
     <div className={`junc-node ${d.isBode ? "is-bode" : d.isProbed ? "is-probed" : ""}`} title={`节点 ${d.netName}`}>
-      <Handle type="target" id="left" position={Position.Left} className="junc-handle" />
-      <Handle type="source" id="right" position={Position.Right} className="junc-handle" />
-      <Handle type="target" id="top" position={Position.Top} className="junc-handle" />
-      <Handle type="source" id="bottom" position={Position.Bottom} className="junc-handle" />
+      {(["left", "right", "top", "bottom"] as const).map((side) => (
+        <Handle
+          key={`${side}-src`}
+          type="source"
+          id={side}
+          position={SIDE_TO_POS[side]}
+          className="junc-handle"
+        />
+      ))}
+      {(["left", "right", "top", "bottom"] as const).map((side) => (
+        <Handle
+          key={`${side}-tgt`}
+          type="target"
+          id={`${side}-tgt`}
+          position={SIDE_TO_POS[side]}
+          className="junc-handle"
+        />
+      ))}
       <span className="junc-dot" />
     </div>
   );
@@ -482,10 +482,10 @@ function HorizontalSymbolSvg({ kind }: { kind: string }) {
 }
 
 function handleYFor(idx: number, count: number): number {
-  const CENTER_Y = 42; // 4px pad + 18px top label + 2px gap + 18px SVG centerline
+  const CENTER_Y = 40; // 8px-grid: 4px pad + 16px top label + 2px gap + 18px SVG centerline
   if (count <= 1) return CENTER_Y;
   if (count === 2) return idx === 0 ? CENTER_Y - 8 : CENTER_Y + 8;
-  const span = Math.min(34, (count - 1) * 11);
+  const span = Math.min(32, (count - 1) * 16);
   return CENTER_Y - span / 2 + (idx * span) / (count - 1);
 }
 
@@ -520,6 +520,13 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
         <Handle
           type="source"
           id="pin:net"
+          position={SIDE_TO_POS[portSide]}
+          className="shandle"
+          title={`网络端口 ${netName}`}
+        />
+        <Handle
+          type="target"
+          id="pin:net-tgt"
           position={SIDE_TO_POS[portSide]}
           className="shandle"
           title={`网络端口 ${netName}`}
@@ -581,9 +588,9 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
 
     const topHandleStyle =
       effTopSide === "top"
-        ? { left: 22, top: 0 }
+        ? { left: 24, top: 0 }
         : effTopSide === "bottom"
-          ? { left: 22, bottom: 0 }
+          ? { left: 24, bottom: 0 }
           : effTopSide === "right"
             ? { right: 0, top: "50%" }
             : { left: 0, top: "50%" };
@@ -600,24 +607,44 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
     return (
       <div className={cls} title={`${d.element.id} (${d.element.kind}) · ${d.secondaryInfo}`}>
         {topPort && (
-          <Handle
-            type="target"
-            id={`pin:${topPort.id}`}
-            position={SIDE_TO_POS[effTopSide]}
-            className="shandle"
-            style={topHandleStyle}
-            title={`端口 ${topPort.id} (${topPort.label})`}
-          />
+          <>
+            <Handle
+              type="source"
+              id={`pin:${topPort.id}`}
+              position={SIDE_TO_POS[effTopSide]}
+              className="shandle"
+              style={topHandleStyle}
+              title={`端口 ${topPort.id} (${topPort.label})`}
+            />
+            <Handle
+              type="target"
+              id={`pin:${topPort.id}-tgt`}
+              position={SIDE_TO_POS[effTopSide]}
+              className="shandle"
+              style={topHandleStyle}
+              title={`端口 ${topPort.id} (${topPort.label})`}
+            />
+          </>
         )}
         {leftPort && (
-          <Handle
-            type="target"
-            id={`pin:${leftPort.id}`}
-            position={SIDE_TO_POS[effLeftSide]}
-            className="shandle gate-handle"
-            style={effLeftSide === "left" || effLeftSide === "right" ? { top: 28 } : { left: 22 }}
-            title={`控制端口 ${leftPort.id}`}
-          />
+          <>
+            <Handle
+              type="source"
+              id={`pin:${leftPort.id}`}
+              position={SIDE_TO_POS[effLeftSide]}
+              className="shandle gate-handle"
+              style={effLeftSide === "left" || effLeftSide === "right" ? { top: 32 } : { left: 24 }}
+              title={`控制端口 ${leftPort.id}`}
+            />
+            <Handle
+              type="target"
+              id={`pin:${leftPort.id}-tgt`}
+              position={SIDE_TO_POS[effLeftSide]}
+              className="shandle gate-handle"
+              style={effLeftSide === "left" || effLeftSide === "right" ? { top: 32 } : { left: 24 }}
+              title={`控制端口 ${leftPort.id}`}
+            />
+          </>
         )}
         {acBadges}
 
@@ -632,15 +659,18 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
             vertTransform
               ? {
                   transform: vertTransform,
-                  transformOrigin: "22px 37px",
-                  width: 44,
-                  height: 74,
+                  transformOrigin: "24px 40px",
+                  width: 48,
+                  height: 80,
                   display: "flex",
+                  justifyContent: "center",
                 }
               : undefined
           }
         >
-          <VerticalGndSymbolSvg kind={d.element.kind} diodePointsUp={diodePointsUp} />
+          <div style={{ width: 48, height: 80, display: "flex", justifyContent: "center" }}>
+            <VerticalGndSymbolSvg kind={d.element.kind} diodePointsUp={diodePointsUp} />
+          </div>
         </div>
 
         <div className="snode-vert-meta">
@@ -679,62 +709,41 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
   const renderHorizHandles = () => {
     const spreadPct = (idx: number, count: number) =>
       count <= 1 ? "50%" : `${25 + (idx * 50) / (count - 1)}%`;
-    const hType = (p: { side: string; polarity?: string }) =>
-      p.side === "right" || p.polarity === "out" ? "source" : "target";
+    const hType = (p: { side: string; polarity?: string; role?: string }) => {
+      if (p.polarity === "out") return "source";
+      if (p.role === "signal") return "target";
+      return p.side === "right" ? "source" : "target";
+    };
     return (
       <>
-        {bySide.left.map((p, idx) => (
-          <Handle
-            key={p.id}
-            type={hType(p)}
-            id={`pin:${p.id}`}
-            position={Position.Left}
-            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
-            style={
-              d.cleanSchematic && !isVerticalRot
-                ? { top: handleYFor(idx, bySide.left.length) }
-                : { top: spreadPct(idx, bySide.left.length) }
-            }
-            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
-          />
-        ))}
-        {bySide.right.map((p, idx) => (
-          <Handle
-            key={p.id}
-            type={hType(p)}
-            id={`pin:${p.id}`}
-            position={Position.Right}
-            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
-            style={
-              d.cleanSchematic && !isVerticalRot
-                ? { top: handleYFor(idx, bySide.right.length) }
-                : { top: spreadPct(idx, bySide.right.length) }
-            }
-            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
-          />
-        ))}
-        {bySide.top.map((p, idx) => (
-          <Handle
-            key={p.id}
-            type={hType(p)}
-            id={`pin:${p.id}`}
-            position={Position.Top}
-            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
-            style={{ left: spreadPct(idx, bySide.top.length) }}
-            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
-          />
-        ))}
-        {bySide.bottom.map((p, idx) => (
-          <Handle
-            key={p.id}
-            type={hType(p)}
-            id={`pin:${p.id}`}
-            position={Position.Bottom}
-            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
-            style={{ left: spreadPct(idx, bySide.bottom.length) }}
-            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
-          />
-        ))}
+        {bySide.left.flatMap((p, idx) => {
+          const style =
+            d.cleanSchematic && !isVerticalRot
+              ? { top: handleYFor(idx, bySide.left.length) }
+              : { top: spreadPct(idx, bySide.left.length) };
+          return [
+            <Handle key={`${p.id}-src`} type="source" id={`pin:${p.id}`} position={Position.Left} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={style} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+            <Handle key={`${p.id}-tgt`} type="target" id={`pin:${p.id}-tgt`} position={Position.Left} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={style} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+          ];
+        })}
+        {bySide.right.flatMap((p, idx) => {
+          const style =
+            d.cleanSchematic && !isVerticalRot
+              ? { top: handleYFor(idx, bySide.right.length) }
+              : { top: spreadPct(idx, bySide.right.length) };
+          return [
+            <Handle key={`${p.id}-src`} type="source" id={`pin:${p.id}`} position={Position.Right} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={style} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+            <Handle key={`${p.id}-tgt`} type="target" id={`pin:${p.id}-tgt`} position={Position.Right} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={style} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+          ];
+        })}
+        {bySide.top.flatMap((p, idx) => [
+          <Handle key={`${p.id}-src`} type="source" id={`pin:${p.id}`} position={Position.Top} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={{ left: spreadPct(idx, bySide.top.length) }} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+          <Handle key={`${p.id}-tgt`} type="target" id={`pin:${p.id}-tgt`} position={Position.Top} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={{ left: spreadPct(idx, bySide.top.length) }} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+        ])}
+        {bySide.bottom.flatMap((p, idx) => [
+          <Handle key={`${p.id}-src`} type="source" id={`pin:${p.id}`} position={Position.Bottom} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={{ left: spreadPct(idx, bySide.bottom.length) }} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+          <Handle key={`${p.id}-tgt`} type="target" id={`pin:${p.id}-tgt`} position={Position.Bottom} className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`} style={{ left: spreadPct(idx, bySide.bottom.length) }} title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`} />,
+        ])}
       </>
     );
   };
