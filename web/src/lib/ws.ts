@@ -1,10 +1,23 @@
-import type { AcResponse, CircuitIR, PopResponse } from "../types";
+import type { AcResponse, CircuitIR, PopResponse, StabilityReport, TransientResponse } from "../types";
 
 export interface WsSimResult {
   type: "result";
   pop: PopResponse;
   ac?: AcResponse;
   elapsedMs: number;
+}
+
+export interface WsCanvasSync {
+  type: "canvas_sync";
+  action: string;
+  circuit: CircuitIR;
+  simulation?: {
+    valid?: boolean;
+    pop?: PopResponse;
+    ac?: AcResponse;
+    transient?: TransientResponse;
+    stability?: StabilityReport;
+  };
 }
 
 export type WsStatus = "connecting" | "open" | "closed";
@@ -14,6 +27,7 @@ export class SimWsClient {
   private statusCb: (s: WsStatus) => void;
   private resultCb: (r: WsSimResult) => void;
   private errorCb: (msg: string) => void;
+  private canvasSyncCb?: (ev: WsCanvasSync) => void;
   private reconnectTimer: number | null = null;
   private closedByUser = false;
   private inFlight = false;
@@ -22,11 +36,13 @@ export class SimWsClient {
   constructor(
     onStatus: (s: WsStatus) => void,
     onResult: (r: WsSimResult) => void,
-    onError: (msg: string) => void
+    onError: (msg: string) => void,
+    onCanvasSync?: (ev: WsCanvasSync) => void
   ) {
     this.statusCb = onStatus;
     this.resultCb = onResult;
     this.errorCb = onError;
+    this.canvasSyncCb = onCanvasSync;
     this.connect();
   }
 
@@ -51,15 +67,20 @@ export class SimWsClient {
         }
       };
       ws.onmessage = (ev) => {
-        this.inFlight = false;
         try {
           const data = JSON.parse(String(ev.data));
+          if (data.type === "canvas_sync") {
+            this.canvasSyncCb?.(data as WsCanvasSync);
+            return;
+          }
+          this.inFlight = false;
           if (data.type === "result") {
             this.resultCb(data as WsSimResult);
           } else if (data.type === "error") {
             this.errorCb(data.message || "WebSocket simulation error");
           }
         } catch (err) {
+          this.inFlight = false;
           this.errorCb(String(err));
         }
         if (this.queuedPayload) {
@@ -99,7 +120,11 @@ export class SimWsClient {
     circuit: CircuitIR,
     overrides: Record<string, number>,
     runAc: boolean,
-    includeOneCycle = true
+    includeOneCycle = true,
+    acMode: "auto" | "gvd" | "gvr" | "loop_gain" = "auto",
+    extraProbes?: string[],
+    sourceId?: string,
+    outputNode?: string
   ): boolean {
     const payload = JSON.stringify({
       type: "run",
@@ -107,12 +132,15 @@ export class SimWsClient {
       overrides,
       runAc,
       includeOneCycle,
+      acMode,
+      extraProbes,
+      sourceId: sourceId || undefined,
+      outputNode: outputNode || undefined,
     });
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
     if (this.inFlight) {
-      // Coalesce rapid slider drags so only the latest state runs next
       this.queuedPayload = payload;
       return true;
     }

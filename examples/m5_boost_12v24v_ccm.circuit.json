@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "m5-boost-12v24v-ccm",
+    "description": "12V to 24V synchronous-like PWL Boost converter in CCM with RHPZ",
+    "tags": [
+      "M5",
+      "boost",
+      "ccm",
+      "rhpz"
+    ]
+  },
+  "parameters": {
+    "Vin": 12.0,
+    "D": 0.5,
+    "fsw": 200000.0,
+    "L": 0.0001,
+    "C": 0.0001,
+    "Rload": 20.0
+  },
+  "nodes": [
+    "gnd",
+    "vin",
+    "sw",
+    "vout"
+  ],
+  "ground": "gnd",
+  "elements": [
+    {
+      "id": "V1",
+      "kind": "vsource",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
+    },
+    {
+      "id": "L1",
+      "kind": "inductor",
+      "p": "vin",
+      "n": "sw",
+      "l": "$L",
+      "ic": 0.0
+    },
+    {
+      "id": "S1",
+      "kind": "pwl_switch",
+      "p": "sw",
+      "n": "gnd",
+      "on": {
+        "r": 0.04
+      },
+      "off": {
+        "r": 10000000.0
+      },
+      "control": {
+        "type": "clock",
+        "freq": "$fsw",
+        "duty": "$D",
+        "phaseDeg": 0.0
+      }
+    },
+    {
+      "id": "D1",
+      "kind": "diode",
+      "anode": "sw",
+      "cathode": "vout",
+      "vf": 0.35,
+      "ron": 0.03,
+      "roff": 100000000.0
+    },
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "ic": 0.0
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tEnd": 0.025,
+      "hInit": 1e-9,
+      "hMin": 1e-12,
+      "hMax": 1e-7,
+      "metricsWindowCycles": 4,
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "v(sw)"
+      ]
+    }
+  ]
+}

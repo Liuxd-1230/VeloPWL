@@ -1,4 +1,4 @@
-//! Compile CircuitIR -> indexed netlist for the M1 transient engine.
+//! Compile CircuitIR -> indexed netlist for transient, POP, and AC engines.
 
 use std::collections::HashMap;
 use velopwl_ir::{Analysis, CircuitIR, Element, SwitchControl, Waveform};
@@ -19,6 +19,200 @@ pub struct TransientOptions {
     pub metrics_window_cycles: u32,
     pub probes: Vec<String>,
     pub max_steps: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum WaveformSpec {
+    Dc(f64),
+    Pwl {
+        points: Vec<(f64, f64)>,
+        repeat: bool,
+    },
+    Sin {
+        offset: f64,
+        amplitude: f64,
+        freq: f64,
+        phase_deg: f64,
+    },
+    Pulse {
+        v1: f64,
+        v2: f64,
+        delay: f64,
+        rise: f64,
+        fall: f64,
+        width: f64,
+        period: f64,
+    },
+}
+
+impl WaveformSpec {
+    pub fn eval(&self, t: f64) -> f64 {
+        match self {
+            WaveformSpec::Dc(v) => *v,
+            WaveformSpec::Sin {
+                offset,
+                amplitude,
+                freq,
+                phase_deg,
+            } => {
+                let ph = phase_deg.to_radians();
+                offset + amplitude * (2.0 * std::f64::consts::PI * freq * t + ph).sin()
+            }
+            WaveformSpec::Pwl { points, repeat } => {
+                if points.is_empty() {
+                    return 0.0;
+                }
+                if points.len() == 1 {
+                    return points[0].1;
+                }
+                let t0 = points[0].0;
+                let t_last = points[points.len() - 1].0;
+                let mut tau = t;
+                if *repeat && t_last > t0 && tau >= t0 {
+                    tau = t0 + (tau - t0).rem_euclid(t_last - t0);
+                }
+                if tau <= t0 {
+                    return points[0].1;
+                }
+                if tau >= t_last {
+                    return points[points.len() - 1].1;
+                }
+                for w in points.windows(2) {
+                    let (x0, y0) = w[0];
+                    let (x1, y1) = w[1];
+                    if tau >= x0 && tau <= x1 {
+                        if (x1 - x0).abs() <= 1e-18 {
+                            return y1;
+                        }
+                        let frac = (tau - x0) / (x1 - x0);
+                        return y0 + frac * (y1 - y0);
+                    }
+                }
+                points[points.len() - 1].1
+            }
+            WaveformSpec::Pulse {
+                v1,
+                v2,
+                delay,
+                rise,
+                fall,
+                width,
+                period,
+            } => {
+                if t < *delay {
+                    return *v1;
+                }
+                let tr = rise.max(0.0);
+                let tf = fall.max(0.0);
+                let pw = width.max(0.0);
+                let mut u = t - *delay;
+                if *period > 0.0 {
+                    u = u.rem_euclid(*period);
+                    if u > *period * (1.0 - 1e-12) {
+                        u = 0.0;
+                    }
+                }
+                if tr > 0.0 && u < tr {
+                    return v1 + (v2 - v1) * (u / tr);
+                }
+                if u < tr + pw {
+                    return *v2;
+                }
+                if tf > 0.0 && u < tr + pw + tf {
+                    return v2 + (v1 - v2) * ((u - tr - pw) / tf);
+                }
+                *v1
+            }
+        }
+    }
+
+    pub fn dc_or_t0(&self) -> f64 {
+        self.eval(0.0)
+    }
+
+    pub fn offset_by(&mut self, delta: f64) {
+        match self {
+            WaveformSpec::Dc(v) => *v += delta,
+            WaveformSpec::Sin { offset, .. } => *offset += delta,
+            WaveformSpec::Pwl { points, .. } => {
+                for p in points {
+                    p.1 += delta;
+                }
+            }
+            WaveformSpec::Pulse { v1, v2, .. } => {
+                *v1 += delta;
+                *v2 += delta;
+            }
+        }
+    }
+
+    /// Next breakpoint / edge strictly after t so piecewise-linear and pulse sources
+    /// hit exact corners without numerical ringing.
+    pub fn next_edge_after(&self, t: f64) -> Option<f64> {
+        let eps = 1e-13_f64.max(t.abs() * 1e-12);
+        match self {
+            WaveformSpec::Dc(_) | WaveformSpec::Sin { .. } => None,
+            WaveformSpec::Pwl { points, repeat } => {
+                if points.is_empty() {
+                    return None;
+                }
+                let t0 = points[0].0;
+                let t_last = points[points.len() - 1].0;
+                if !*repeat || t_last <= t0 {
+                    points.iter().map(|p| p.0).find(|&x| x > t + eps)
+                } else {
+                    let per = t_last - t0;
+                    let k0 = ((t - t0) / per).floor().max(0.0) as i64;
+                    let mut best: Option<f64> = None;
+                    for k in k0..=(k0 + 2) {
+                        for &(px, _) in points {
+                            let e = px + (k as f64) * per;
+                            if e > t + eps {
+                                best = Some(best.map_or(e, |b| b.min(e)));
+                            }
+                        }
+                    }
+                    best
+                }
+            }
+            WaveformSpec::Pulse {
+                delay,
+                rise,
+                fall,
+                width,
+                period,
+                ..
+            } => {
+                let tr = rise.max(0.0);
+                let tf = fall.max(0.0);
+                let pw = width.max(0.0);
+                let offsets = [0.0, tr, tr + pw, tr + pw + tf];
+                if *period <= 0.0 {
+                    let mut best: Option<f64> = None;
+                    for o in offsets {
+                        let e = delay + o;
+                        if e > t + eps {
+                            best = Some(best.map_or(e, |b| b.min(e)));
+                        }
+                    }
+                    best
+                } else {
+                    let k0 = ((t - delay) / period).floor().max(0.0) as i64;
+                    let mut best: Option<f64> = None;
+                    for k in k0..=(k0 + 2) {
+                        let base = delay + (k as f64) * period;
+                        for o in offsets {
+                            let e = base + o;
+                            if e > t + eps {
+                                best = Some(best.map_or(e, |b| b.min(e)));
+                            }
+                        }
+                    }
+                    best
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,10 +262,7 @@ impl ClockSpec {
             let e_off = e_on + self.duty * self.period;
             for e in [e_on, e_off] {
                 if e > t + 1.0e-12 * self.period {
-                    best = Some(match best {
-                        Some(b) => b.min(e),
-                        None => e,
-                    });
+                    best = Some(best.map_or(e, |b| b.min(e)));
                 }
             }
         }
@@ -89,6 +280,16 @@ pub enum SwitchControlSpec {
 pub enum SignalRef {
     Signal(usize),
     Node(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicOp {
+    And,
+    Or,
+    Nand,
+    Nor,
+    Xor,
+    Not,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +337,26 @@ pub enum ControlBlock {
         vol: f64,
         hyst: f64,
     },
+    Logic {
+        id: String,
+        op: LogicOp,
+        out: usize,
+        ins: Vec<SignalRef>,
+        vth: f64,
+        voh: f64,
+        vol: f64,
+    },
+    SrLatch {
+        id: String,
+        out: usize,
+        out_bar: Option<usize>,
+        set: SignalRef,
+        reset: SignalRef,
+        vth: f64,
+        voh: f64,
+        vol: f64,
+        init_high: bool,
+    },
 }
 
 impl ControlBlock {
@@ -146,7 +367,9 @@ impl ControlBlock {
             | ControlBlock::Gain { id, .. }
             | ControlBlock::Limiter { id, .. }
             | ControlBlock::Integrator { id, .. }
-            | ControlBlock::Comparator { id, .. } => id,
+            | ControlBlock::Comparator { id, .. }
+            | ControlBlock::Logic { id, .. }
+            | ControlBlock::SrLatch { id, .. } => id,
         }
     }
 }
@@ -179,13 +402,13 @@ pub enum Device {
         a: usize,
         b: usize,
         branch: usize,
-        value: f64,
+        waveform: WaveformSpec,
     },
     Isource {
         id: String,
         a: usize,
         b: usize,
-        value: f64,
+        waveform: WaveformSpec,
     },
     Diode {
         id: String,
@@ -203,6 +426,23 @@ pub enum Device {
         r_off: f64,
         control: SwitchControlSpec,
     },
+    Vcvs {
+        id: String,
+        cp: usize,
+        cn: usize,
+        a: usize,
+        b: usize,
+        gain: f64,
+        branch: usize,
+    },
+    Vccs {
+        id: String,
+        cp: usize,
+        cn: usize,
+        a: usize,
+        b: usize,
+        gain: f64,
+    },
 }
 
 impl Device {
@@ -214,9 +454,24 @@ impl Device {
             | Device::Vsource { id, .. }
             | Device::Isource { id, .. }
             | Device::Diode { id, .. }
-            | Device::PwlSwitch { id, .. } => id,
+            | Device::PwlSwitch { id, .. }
+            | Device::Vcvs { id, .. }
+            | Device::Vccs { id, .. } => id,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub enum ProbeTarget {
+    NodeVoltage(usize),
+    DeviceCurrent(usize),
+    SignalValue(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledProbe {
+    pub name: String,
+    pub target: ProbeTarget,
 }
 
 #[derive(Clone)]
@@ -230,19 +485,112 @@ pub struct Netlist {
     pub options: TransientOptions,
     pub signals: Vec<String>,
     pub controls: Vec<ControlBlock>,
+    pub probes: Vec<CompiledProbe>,
 }
 
 fn eval(e: &velopwl_ir::NumExpr, params: &std::collections::BTreeMap<String, f64>) -> Result<f64, String> {
     e.eval(params)
 }
 
+fn compile_waveform(
+    wf: &Waveform,
+    params: &std::collections::BTreeMap<String, f64>,
+) -> Result<WaveformSpec, String> {
+    match wf {
+        Waveform::Dc { value } => Ok(WaveformSpec::Dc(eval(value, params)?)),
+        Waveform::Pwl { points, repeat } => Ok(WaveformSpec::Pwl {
+            points: points.iter().map(|p| (p.x, p.y)).collect(),
+            repeat: *repeat,
+        }),
+        Waveform::Sin {
+            offset,
+            amplitude,
+            freq,
+            phase_deg,
+        } => Ok(WaveformSpec::Sin {
+            offset: *offset,
+            amplitude: eval(amplitude, params)?,
+            freq: eval(freq, params)?,
+            phase_deg: *phase_deg,
+        }),
+        Waveform::Pulse {
+            v1,
+            v2,
+            delay,
+            rise,
+            fall,
+            width,
+            period,
+        } => Ok(WaveformSpec::Pulse {
+            v1: *v1,
+            v2: *v2,
+            delay: *delay,
+            rise: *rise,
+            fall: *fall,
+            width: *width,
+            period: eval(period, params)?,
+        }),
+    }
+}
+
 impl Netlist {
     pub fn from_ir(ir: &CircuitIR) -> Result<Self, String> {
-        let node_names = ir.nodes.clone();
+        // Pass 1: collect all explicit IR nodes plus any internal parasitic nodes (ESR / ESL / DCR)
+        // so that all node voltage variables occupy 0..n_v before branch currents occupy n_v..n_x.
+        let mut node_names = ir.nodes.clone();
         let ground = node_names
             .iter()
             .position(|n| n == &ir.ground)
             .ok_or_else(|| format!("ground {} not in nodes", ir.ground))?;
+
+        let mut cap_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> =
+            HashMap::new();
+        let mut ind_parasitics: HashMap<String, (Option<usize>, f64)> = HashMap::new();
+
+        for e in &ir.elements {
+            match e {
+                Element::Capacitor { id, esr, esl, .. } => {
+                    let esr_v = match esr {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    let esl_v = match esl {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    let esl_node = if esl_v > 0.0 {
+                        let idx = node_names.len();
+                        node_names.push(format!("__int_{id}_esl"));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    let esr_node = if esr_v > 0.0 {
+                        let idx = node_names.len();
+                        node_names.push(format!("__int_{id}_esr"));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    if esr_v > 0.0 || esl_v > 0.0 {
+                        cap_parasitics.insert(id.clone(), (esl_node, esr_node, esr_v, esl_v));
+                    }
+                }
+                Element::Inductor { id, dcr, .. } => {
+                    let dcr_v = match dcr {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    if dcr_v > 0.0 {
+                        let idx = node_names.len();
+                        node_names.push(format!("__int_{id}_dcr"));
+                        ind_parasitics.insert(id.clone(), (Some(idx), dcr_v));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut node_vars: Vec<Option<usize>> = vec![None; node_names.len()];
         let mut n_v = 0usize;
         for i in 0..node_names.len() {
@@ -296,32 +644,76 @@ impl Netlist {
                         g: 1.0 / rv,
                     });
                 }
-                Element::Capacitor { id, p, n, c, ic } => {
+                Element::Capacitor { id, p, n, c, ic, .. } => {
+                    let mut cur = ni(p)?;
+                    let nb = ni(n)?;
+                    if let Some(&(esl_node, esr_node, esr_v, esl_v)) = cap_parasitics.get(id) {
+                        if let Some(mid_esl) = esl_node {
+                            let b = next_branch;
+                            next_branch += 1;
+                            devices.push(Device::Inductor {
+                                id: format!("{id}__esl"),
+                                a: cur,
+                                b: mid_esl,
+                                l: esl_v,
+                                ic: 0.0,
+                                branch: b,
+                            });
+                            cur = mid_esl;
+                        }
+                        if let Some(mid_esr) = esr_node {
+                            devices.push(Device::Resistor {
+                                id: format!("{id}__esr"),
+                                a: cur,
+                                b: mid_esr,
+                                g: 1.0 / esr_v,
+                            });
+                            cur = mid_esr;
+                        }
+                    }
                     devices.push(Device::Capacitor {
                         id: id.clone(),
-                        a: ni(p)?,
-                        b: ni(n)?,
+                        a: cur,
+                        b: nb,
                         c: eval(c, &ir.parameters)?,
                         ic: *ic,
                     });
                 }
-                Element::Inductor { id, p, n, l, ic } => {
-                    let b = next_branch;
-                    next_branch += 1;
-                    devices.push(Device::Inductor {
-                        id: id.clone(),
-                        a: ni(p)?,
-                        b: ni(n)?,
-                        l: eval(l, &ir.parameters)?,
-                        ic: *ic,
-                        branch: b,
-                    });
+                Element::Inductor { id, p, n, l, ic, .. } => {
+                    let na = ni(p)?;
+                    let nb = ni(n)?;
+                    if let Some(&(Some(mid_dcr), dcr_v)) = ind_parasitics.get(id) {
+                        let b = next_branch;
+                        next_branch += 1;
+                        devices.push(Device::Inductor {
+                            id: id.clone(),
+                            a: na,
+                            b: mid_dcr,
+                            l: eval(l, &ir.parameters)?,
+                            ic: *ic,
+                            branch: b,
+                        });
+                        devices.push(Device::Resistor {
+                            id: format!("{id}__dcr"),
+                            a: mid_dcr,
+                            b: nb,
+                            g: 1.0 / dcr_v,
+                        });
+                    } else {
+                        let b = next_branch;
+                        next_branch += 1;
+                        devices.push(Device::Inductor {
+                            id: id.clone(),
+                            a: na,
+                            b: nb,
+                            l: eval(l, &ir.parameters)?,
+                            ic: *ic,
+                            branch: b,
+                        });
+                    }
                 }
                 Element::Vsource { id, p, n, waveform } => {
-                    let value = match waveform {
-                        Waveform::Dc { value } => eval(value, &ir.parameters)?,
-                        _ => return Err(format!("{id}: only dc vsource supported in M1")),
-                    };
+                    let wf = compile_waveform(waveform, &ir.parameters)?;
                     let b = next_branch;
                     next_branch += 1;
                     devices.push(Device::Vsource {
@@ -329,19 +721,16 @@ impl Netlist {
                         a: ni(p)?,
                         b: ni(n)?,
                         branch: b,
-                        value,
+                        waveform: wf,
                     });
                 }
                 Element::Isource { id, p, n, waveform } => {
-                    let value = match waveform {
-                        Waveform::Dc { value } => eval(value, &ir.parameters)?,
-                        _ => return Err(format!("{id}: only dc isource supported in M1")),
-                    };
+                    let wf = compile_waveform(waveform, &ir.parameters)?;
                     devices.push(Device::Isource {
                         id: id.clone(),
                         a: ni(p)?,
                         b: ni(n)?,
-                        value,
+                        waveform: wf,
                     });
                 }
                 Element::Diode {
@@ -393,6 +782,43 @@ impl Netlist {
                         r_on: eval(&on.r, &ir.parameters)?,
                         r_off: eval(&off.r, &ir.parameters)?,
                         control: ctrl,
+                    });
+                }
+                Element::Vcvs {
+                    id,
+                    cp,
+                    cn,
+                    p,
+                    n,
+                    gain,
+                } => {
+                    let b = next_branch;
+                    next_branch += 1;
+                    devices.push(Device::Vcvs {
+                        id: id.clone(),
+                        cp: ni(cp)?,
+                        cn: ni(cn)?,
+                        a: ni(p)?,
+                        b: ni(n)?,
+                        gain: eval(gain, &ir.parameters)?,
+                        branch: b,
+                    });
+                }
+                Element::Vccs {
+                    id,
+                    cp,
+                    cn,
+                    p,
+                    n,
+                    gain,
+                } => {
+                    devices.push(Device::Vccs {
+                        id: id.clone(),
+                        cp: ni(cp)?,
+                        cn: ni(cn)?,
+                        a: ni(p)?,
+                        b: ni(n)?,
+                        gain: eval(gain, &ir.parameters)?,
                     });
                 }
                 Element::Sawtooth {
@@ -486,7 +912,161 @@ impl Netlist {
                         hyst: *hyst,
                     });
                 }
-                _ => return Err(format!("element kind not supported by M1 transient: {}", e.id())),
+                Element::And {
+                    id,
+                    out,
+                    ins: ii,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    let mut refs = Vec::new();
+                    for s in ii {
+                        refs.push(sref(s)?);
+                    }
+                    controls.push(ControlBlock::Logic {
+                        id: id.clone(),
+                        op: LogicOp::And,
+                        out: sout(out)?,
+                        ins: refs,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
+                Element::Or {
+                    id,
+                    out,
+                    ins: ii,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    let mut refs = Vec::new();
+                    for s in ii {
+                        refs.push(sref(s)?);
+                    }
+                    controls.push(ControlBlock::Logic {
+                        id: id.clone(),
+                        op: LogicOp::Or,
+                        out: sout(out)?,
+                        ins: refs,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
+                Element::Nand {
+                    id,
+                    out,
+                    ins: ii,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    let mut refs = Vec::new();
+                    for s in ii {
+                        refs.push(sref(s)?);
+                    }
+                    controls.push(ControlBlock::Logic {
+                        id: id.clone(),
+                        op: LogicOp::Nand,
+                        out: sout(out)?,
+                        ins: refs,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
+                Element::Nor {
+                    id,
+                    out,
+                    ins: ii,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    let mut refs = Vec::new();
+                    for s in ii {
+                        refs.push(sref(s)?);
+                    }
+                    controls.push(ControlBlock::Logic {
+                        id: id.clone(),
+                        op: LogicOp::Nor,
+                        out: sout(out)?,
+                        ins: refs,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
+                Element::Xor {
+                    id,
+                    out,
+                    ins: ii,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    let mut refs = Vec::new();
+                    for s in ii {
+                        refs.push(sref(s)?);
+                    }
+                    controls.push(ControlBlock::Logic {
+                        id: id.clone(),
+                        op: LogicOp::Xor,
+                        out: sout(out)?,
+                        ins: refs,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
+                Element::Not {
+                    id,
+                    out,
+                    input,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    controls.push(ControlBlock::Logic {
+                        id: id.clone(),
+                        op: LogicOp::Not,
+                        out: sout(out)?,
+                        ins: vec![sref(input)?],
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
+                Element::SrLatch {
+                    id,
+                    out,
+                    out_bar,
+                    set,
+                    reset,
+                    vth,
+                    voh,
+                    vol,
+                    init_high,
+                } => {
+                    let ob = match out_bar {
+                        Some(s) => Some(sout(s)?),
+                        None => None,
+                    };
+                    controls.push(ControlBlock::SrLatch {
+                        id: id.clone(),
+                        out: sout(out)?,
+                        out_bar: ob,
+                        set: sref(set)?,
+                        reset: sref(reset)?,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                        init_high: *init_high,
+                    });
+                }
             }
         }
 
@@ -511,6 +1091,43 @@ impl Netlist {
             max_steps,
         };
 
+        let dev_index: HashMap<&str, usize> = devices
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id(), i))
+            .collect();
+        let mut probes = Vec::new();
+        for p in &ta.probes {
+            let s = p.trim();
+            if let Some(inner) = s.strip_prefix("v(").and_then(|x| x.strip_suffix(')')) {
+                if let Some(&ni) = index.get(inner.trim()) {
+                    probes.push(CompiledProbe {
+                        name: s.to_string(),
+                        target: ProbeTarget::NodeVoltage(ni),
+                    });
+                }
+            } else if let Some(inner) = s.strip_prefix("i(").and_then(|x| x.strip_suffix(')')) {
+                if let Some(&di) = dev_index.get(inner.trim()) {
+                    probes.push(CompiledProbe {
+                        name: s.to_string(),
+                        target: ProbeTarget::DeviceCurrent(di),
+                    });
+                }
+            } else if let Some(inner) = s.strip_prefix("s(").and_then(|x| x.strip_suffix(')')) {
+                if let Some(&si) = signal_index.get(inner.trim()) {
+                    probes.push(CompiledProbe {
+                        name: s.to_string(),
+                        target: ProbeTarget::SignalValue(si),
+                    });
+                }
+            } else if let Some(&si) = signal_index.get(s) {
+                probes.push(CompiledProbe {
+                    name: format!("s({s})"),
+                    target: ProbeTarget::SignalValue(si),
+                });
+            }
+        }
+
         Ok(Self {
             node_names,
             ground,
@@ -521,6 +1138,7 @@ impl Netlist {
             options,
             signals: ir.signals.clone(),
             controls,
+            probes,
         })
     }
 
@@ -530,6 +1148,36 @@ impl Netlist {
         } else {
             x[self.node_vars[node].unwrap()]
         }
+    }
+
+    /// Resolve output node: prefer "vout"/"vo"/"out", otherwise the last capacitor's non-ground terminal,
+    /// otherwise the last non-ground node.
+    pub fn output_node_index(&self) -> usize {
+        for cand in ["vout", "vo", "out"] {
+            if let Some(i) = self
+                .node_names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(cand))
+            {
+                if i != self.ground {
+                    return i;
+                }
+            }
+        }
+        for d in self.devices.iter().rev() {
+            if let Device::Capacitor { a, b, .. } = d {
+                if *a != self.ground && !self.node_names[*a].starts_with("__int_") {
+                    return *a;
+                }
+                if *b != self.ground && !self.node_names[*b].starts_with("__int_") {
+                    return *b;
+                }
+            }
+        }
+        (0..self.node_names.len())
+            .rev()
+            .find(|&i| i != self.ground && !self.node_names[i].starts_with("__int_"))
+            .unwrap_or(0)
     }
 
     pub fn signal_ref_value(&self, r: SignalRef, x: &[f64], y: &[f64]) -> f64 {
@@ -565,6 +1213,19 @@ impl Netlist {
                     } else {
                         *vol
                     };
+                }
+                ControlBlock::SrLatch {
+                    out,
+                    out_bar,
+                    voh,
+                    vol,
+                    ..
+                } => {
+                    let q = comp_high.get(bi).copied().unwrap_or(false);
+                    y[*out] = if q { *voh } else { *vol };
+                    if let Some(qb) = out_bar {
+                        y[*qb] = if q { *vol } else { *voh };
+                    }
                 }
                 _ => {}
             }
@@ -611,6 +1272,40 @@ impl Netlist {
                             }
                         }
                     }
+                    ControlBlock::Logic {
+                        op,
+                        out,
+                        ins,
+                        vth,
+                        voh,
+                        vol,
+                        ..
+                    } => {
+                        if y[*out].is_nan() {
+                            let mut ok = true;
+                            let mut bits = Vec::with_capacity(ins.len());
+                            for r in ins {
+                                let v = self.signal_ref_value(*r, x, &y);
+                                if v.is_nan() {
+                                    ok = false;
+                                    break;
+                                }
+                                bits.push(v > *vth);
+                            }
+                            if ok {
+                                let res = match op {
+                                    LogicOp::And => !bits.is_empty() && bits.iter().all(|&b| b),
+                                    LogicOp::Or => bits.iter().any(|&b| b),
+                                    LogicOp::Nand => !(bits.iter().all(|&b| b) && !bits.is_empty()),
+                                    LogicOp::Nor => !bits.iter().any(|&b| b),
+                                    LogicOp::Xor => bits.iter().filter(|&&b| b).count() % 2 == 1,
+                                    LogicOp::Not => !bits.first().copied().unwrap_or(false),
+                                };
+                                y[*out] = if res { *voh } else { *vol };
+                                changed = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -619,6 +1314,54 @@ impl Netlist {
             }
         }
         y
+    }
+
+    pub fn eval_device_current(
+        &self,
+        dev_idx: usize,
+        x: &[f64],
+        t: f64,
+        diode_on: &[bool],
+        switch_on: &[bool],
+        cap_i: &[f64],
+    ) -> f64 {
+        match &self.devices[dev_idx] {
+            Device::Resistor { a, b, g, .. } => (self.node_voltage(x, *a) - self.node_voltage(x, *b)) * g,
+            Device::Capacitor { .. } => cap_i.get(dev_idx).copied().unwrap_or(0.0),
+            Device::Inductor { branch, .. } => x[*branch],
+            Device::Vsource { branch, .. } => x[*branch],
+            Device::Isource { waveform, .. } => waveform.eval(t),
+            Device::Diode {
+                anode,
+                cathode,
+                vf,
+                ron,
+                roff,
+                ..
+            } => {
+                let v = self.node_voltage(x, *anode) - self.node_voltage(x, *cathode);
+                let mut i = v / *roff;
+                if diode_on.get(dev_idx).copied().unwrap_or(false) {
+                    i += (v - *vf) / *ron;
+                }
+                i
+            }
+            Device::PwlSwitch {
+                a, b, r_on, r_off, ..
+            } => {
+                let v = self.node_voltage(x, *a) - self.node_voltage(x, *b);
+                let r = if switch_on.get(dev_idx).copied().unwrap_or(false) {
+                    *r_on
+                } else {
+                    *r_off
+                };
+                v / r
+            }
+            Device::Vcvs { branch, .. } => x[*branch],
+            Device::Vccs { cp, cn, gain, .. } => {
+                (self.node_voltage(x, *cp) - self.node_voltage(x, *cn)) * gain
+            }
+        }
     }
 
     pub fn comparator_indices(&self) -> Vec<usize> {
@@ -639,14 +1382,21 @@ impl Netlist {
     pub fn next_clock_edge_after(&self, t: f64) -> Option<f64> {
         let mut best: Option<f64> = None;
         for d in &self.devices {
-            if let Device::PwlSwitch {
-                control: SwitchControlSpec::Clock(clock),
-                ..
-            } = d
-            {
-                if let Some(e) = clock.next_edge_after(t) {
-                    best = Some(best.map_or(e, |b| b.min(e)));
+            match d {
+                Device::PwlSwitch {
+                    control: SwitchControlSpec::Clock(clock),
+                    ..
+                } => {
+                    if let Some(e) = clock.next_edge_after(t) {
+                        best = Some(best.map_or(e, |b| b.min(e)));
+                    }
                 }
+                Device::Vsource { waveform, .. } | Device::Isource { waveform, .. } => {
+                    if let Some(e) = waveform.next_edge_after(t) {
+                        best = Some(best.map_or(e, |b| b.min(e)));
+                    }
+                }
+                _ => {}
             }
         }
         for c in &self.controls {

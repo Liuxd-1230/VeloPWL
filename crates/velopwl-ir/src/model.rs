@@ -104,6 +104,10 @@ pub enum Element {
         c: NumExpr,
         #[serde(default)]
         ic: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        esr: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        esl: Option<NumExpr>,
     },
     Inductor {
         id: String,
@@ -112,6 +116,8 @@ pub enum Element {
         l: NumExpr,
         #[serde(default)]
         ic: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dcr: Option<NumExpr>,
     },
     Vsource {
         id: String,
@@ -207,8 +213,97 @@ pub enum Element {
         ins: Vec<String>,
         weights: Vec<f64>,
     },
+    And {
+        id: String,
+        out: String,
+        ins: Vec<String>,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
+    Or {
+        id: String,
+        out: String,
+        ins: Vec<String>,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
+    Nand {
+        id: String,
+        out: String,
+        ins: Vec<String>,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
+    Nor {
+        id: String,
+        out: String,
+        ins: Vec<String>,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
+    Xor {
+        id: String,
+        out: String,
+        ins: Vec<String>,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
+    Not {
+        id: String,
+        out: String,
+        #[serde(rename = "in")]
+        input: String,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
+    SrLatch {
+        id: String,
+        out: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out_bar: Option<String>,
+        set: String,
+        reset: String,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+        #[serde(default)]
+        init_high: bool,
+    },
 }
 
+pub fn default_logic_vth() -> f64 {
+    0.5
+}
+pub fn default_logic_voh() -> f64 {
+    1.0
+}
 pub fn default_h_init() -> f64 {
     1.0e-9
 }
@@ -291,7 +386,14 @@ impl Element {
             | Element::Gain { id, .. }
             | Element::Limiter { id, .. }
             | Element::Integrator { id, .. }
-            | Element::Summer { id, .. } => id,
+            | Element::Summer { id, .. }
+            | Element::And { id, .. }
+            | Element::Or { id, .. }
+            | Element::Nand { id, .. }
+            | Element::Nor { id, .. }
+            | Element::Xor { id, .. }
+            | Element::Not { id, .. }
+            | Element::SrLatch { id, .. } => id,
         }
     }
 }

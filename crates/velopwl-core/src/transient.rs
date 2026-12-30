@@ -1,9 +1,9 @@
 //! Event-driven PWL transient solver (M1-b/M1-c).
 
 use crate::integrate::{cap_companion, cap_current, ind_branch_terms};
-use crate::metrics::{self, Metrics, Sample};
+use crate::metrics::{self, Metrics, PowerSample, Sample};
 use crate::mna::{stamp_conductance, MnaSystem};
-use crate::netlist::{ControlBlock, Device, IntegrationMethod, Netlist, SwitchControlSpec};
+use crate::netlist::{ControlBlock, Device, IntegrationMethod, Netlist, ProbeTarget, SwitchControlSpec};
 use velopwl_ir::Diagnostic;
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,8 @@ pub struct TransientResult {
     pub events: Vec<EventRecord>,
     pub diagnostics: Vec<Diagnostic>,
     pub samples: Vec<Sample>,
+    pub probe_names: Vec<String>,
+    pub probe_series: Vec<Vec<f64>>,
 }
 
 fn volt(net: &Netlist, x: &[f64], n: usize) -> f64 {
@@ -75,9 +77,12 @@ pub fn initial_state(net: &Netlist) -> State {
         }
     }
     let mut integrator_y = vec![0.0; net.controls.len()];
+    let mut comp_high = vec![false; net.controls.len()];
     for (i, c) in net.controls.iter().enumerate() {
-        if let ControlBlock::Integrator { ic, .. } = c {
-            integrator_y[i] = *ic;
+        match c {
+            ControlBlock::Integrator { ic, .. } => integrator_y[i] = *ic,
+            ControlBlock::SrLatch { init_high, .. } => comp_high[i] = *init_high,
+            _ => {}
         }
     }
     let mut st = State {
@@ -88,7 +93,7 @@ pub fn initial_state(net: &Netlist) -> State {
         cap_i: vec![0.0; net.devices.len()],
         ind_v: vec![0.0; net.devices.len()],
         integrator_y,
-        comp_high: vec![false; net.controls.len()],
+        comp_high,
     };
     initialize_control_state(net, &mut st);
     st
@@ -119,6 +124,34 @@ pub fn initialize_control_state(net: &Netlist, st: &mut State) {
 }
 
 pub fn sync_signal_switches(net: &Netlist, st: &mut State) {
+    // Update SR latches first (reset-dominant standard PWM latch), then evaluate combinational logic
+    for _ in 0..2 {
+        let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+        let mut changed = false;
+        for (bi, b) in net.controls.iter().enumerate() {
+            if let ControlBlock::SrLatch {
+                set, reset, vth, ..
+            } = b
+            {
+                let s_hi = net.signal_ref_value(*set, &st.x, &y) > *vth;
+                let r_hi = net.signal_ref_value(*reset, &st.x, &y) > *vth;
+                let next = if r_hi {
+                    false
+                } else if s_hi {
+                    true
+                } else {
+                    st.comp_high[bi]
+                };
+                if next != st.comp_high[bi] {
+                    st.comp_high[bi] = next;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
     for (i, d) in net.devices.iter().enumerate() {
         if let Device::PwlSwitch {
@@ -195,6 +228,7 @@ fn diode_value(net: &Netlist, x: &[f64], idx: usize, on: bool) -> f64 {
 
 /// Assemble and solve one fixed-mode linear step (no LCP, no mode iteration).
 pub fn solve_linear(net: &Netlist, st: &State, h: f64, method: IntegrationMethod) -> Option<Vec<f64>> {
+    let t_eval = st.t + h;
     let mut m = MnaSystem::new(net.n_x);
     for (idx, d) in net.devices.iter().enumerate() {
         match d {
@@ -228,7 +262,36 @@ pub fn solve_linear(net: &Netlist, st: &State, h: f64, method: IntegrationMethod
                 m.rhs(*branch, rhs);
             }
             Device::Vsource {
-                a, b, branch, value, ..
+                a, b, branch, waveform, ..
+            } => {
+                let value = waveform.eval(t_eval);
+                if let Some(i) = net.node_vars[*a] {
+                    m.add(i, *branch, 1.0);
+                    m.add(*branch, i, 1.0);
+                }
+                if let Some(i) = net.node_vars[*b] {
+                    m.add(i, *branch, -1.0);
+                    m.add(*branch, i, -1.0);
+                }
+                m.rhs(*branch, value);
+            }
+            Device::Isource { a, b, waveform, .. } => {
+                let value = waveform.eval(t_eval);
+                if let Some(i) = net.node_vars[*a] {
+                    m.rhs(i, -value);
+                }
+                if let Some(i) = net.node_vars[*b] {
+                    m.rhs(i, value);
+                }
+            }
+            Device::Vcvs {
+                cp,
+                cn,
+                a,
+                b,
+                gain,
+                branch,
+                ..
             } => {
                 if let Some(i) = net.node_vars[*a] {
                     m.add(i, *branch, 1.0);
@@ -238,14 +301,36 @@ pub fn solve_linear(net: &Netlist, st: &State, h: f64, method: IntegrationMethod
                     m.add(i, *branch, -1.0);
                     m.add(*branch, i, -1.0);
                 }
-                m.rhs(*branch, *value);
-            }
-            Device::Isource { a, b, value, .. } => {
-                if let Some(i) = net.node_vars[*a] {
-                    m.rhs(i, -value);
+                if let Some(i) = net.node_vars[*cp] {
+                    m.add(*branch, i, -*gain);
                 }
-                if let Some(i) = net.node_vars[*b] {
-                    m.rhs(i, *value);
+                if let Some(i) = net.node_vars[*cn] {
+                    m.add(*branch, i, *gain);
+                }
+            }
+            Device::Vccs {
+                cp,
+                cn,
+                a,
+                b,
+                gain,
+                ..
+            } => {
+                if let Some(ra) = net.node_vars[*a] {
+                    if let Some(ccp) = net.node_vars[*cp] {
+                        m.add(ra, ccp, *gain);
+                    }
+                    if let Some(ccn) = net.node_vars[*cn] {
+                        m.add(ra, ccn, -*gain);
+                    }
+                }
+                if let Some(rb) = net.node_vars[*b] {
+                    if let Some(ccp) = net.node_vars[*cp] {
+                        m.add(rb, ccp, -*gain);
+                    }
+                    if let Some(ccn) = net.node_vars[*cn] {
+                        m.add(rb, ccn, *gain);
+                    }
                 }
             }
             Device::Diode {
@@ -302,6 +387,13 @@ fn commit_step(net: &Netlist, st: &mut State, xnew: &[f64], t_new: f64, h: f64, 
     st.integrator_y = iy_new;
     st.x = xnew.to_vec();
     st.t = t_new;
+    if net
+        .controls
+        .iter()
+        .any(|c| matches!(c, ControlBlock::SrLatch { .. }))
+    {
+        sync_signal_switches(net, st);
+    }
 }
 
 /// LCP at a discrete event point: enumerate active sets over the small diode count (k<=16)
@@ -481,6 +573,101 @@ fn bracket_comp_h(
     }
 }
 
+fn record_point(
+    net: &Netlist,
+    st: &State,
+    x: &[f64],
+    t: f64,
+    vout_node: usize,
+    il_branch: Option<usize>,
+    vsrc_branch: Option<usize>,
+    samples: &mut Vec<Sample>,
+    power_samples: &mut Vec<PowerSample>,
+    probe_series: &mut [Vec<f64>],
+) {
+    let vout = volt(net, x, vout_node);
+    let il = il_branch.map(|b| x[b]).unwrap_or(0.0);
+    let iin = vsrc_branch.map(|b| x[b]).unwrap_or(0.0);
+    samples.push(Sample { t, vout, il, iin });
+
+    let mut p_in = 0.0;
+    let mut p_out = 0.0;
+    let mut p_sw = 0.0;
+    let mut p_diode = 0.0;
+    let mut p_r_other = 0.0;
+    for (idx, d) in net.devices.iter().enumerate() {
+        match d {
+            Device::Vsource { id, a, b, branch, .. } => {
+                if !id.to_ascii_uppercase().contains("REF") {
+                    let v = volt(net, x, *a) - volt(net, x, *b);
+                    p_in += -v * x[*branch];
+                }
+            }
+            Device::Resistor { id, a, b, g } => {
+                let v = volt(net, x, *a) - volt(net, x, *b);
+                let p = v * v * g;
+                let is_parasitic = id.contains("__esr") || id.contains("__dcr");
+                if !is_parasitic
+                    && ((*a == vout_node && *b == net.ground) || (*b == vout_node && *a == net.ground))
+                {
+                    p_out += p;
+                } else {
+                    p_r_other += p;
+                }
+            }
+            Device::Isource { a, b, waveform, .. } => {
+                let v = volt(net, x, *a) - volt(net, x, *b);
+                let p = v * waveform.eval(t);
+                if *a == vout_node || *b == vout_node {
+                    p_out += p;
+                } else {
+                    p_in += -p;
+                }
+            }
+            Device::PwlSwitch { a, b, .. } => {
+                let v = volt(net, x, *a) - volt(net, x, *b);
+                let i = net.eval_device_current(idx, x, t, &st.diode_on, &st.switch_on, &st.cap_i);
+                p_sw += (v * i).max(0.0);
+            }
+            Device::Diode { anode, cathode, .. } => {
+                let v = volt(net, x, *anode) - volt(net, x, *cathode);
+                let i = net.eval_device_current(idx, x, t, &st.diode_on, &st.switch_on, &st.cap_i);
+                p_diode += (v * i).max(0.0);
+            }
+            _ => {}
+        }
+    }
+    power_samples.push(PowerSample {
+        t,
+        p_in,
+        p_out,
+        p_sw,
+        p_diode,
+        p_r_other,
+    });
+
+    if !net.probes.is_empty() {
+        let sig_vals = if net.probes.iter().any(|p| matches!(p.target, ProbeTarget::SignalValue(_))) {
+            Some(net.eval_signals(x, t, &st.integrator_y, &st.comp_high))
+        } else {
+            None
+        };
+        for (pi, probe) in net.probes.iter().enumerate() {
+            let val = match probe.target {
+                ProbeTarget::NodeVoltage(n) => volt(net, x, n),
+                ProbeTarget::DeviceCurrent(di) => {
+                    net.eval_device_current(di, x, t, &st.diode_on, &st.switch_on, &st.cap_i)
+                }
+                ProbeTarget::SignalValue(si) => sig_vals
+                    .as_ref()
+                    .and_then(|v| v.get(si).copied())
+                    .unwrap_or(f64::NAN),
+            };
+            probe_series[pi].push(val);
+        }
+    }
+}
+
 pub fn run_transient_from(
     net: &Netlist,
     mut st: State,
@@ -492,34 +679,57 @@ pub fn run_transient_from(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut events: Vec<EventRecord> = Vec::new();
     let mut samples: Vec<Sample> = Vec::new();
+    let mut power_samples: Vec<PowerSample> = Vec::new();
+    let probe_names: Vec<String> = net.probes.iter().map(|p| p.name.clone()).collect();
+    let mut probe_series: Vec<Vec<f64>> = vec![Vec::new(); probe_names.len()];
 
-    let vout_node = net
-        .node_names
-        .iter()
-        .position(|n| n == "vout")
-        .unwrap_or(net.node_names.len() - 1);
+    let vout_node = net.output_node_index();
     let il_branch = net
         .devices
         .iter()
         .find_map(|d| {
-            if let Device::Inductor { branch, .. } = d {
-                Some(*branch)
+            if let Device::Inductor { id, branch, .. } = d {
+                if !id.contains("__esl") {
+                    Some(*branch)
+                } else {
+                    None
+                }
             } else {
                 None
             }
         })
-        .unwrap_or(0);
+        .or_else(|| {
+            net.devices.iter().find_map(|d| {
+                if let Device::Inductor { branch, .. } = d {
+                    Some(*branch)
+                } else {
+                    None
+                }
+            })
+        });
     let vsrc_branch = net
         .devices
         .iter()
         .find_map(|d| {
-            if let Device::Vsource { branch, .. } = d {
-                Some(*branch)
+            if let Device::Vsource { id, branch, .. } = d {
+                if !id.to_ascii_uppercase().contains("REF") {
+                    Some(*branch)
+                } else {
+                    None
+                }
             } else {
                 None
             }
         })
-        .unwrap_or(0);
+        .or_else(|| {
+            net.devices.iter().find_map(|d| {
+                if let Device::Vsource { branch, .. } = d {
+                    Some(*branch)
+                } else {
+                    None
+                }
+            })
+        });
     let d = net.diode_indices();
 
     let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
@@ -528,13 +738,33 @@ pub fn run_transient_from(
             st.diode_on[i] = m[j];
         }
     }
+    // Fill only unassigned (0.0) algebraic node voltages (e.g. internal __int_* parasitic nodes
+    // or nodes behind series ESR/DCR resistors) while keeping explicitly initialized capacitor IC
+    // nodes exact to machine precision.
+    let mut x0_consistent = st.x.clone();
+    let has_unassigned_node = (0..net.n_v).any(|i| x0_consistent[i] == 0.0);
+    if has_unassigned_node && st.x.iter().any(|&v| v.abs() > 1e-12) {
+        if let Some(xc) = solve_linear(net, &st, opt.h_min, IntegrationMethod::BackwardEuler) {
+            for i in 0..net.n_v {
+                if x0_consistent[i] == 0.0 {
+                    x0_consistent[i] = xc[i];
+                }
+            }
+        }
+    }
     if record_samples {
-        samples.push(Sample {
-            t: st.t,
-            vout: volt(net, &st.x, vout_node),
-            il: st.x[il_branch],
-            iin: st.x[vsrc_branch],
-        });
+        record_point(
+            net,
+            &st,
+            &x0_consistent,
+            st.t,
+            vout_node,
+            il_branch,
+            vsrc_branch,
+            &mut samples,
+            &mut power_samples,
+            &mut probe_series,
+        );
     }
 
     let mut method = IntegrationMethod::BackwardEuler;
@@ -554,6 +784,8 @@ pub fn run_transient_from(
                     events,
                     diagnostics,
                     samples,
+                    probe_names,
+                    probe_series,
                 },
                 st,
             );
@@ -652,6 +884,21 @@ pub fn run_transient_from(
                 } else {
                     stats.tr_steps += 1;
                 }
+                // Record tau- point BEFORE toggling comparator/switch/diode modes!
+                if record_samples {
+                    record_point(
+                        net,
+                        &st,
+                        &st.x,
+                        st.t,
+                        vout_node,
+                        il_branch,
+                        vsrc_branch,
+                        &mut samples,
+                        &mut power_samples,
+                        &mut probe_series,
+                    );
+                }
                 st.comp_high[bi] = new_high;
                 sync_signal_switches(net, &mut st);
                 let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
@@ -677,19 +924,19 @@ pub fn run_transient_from(
                 method = IntegrationMethod::BackwardEuler;
                 h = h_restart;
                 if record_samples {
-                    samples.push(Sample {
-                        t: st.t,
-                        vout: volt(net, &st.x, vout_node),
-                        il: st.x[il_branch],
-                        iin: st.x[vsrc_branch],
-                    });
                     if let Some(xp) = solve_linear(net, &st, opt.h_min, IntegrationMethod::BackwardEuler) {
-                        samples.push(Sample {
-                            t: tau,
-                            vout: volt(net, &xp, vout_node),
-                            il: xp[il_branch],
-                            iin: xp[vsrc_branch],
-                        });
+                        record_point(
+                            net,
+                            &st,
+                            &xp,
+                            tau,
+                            vout_node,
+                            il_branch,
+                            vsrc_branch,
+                            &mut samples,
+                            &mut power_samples,
+                            &mut probe_series,
+                        );
                     }
                 }
                 continue;
@@ -705,6 +952,21 @@ pub fn run_transient_from(
                 stats.be_steps += 1;
             } else {
                 stats.tr_steps += 1;
+            }
+            // Record tau- point BEFORE toggling diode mode!
+            if record_samples {
+                record_point(
+                    net,
+                    &st,
+                    &st.x,
+                    st.t,
+                    vout_node,
+                    il_branch,
+                    vsrc_branch,
+                    &mut samples,
+                    &mut power_samples,
+                    &mut probe_series,
+                );
             }
 
             let h_restart = (opt.h_max / 4.0).clamp(opt.h_min, opt.h_max);
@@ -732,14 +994,6 @@ pub fn run_transient_from(
             stats.events += 1;
             method = IntegrationMethod::BackwardEuler;
             h = h_restart;
-            if record_samples {
-                samples.push(Sample {
-                    t: st.t,
-                    vout: volt(net, &st.x, vout_node),
-                    il: st.x[il_branch],
-                    iin: st.x[vsrc_branch],
-                });
-            }
             continue;
         }
 
@@ -755,12 +1009,18 @@ pub fn run_transient_from(
             stats.tr_steps += 1;
         }
         if record_samples {
-            samples.push(Sample {
-                t: st.t,
-                vout: volt(net, &st.x, vout_node),
-                il: st.x[il_branch],
-                iin: st.x[vsrc_branch],
-            });
+            record_point(
+                net,
+                &st,
+                &st.x,
+                st.t,
+                vout_node,
+                il_branch,
+                vsrc_branch,
+                &mut samples,
+                &mut power_samples,
+                &mut probe_series,
+            );
         }
 
         if reaches_edge {
@@ -799,12 +1059,18 @@ pub fn run_transient_from(
             h = h_restart;
             if record_samples {
                 if let Some(xp) = solve_linear(net, &st, opt.h_min, IntegrationMethod::BackwardEuler) {
-                    samples.push(Sample {
-                        t: te,
-                        vout: volt(net, &xp, vout_node),
-                        il: xp[il_branch],
-                        iin: xp[vsrc_branch],
-                    });
+                    record_point(
+                        net,
+                        &st,
+                        &xp,
+                        te,
+                        vout_node,
+                        il_branch,
+                        vsrc_branch,
+                        &mut samples,
+                        &mut power_samples,
+                        &mut probe_series,
+                    );
                 }
             }
         } else {
@@ -818,7 +1084,7 @@ pub fn run_transient_from(
     }
 
     let period = net.switching_period();
-    let mets = metrics::compute(&samples, period, opt.metrics_window_cycles);
+    let mets = metrics::compute_with_power(&samples, &power_samples, period, opt.metrics_window_cycles);
     (
         TransientResult {
             converged: diagnostics.is_empty(),
@@ -827,6 +1093,8 @@ pub fn run_transient_from(
             events,
             diagnostics,
             samples,
+            probe_names,
+            probe_series,
         },
         st,
     )

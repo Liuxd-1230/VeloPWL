@@ -21,8 +21,9 @@ AI-native piecewise-linear power-electronics simulator (clean-room).
 | m3a — MCP stdio server + headless CLI | PASS |
 | m3b — closed-loop voltage-mode PWM + importer + import_model | PASS |
 | m4 — axum REST/WS + web EDA workbench | PASS |
+| m5 — generic probes, Pulse/PWL/Sin/Vcvs/Vccs, efficiency & loss breakdown, closed-loop T(s), Boost RHPZ & load-step | PASS |
 
-All gates: `cargo xtask gate m0` ... `cargo xtask gate m4`.
+All gates: `cargo xtask gate m0` ... `cargo xtask gate m5`.
 
 ## MCP configuration (mcpServers)
 

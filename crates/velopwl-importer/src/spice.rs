@@ -197,10 +197,23 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
             }),
             'C' if tk.len() >= 3 => {
                 let mut ic = 0.0;
+                let mut esr: Option<NumExpr> = None;
+                let mut esl: Option<NumExpr> = None;
                 for t in &tk[3..] {
-                    if t.to_ascii_lowercase().starts_with("ic=") {
+                    let tl = t.to_ascii_lowercase();
+                    if tl.starts_with("ic=") {
                         if let Some(v) = parse_si(&t[3..]) {
                             ic = v;
+                        }
+                    } else if tl.starts_with("esr=") || tl.starts_with("rser=") {
+                        let rhs = t.split_once('=').map(|x| x.1).unwrap_or("");
+                        if let Some(v) = pval(rhs, &params) {
+                            esr = Some(NumExpr::Number(v));
+                        }
+                    } else if tl.starts_with("esl=") || tl.starts_with("lser=") {
+                        let rhs = t.split_once('=').map(|x| x.1).unwrap_or("");
+                        if let Some(v) = pval(rhs, &params) {
+                            esl = Some(NumExpr::Number(v));
                         }
                     }
                 }
@@ -210,14 +223,23 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
                     n: tk[1].into(),
                     c: num(tk[2], &params),
                     ic,
+                    esr,
+                    esl,
                 });
             }
             'L' if tk.len() >= 3 => {
                 let mut ic = 0.0;
+                let mut dcr: Option<NumExpr> = None;
                 for t in &tk[3..] {
-                    if t.to_ascii_lowercase().starts_with("ic=") {
+                    let tl = t.to_ascii_lowercase();
+                    if tl.starts_with("ic=") {
                         if let Some(v) = parse_si(&t[3..]) {
                             ic = v;
+                        }
+                    } else if tl.starts_with("dcr=") || tl.starts_with("rser=") {
+                        let rhs = t.split_once('=').map(|x| x.1).unwrap_or("");
+                        if let Some(v) = pval(rhs, &params) {
+                            dcr = Some(NumExpr::Number(v));
                         }
                     }
                 }
@@ -227,6 +249,7 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
                     n: tk[1].into(),
                     l: num(tk[2], &params),
                     ic,
+                    dcr,
                 });
             }
             'V' | 'I' if tk.len() >= 3 => {

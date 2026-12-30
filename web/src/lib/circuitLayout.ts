@@ -1,19 +1,47 @@
 import type { Edge, Node } from "@xyflow/react";
 import { MarkerType } from "@xyflow/react";
 import type { CircuitElement, CircuitIR, ProbeChannel, SimMetrics } from "../types";
+import { isShuntToGround, LOGIC_KINDS } from "./circuitEdit";
 import { effectiveParams, formatSI, resolveNumExpr } from "./format";
 
 export interface CircuitNodeData extends Record<string, unknown> {
   element: CircuitElement;
+  groundName: string;
   primaryValue: string;
   secondaryInfo: string;
   isControl: boolean;
+  isLogic: boolean;
   isGrounded: boolean;
+  isVerticalGnd: boolean;
   hasOverride: boolean;
+  cleanSchematic: boolean;
+  showProbeBadges: boolean;
+  showAcMarkers: boolean;
+  acInjectLabel?: string;
+  bodeProbeLabel?: string;
   probeText?: string;
   probeChannel?: ProbeChannel;
-  probeActive?: boolean;
+  isProbed: boolean;
   toolMode: "select" | "probe";
+}
+
+export interface JunctionNodeData extends Record<string, unknown> {
+  netName: string;
+  isBode: boolean;
+  isProbed: boolean;
+}
+
+export type AnySchematicNode = Node<CircuitNodeData | JunctionNodeData>;
+
+export interface AcVisualSpec {
+  mode: string; // gvd | gvr | loop_gain
+  sourceId: string;
+  outputNode: string;
+}
+
+export interface CircuitEdgeData extends Record<string, unknown> {
+  edgeKind: "net" | "signal";
+  netName: string;
 }
 
 const CONTROL_KINDS = new Set([
@@ -23,6 +51,13 @@ const CONTROL_KINDS = new Set([
   "limiter",
   "integrator",
   "summer",
+  "and",
+  "or",
+  "nand",
+  "nor",
+  "xor",
+  "not",
+  "sr_latch",
 ]);
 
 export function isControlElement(el: CircuitElement): boolean {
@@ -35,11 +70,13 @@ export function getElementPins(el: CircuitElement, ground: string): {
   elecNodes: string[];
   signalInputs: string[];
   signalOutput: string | null;
+  signalOutputs: string[];
   isGrounded: boolean;
 } {
   const elecNodes: string[] = [];
   const signalInputs: string[] = [];
   let signalOutput: string | null = null;
+  const signalOutputs: string[] = [];
 
   const pushNode = (n?: string) => {
     if (typeof n === "string" && n.length > 0) elecNodes.push(n);
@@ -75,27 +112,54 @@ export function getElementPins(el: CircuitElement, ground: string): {
     case "comparator":
       if (el.inp) signalInputs.push(el.inp);
       if (el.inn) signalInputs.push(el.inn);
-      if (el.out) signalOutput = el.out;
+      if (el.out) {
+        signalOutput = el.out;
+        signalOutputs.push(el.out);
+      }
       break;
     case "sawtooth":
-      if (el.out) signalOutput = el.out;
+      if (el.out) {
+        signalOutput = el.out;
+        signalOutputs.push(el.out);
+      }
       break;
     case "gain":
     case "limiter":
     case "integrator":
+    case "not":
       if (el.in) signalInputs.push(el.in);
-      if (el.out) signalOutput = el.out;
+      if (el.out) {
+        signalOutput = el.out;
+        signalOutputs.push(el.out);
+      }
       break;
     case "summer":
+    case "and":
+    case "or":
+    case "nand":
+    case "nor":
+    case "xor":
       if (Array.isArray(el.ins)) {
         for (const s of el.ins) signalInputs.push(s);
       }
-      if (el.out) signalOutput = el.out;
+      if (el.out) {
+        signalOutput = el.out;
+        signalOutputs.push(el.out);
+      }
+      break;
+    case "sr_latch":
+      if (el.set) signalInputs.push(el.set);
+      if (el.reset) signalInputs.push(el.reset);
+      if (el.out) {
+        signalOutput = el.out;
+        signalOutputs.push(el.out);
+      }
+      if (el.out_bar) signalOutputs.push(el.out_bar);
       break;
   }
 
   const isGrounded = elecNodes.includes(ground);
-  return { elecNodes, signalInputs, signalOutput, isGrounded };
+  return { elecNodes, signalInputs, signalOutput, signalOutputs, isGrounded };
 }
 
 export function getElementReferencedParams(el: CircuitElement): string[] {
@@ -120,47 +184,55 @@ export function describeElement(
   switch (el.kind) {
     case "resistor":
       return { primary: formatSI(r(el.r), "Ω"), secondary: `${el.p} → ${el.n}` };
-    case "capacitor":
-      return { primary: formatSI(r(el.c), "F"), secondary: `${el.p} → ${el.n}` };
-    case "inductor":
-      return { primary: formatSI(r(el.l), "H"), secondary: `${el.p} → ${el.n}` };
+    case "capacitor": {
+      const esr = r(el.esr);
+      const esl = r(el.esl);
+      const tags: string[] = [];
+      if (esr !== null && esr > 0) tags.push(`ESR ${formatSI(esr, "Ω", 2)}`);
+      if (esl !== null && esl > 0) tags.push(`ESL ${formatSI(esl, "H", 2)}`);
+      return {
+        primary: formatSI(r(el.c), "F"),
+        secondary: tags.length > 0 ? tags.join(" · ") : `${el.p} → ${el.n}`,
+      };
+    }
+    case "inductor": {
+      const dcr = r(el.dcr);
+      return {
+        primary: formatSI(r(el.l), "H"),
+        secondary: dcr !== null && dcr > 0 ? `DCR ${formatSI(dcr, "Ω", 2)}` : `${el.p} → ${el.n}`,
+      };
+    }
     case "vsource": {
       const wf = el.waveform ?? {};
       if (wf.type === "dc") {
-        return { primary: `${formatSI(r(wf.value), "V")} DC`, secondary: `${el.p} / ${el.n}` };
+        return { primary: `${formatSI(r(wf.value), "V")}`, secondary: `${el.p} / ${el.n}` };
       }
       return { primary: String(wf.type ?? "src").toUpperCase(), secondary: `${el.p} / ${el.n}` };
     }
     case "isource": {
       const wf = el.waveform ?? {};
       if (wf.type === "dc") {
-        return { primary: `${formatSI(r(wf.value), "A")} DC`, secondary: `${el.p} → ${el.n}` };
+        return { primary: `${formatSI(r(wf.value), "A")}`, secondary: `${el.p} → ${el.n}` };
       }
-      return { primary: "ISRC", secondary: `${el.p} → ${el.n}` };
+      if (wf.type === "pulse") {
+        return { primary: `${wf.v1 ?? 0}→${wf.v2 ?? 0} A`, secondary: `${el.p} → ${el.n}` };
+      }
+      return { primary: String(wf.type ?? "isrc").toUpperCase(), secondary: `${el.p} → ${el.n}` };
     }
-    case "diode": {
-      const vf = r(el.vf);
-      const ron = r(el.ron);
-      return {
-        primary: `Vf ${formatSI(vf, "V")}`,
-        secondary: `Ron ${formatSI(ron, "Ω")}`,
-      };
-    }
+    case "vcvs":
+    case "vccs":
+      return { primary: `G=${formatSI(r(el.gain), "")}`, secondary: `${el.cp}/${el.cn}→${el.p}/${el.n}` };
+    case "diode":
+      return { primary: `Vf ${formatSI(r(el.vf), "V")}`, secondary: `Ron ${formatSI(r(el.ron), "Ω")}` };
     case "pwl_switch": {
       const ron = r(el.on?.r);
       if (el.control?.type === "clock") {
         const f = r(el.control.freq);
         const d = r(el.control.duty);
-        const dPct = d !== null ? `${(d * 100).toFixed(1)}%` : "—";
-        return {
-          primary: `${formatSI(f, "Hz")} · D ${dPct}`,
-          secondary: `Ron ${formatSI(ron, "Ω")}`,
-        };
+        const dPct = d !== null ? `${(d * 100).toFixed(0)}%` : "—";
+        return { primary: `${formatSI(f, "Hz")} · ${dPct}`, secondary: `Ron ${formatSI(ron, "Ω")}` };
       }
-      return {
-        primary: `sig:${el.control?.signal ?? "?"}`,
-        secondary: `Ron ${formatSI(ron, "Ω")}`,
-      };
+      return { primary: `G:${el.control?.signal ?? "?"}`, secondary: `Ron ${formatSI(ron, "Ω")}` };
     }
     case "summer": {
       const ins: string[] = el.ins ?? [];
@@ -171,24 +243,25 @@ export function describeElement(
       return { primary: expr || "Σ", secondary: `→ ${el.out}` };
     }
     case "gain":
-      return { primary: `K = ${formatSI(r(el.k), "")}`, secondary: `${el.in} → ${el.out}` };
+      return { primary: `K=${formatSI(r(el.k), "")}`, secondary: `${el.in} → ${el.out}` };
     case "integrator":
-      return { primary: `Ki = ${formatSI(r(el.k), "")}`, secondary: `${el.in} → ${el.out}` };
+      return { primary: `Ki=${formatSI(r(el.k), "")}`, secondary: `${el.in} → ${el.out}` };
     case "limiter":
-      return {
-        primary: `[${formatSI(r(el.lo), "")}, ${formatSI(r(el.hi), "")}]`,
-        secondary: `${el.in} → ${el.out}`,
-      };
+      return { primary: `[${formatSI(r(el.lo), "")}, ${formatSI(r(el.hi), "")}]`, secondary: `${el.in} → ${el.out}` };
     case "sawtooth":
-      return {
-        primary: `${formatSI(r(el.freq), "Hz")} · ${formatSI(r(el.amp), "V")}`,
-        secondary: `→ ${el.out}`,
-      };
+      return { primary: `${formatSI(r(el.freq), "Hz")}`, secondary: `→ ${el.out}` };
     case "comparator":
-      return {
-        primary: `${el.inp} > ${el.inn}`,
-        secondary: `→ ${el.out}`,
-      };
+      return { primary: `${el.inp} > ${el.inn}`, secondary: `→ ${el.out}` };
+    case "and":
+    case "or":
+    case "nand":
+    case "nor":
+    case "xor":
+      return { primary: el.kind.toUpperCase(), secondary: `${(el.ins ?? []).join(",")} → ${el.out}` };
+    case "not":
+      return { primary: "NOT", secondary: `¬${el.in} → ${el.out}` };
+    case "sr_latch":
+      return { primary: "SR-FF", secondary: `S:${el.set} R:${el.reset} → ${el.out}` };
     default:
       return { primary: el.kind, secondary: "" };
   }
@@ -196,49 +269,44 @@ export function describeElement(
 
 function getProbeMeta(
   el: CircuitElement,
-  metrics: SimMetrics | null | undefined,
-  activeChannels: Set<ProbeChannel>
-): { probeText?: string; probeChannel?: ProbeChannel; probeActive?: boolean } {
+  metrics: SimMetrics | null | undefined
+): { probeText?: string; probeChannel?: ProbeChannel } {
   if (el.kind === "inductor") {
     return {
       probeChannel: "il",
-      probeActive: activeChannels.has("il"),
-      probeText: metrics
-        ? `IL ${metrics.il_valley.toFixed(2)}~${metrics.il_peak.toFixed(2)} A`
-        : undefined,
+      probeText: metrics ? `IL ${metrics.il_valley.toFixed(2)}~${metrics.il_peak.toFixed(2)}A` : undefined,
     };
   }
-  if (
-    (el.kind === "capacitor" || el.kind === "resistor") &&
-    (el.p === "vout" || el.n === "vout")
-  ) {
+  if (el.kind === "capacitor" && (el.p === "vout" || el.n === "vout")) {
     return {
       probeChannel: "vout",
-      probeActive: activeChannels.has("vout"),
-      probeText:
-        metrics && el.kind === "capacitor"
-          ? `Vout ${metrics.vout_avg.toFixed(3)} V`
-          : undefined,
-    };
-  }
-  if (el.kind === "vsource" && !el.id.toUpperCase().includes("REF")) {
-    return {
-      probeChannel: "iin",
-      probeActive: activeChannels.has("iin"),
+      probeText: metrics ? `Vout ${metrics.vout_avg.toFixed(3)}V` : undefined,
     };
   }
   return {};
 }
 
+// Exact pixel constants matching CircuitNode.tsx so wires are mathematically 0px-skew straight!
+const RAIL_Y = 86;
+const HORIZ_CENTER_OFFSET = 42; // 4px pad + 18px label + 2px gap + 18px SVG center
+const VERT_CENTER_X = 22;
+const VERT_DROP_Y = RAIL_Y + 34;
+const CTRL_Y = 264;
+
 export function buildCircuitGraph(
   circuit: CircuitIR | null,
   overrides: Record<string, number>,
   selectedId: string | null,
+  selectedEdgeId: string | null,
   toolMode: "select" | "probe",
-  activeChannels: Set<ProbeChannel>,
+  probedExprs: Set<string>,
   metrics: SimMetrics | null | undefined,
+  cleanSchematic: boolean,
+  showProbeBadges: boolean,
+  showAcMarkers: boolean,
+  acVisual: AcVisualSpec | null,
   customPositions?: Record<string, { x: number; y: number }>
-): { nodes: Node<CircuitNodeData>[]; edges: Edge[] } {
+): { nodes: AnySchematicNode[]; edges: Edge<CircuitEdgeData>[] } {
   if (!circuit) return { nodes: [], edges: [] };
 
   const params = effectiveParams(circuit, overrides);
@@ -251,59 +319,90 @@ export function buildCircuitGraph(
     else powerEls.push(el);
   }
 
-  // Assign semantic positions for power stage
   const positions = new Map<string, { x: number; y: number }>();
+  const isBoostLike = powerEls.some(
+    (e) => e.kind === "pwl_switch" && (e.p === gnd || e.n === gnd)
+  );
 
-  const colBuckets: Record<number, CircuitElement[]> = {
-    0: [], // sources
-    1: [], // switches
-    2: [], // diodes / shunt mid
-    3: [], // inductors / series
-    4: [], // output caps / loads
-  };
+  // Classify power elements into clean left-to-right textbook rail stations:
+  // x=90: input shunt (V1)
+  // x=165: first series element (Buck S1 / Boost L1 / R1)
+  // x=315: switch-node shunt (Buck D1 / Boost S1)
+  // x=390: second series element (Buck L1 / Boost D1)
+  // x=555, 690, 825: output shunt branch columns (C1, R1, ILOAD...)
+  const inputShunts: CircuitElement[] = [];
+  const seriesStage1: CircuitElement[] = [];
+  const midShunts: CircuitElement[] = [];
+  const seriesStage2: CircuitElement[] = [];
+  const outShunts: CircuitElement[] = [];
+  const otherPower: CircuitElement[] = [];
 
   for (const el of powerEls) {
+    const shunt = isShuntToGround(el, gnd);
     const pins = getElementPins(el, gnd);
     const nonGnd = pins.elecNodes.filter((n) => n !== gnd);
-    if (el.kind === "vsource" || el.kind === "isource") {
-      colBuckets[0].push(el);
-    } else if (el.kind === "pwl_switch") {
-      colBuckets[1].push(el);
-    } else if (el.kind === "diode") {
-      colBuckets[2].push(el);
-    } else if (el.kind === "inductor") {
-      colBuckets[3].push(el);
-    } else if (nonGnd.includes("vout") || el.kind === "capacitor" || el.kind === "resistor") {
-      colBuckets[4].push(el);
+    const touchesVout = nonGnd.includes("vout");
+    const touchesVin = nonGnd.includes("vin");
+    const touchesSw = nonGnd.includes("sw");
+
+    if (shunt) {
+      if (el.kind === "vsource" || touchesVin) inputShunts.push(el);
+      else if (touchesSw && !touchesVout) midShunts.push(el);
+      else if (touchesVout || el.kind === "capacitor" || el.kind === "resistor" || el.kind === "isource") outShunts.push(el);
+      else midShunts.push(el);
     } else {
-      colBuckets[3].push(el);
+      if (isBoostLike) {
+        if (el.kind === "inductor") seriesStage1.push(el);
+        else if (el.kind === "diode") seriesStage2.push(el);
+        else otherPower.push(el);
+      } else {
+        if (el.kind === "pwl_switch" || (touchesVin && !touchesVout)) seriesStage1.push(el);
+        else if (el.kind === "inductor" || touchesVout) seriesStage2.push(el);
+        else otherPower.push(el);
+      }
     }
   }
 
-  // Lay out classic Buck-like power flow horizontally, with shunt devices below
-  const colX = [40, 260, 260, 480, 700];
-  for (const [colStr, list] of Object.entries(colBuckets)) {
-    const col = Number(colStr);
-    list.forEach((el, idx) => {
-      if (col === 2) {
-        // Freewheeling diode directly beneath the switch / sw node
-        positions.set(el.id, { x: colX[2] + 95, y: 175 + idx * 115 });
-      } else if (col === 4) {
-        // Parallel output elements spaced side-by-side or vertically
-        positions.set(el.id, { x: colX[4] + idx * 195, y: 60 + (idx % 2) * 90 });
-      } else {
-        positions.set(el.id, { x: colX[col], y: 50 + idx * 125 });
-      }
-    });
-  }
+  // Sort output shunts cleanly: Capacitor -> Resistor -> Current Source
+  const outOrder = (el: CircuitElement) =>
+    el.kind === "capacitor" ? 0 : el.kind === "resistor" ? 1 : el.kind === "isource" ? 2 : 3;
+  outShunts.sort((a, b) => outOrder(a) - outOrder(b));
 
-  // Topological sort for control stage based on signal dependencies
-  const producerOf = new Map<string, string>();
+  // Position power stage elements with mathematically aligned rail Y & shunt X
+  inputShunts.forEach((el, i) => {
+    const cx = 84 + i * 110;
+    positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+  });
+  seriesStage1.forEach((el, i) => {
+    positions.set(el.id, { x: 170, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
+  });
+  midShunts.forEach((el, i) => {
+    const cx = 335 + i * 110;
+    positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+  });
+  seriesStage2.forEach((el, i) => {
+    const xPos = midShunts.length > 0 ? 415 : 325;
+    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
+  });
+  const outStartX = midShunts.length > 0 ? 585 : seriesStage2.length > 0 ? 495 : 350;
+  outShunts.forEach((el, i) => {
+    const cx = outStartX + i * 145;
+    positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+  });
+  otherPower.forEach((el, i) => {
+    positions.set(el.id, { x: outStartX + (outShunts.length + i) * 145, y: RAIL_Y - HORIZ_CENTER_OFFSET });
+  });
+
+  // Control & Digital Logic DAG layout below power stage
+  const producerOf = new Map<string, { id: string; handle: string }>();
   for (const el of circuit.elements) {
     const pins = getElementPins(el, gnd);
-    if (pins.signalOutput) producerOf.set(pins.signalOutput, el.id);
+    if (pins.signalOutput) producerOf.set(pins.signalOutput, { id: el.id, handle: "pin:out" });
+    if (el.kind === "sr_latch" && el.out_bar) {
+      producerOf.set(el.out_bar, { id: el.id, handle: "pin:out_bar" });
+    }
     if (el.kind === "vsource" && el.p && el.p !== gnd) {
-      producerOf.set(el.p, el.id);
+      producerOf.set(el.p, { id: el.id, handle: "pin:p" });
     }
   }
 
@@ -319,15 +418,14 @@ export function buildCircuitGraph(
     let maxD = 0;
     for (const s of pins.signalInputs) {
       const prod = producerOf.get(s);
-      if (prod && ctrlIds.has(prod) && prod !== id) {
-        maxD = Math.max(maxD, computeDepth(prod, stack) + 1);
+      if (prod && ctrlIds.has(prod.id) && prod.id !== id) {
+        maxD = Math.max(maxD, computeDepth(prod.id, stack) + 1);
       }
     }
     stack.delete(id);
     depth.set(id, maxD);
     return maxD;
   };
-
   for (const el of ctrlEls) computeDepth(el.id);
 
   const depthRows = new Map<number, CircuitElement[]>();
@@ -337,20 +435,65 @@ export function buildCircuitGraph(
     depthRows.get(d)!.push(el);
   }
 
-  const baseCtrlY = 320;
   for (const [d, list] of depthRows.entries()) {
     list.forEach((el, idx) => {
-      positions.set(el.id, { x: 40 + d * 210, y: baseCtrlY + idx * 115 });
+      const shunt = isShuntToGround(el, gnd);
+      if (shunt) {
+        const cx = 84 + d * 160;
+        positions.set(el.id, { x: cx - VERT_CENTER_X, y: CTRL_Y + 24 + idx * 126 });
+      } else {
+        positions.set(el.id, { x: 64 + d * 155, y: CTRL_Y - HORIZ_CENTER_OFFSET + idx * 126 });
+      }
     });
   }
 
-  const nodes: Node<CircuitNodeData>[] = circuit.elements.map((el) => {
+  // Build Circuit Nodes
+  const nodes: AnySchematicNode[] = circuit.elements.map((el) => {
     const pins = getElementPins(el, gnd);
     const desc = describeElement(el, params, overrides);
     const refParams = getElementReferencedParams(el);
     const hasOverride = refParams.some((p) => p in overrides);
-    const probeMeta = getProbeMeta(el, metrics, activeChannels);
+    const probeMeta = getProbeMeta(el, metrics);
     const pos = customPositions?.[el.id] ?? positions.get(el.id) ?? { x: 60, y: 60 };
+    const isVerticalGnd = isShuntToGround(el, gnd);
+    const isProbed =
+      probedExprs.has(`i(${el.id})`) ||
+      pins.signalOutputs.some((s) => probedExprs.has(`s(${s})`));
+
+    let acInjectLabel: string | undefined;
+    let bodeProbeLabel: string | undefined;
+    if (acVisual) {
+      if (acVisual.mode === "gvd" && el.kind === "pwl_switch") {
+        acInjectLabel = "~AC Duty 注入";
+      } else if (acVisual.mode === "gvr" && el.id === acVisual.sourceId) {
+        acInjectLabel = `~AC ${el.id}`;
+      } else if (
+        acVisual.mode === "loop_gain" &&
+        (el.id === acVisual.sourceId ||
+          (el.kind === "summer" && Array.isArray(el.ins) && el.ins.includes(acVisual.outputNode)))
+      ) {
+        acInjectLabel = el.kind === "summer" ? "~AC 环路注入" : `~AC ${el.id}`;
+      }
+
+      if (
+        (el.kind === "capacitor" || el.kind === "resistor") &&
+        (el.p === acVisual.outputNode || el.n === acVisual.outputNode)
+      ) {
+        const capAtOut = circuit.elements.find(
+          (x) => x.kind === "capacitor" && (x.p === acVisual.outputNode || x.n === acVisual.outputNode)
+        );
+        const targetId =
+          capAtOut?.id ??
+          circuit.elements.find(
+            (x) =>
+              (x.kind === "resistor" || x.kind === "inductor") &&
+              (x.p === acVisual.outputNode || x.n === acVisual.outputNode)
+          )?.id;
+        if (el.id === targetId) {
+          bodeProbeLabel = `BODE v(${acVisual.outputNode})`;
+        }
+      }
+    }
 
     return {
       id: el.id,
@@ -359,127 +502,298 @@ export function buildCircuitGraph(
       selected: selectedId === el.id,
       data: {
         element: el,
+        groundName: gnd,
         primaryValue: desc.primary,
         secondaryInfo: desc.secondary,
         isControl: isControlElement(el),
+        isLogic: LOGIC_KINDS.has(el.kind),
         isGrounded: pins.isGrounded,
+        isVerticalGnd,
         hasOverride,
+        cleanSchematic,
+        showProbeBadges,
+        showAcMarkers,
+        acInjectLabel,
+        bodeProbeLabel,
         toolMode,
+        isProbed,
         ...probeMeta,
       },
     };
   });
 
-  // Build real electrical net edges + control signal edges
-  const edges: Edge[] = [];
+  // Helper to get current placed position of an element
+  const posOf = (id: string) => customPositions?.[id] ?? positions.get(id) ?? { x: 60, y: 60 };
+
+  const edges: Edge<CircuitEdgeData>[] = [];
   const edgeKeys = new Set<string>();
-  const addEdge = (edge: Edge) => {
-    const k = `${edge.source}->${edge.target}:${edge.label ?? ""}`;
+  const addEdge = (edge: Edge<CircuitEdgeData>) => {
+    const k = `${edge.source}:${edge.sourceHandle ?? ""}->${edge.target}:${edge.targetHandle ?? ""}:${edge.data?.netName ?? ""}`;
     if (edgeKeys.has(k)) return;
     edgeKeys.add(k);
     edges.push(edge);
   };
 
-  // 1) Electrical nets (exclude ground to avoid visual clutter; grounded pins show GND badge)
-  const netMembers = new Map<string, CircuitElement[]>();
+  // Group electrical elements by non-ground net
+  const netMembers = new Map<string, Array<{ el: CircuitElement; pin: string; isVert: boolean }>>();
   for (const el of circuit.elements) {
-    const pins = getElementPins(el, gnd);
-    for (const n of pins.elecNodes) {
-      if (n === gnd) continue;
-      if (!netMembers.has(n)) netMembers.set(n, []);
-      if (!netMembers.get(n)!.some((x) => x.id === el.id)) {
-        netMembers.get(n)!.push(el);
+    const isVert = isShuntToGround(el, gnd);
+    const pairs: Array<[string, string | undefined]> =
+      el.kind === "diode"
+        ? [
+            ["anode", el.anode],
+            ["cathode", el.cathode],
+          ]
+        : el.kind === "vcvs" || el.kind === "vccs"
+          ? [
+              ["cp", el.cp],
+              ["cn", el.cn],
+              ["p", el.p],
+              ["n", el.n],
+            ]
+          : [
+              ["p", el.p],
+              ["n", el.n],
+            ];
+    for (const [pin, netName] of pairs) {
+      if (!netName || netName === gnd) continue;
+      if (!netMembers.has(netName)) netMembers.set(netName, []);
+      if (!netMembers.get(netName)!.some((x) => x.el.id === el.id && x.pin === pin)) {
+        netMembers.get(netName)!.push({ el, pin, isVert });
       }
     }
   }
 
-  const roleRank = (el: CircuitElement) => {
-    switch (el.kind) {
-      case "vsource":
-      case "isource":
-        return 0;
-      case "pwl_switch":
-        return 1;
-      case "diode":
-        return 2;
-      case "inductor":
-        return 3;
-      case "capacitor":
-        return 4;
-      case "resistor":
-        return 5;
-      default:
-        return 6;
-    }
+  // Track primary junction node per net so control feedback wires tap cleanly off the rail dot!
+  const netTapNode = new Map<string, { id: string; handle: string }>();
+
+  const makeNetEdgeStyle = (netName: string, isSelected: boolean) => {
+    const isNetProbed = probedExprs.has(`v(${netName})`);
+    const isBodeNode = showAcMarkers && acVisual?.outputNode === netName;
+    const stroke = isSelected
+      ? "var(--accent)"
+      : isBodeNode
+        ? "var(--ch3)"
+        : isNetProbed
+          ? "var(--ch1)"
+          : "var(--wire)";
+    return {
+      isNetProbed,
+      isBodeNode,
+      stroke,
+      strokeWidth: isSelected ? 3.4 : isBodeNode || isNetProbed ? 2.5 : 1.8,
+    };
   };
 
   for (const [netName, members] of netMembers.entries()) {
     if (members.length < 2) continue;
-    const sorted = [...members].sort((a, b) => roleRank(a) - roleRank(b));
-    // Connect along the flow chain (and branch diode off switch/inductor cleanly)
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const src = sorted[i];
-      const dst = sorted[i + 1];
+
+    // Sort left-to-right by X coordinate
+    const sorted = [...members].sort((a, b) => posOf(a.el.id).x - posOf(b.el.id).x);
+    const hasVert = sorted.some((m) => m.isVert);
+
+    if (!hasVert) {
+      // Pure horizontal-to-horizontal net chain
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i];
+        const b = sorted[i + 1];
+        const eid = `net-${netName}-${a.el.id}-${b.el.id}`;
+        const isSel = selectedEdgeId === eid;
+        const st = makeNetEdgeStyle(netName, isSel);
+        addEdge({
+          id: eid,
+          source: a.el.id,
+          sourceHandle: `pin:${a.pin}`,
+          target: b.el.id,
+          targetHandle: `pin:${b.pin}`,
+          type: "smoothstep",
+          selected: isSel,
+          className: isSel ? "edge-selected" : undefined,
+          label: i === 0 ? (st.isBodeNode ? `${netName} [BODE]` : netName) : undefined,
+          data: { edgeKind: "net", netName },
+          interactionWidth: 22,
+          labelStyle: { fontSize: 10, fontWeight: 700, fill: st.stroke },
+          labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
+          labelBgPadding: [4, 2],
+          labelBgBorderRadius: 4,
+          style: { stroke: st.stroke, strokeWidth: st.strokeWidth },
+        });
+      }
+      netTapNode.set(netName, { id: sorted[0].el.id, handle: `pin:${sorted[0].pin}` });
+      continue;
+    }
+
+    // Rail + Vertical-Shunt Bus Topology with exact T-Junction dots!
+    // Every vertical shunt element gets a junction dot directly above its top pin on the rail Y!
+    const railY = sorted.every((m) => isControlElement(m.el)) ? CTRL_Y : RAIL_Y;
+    const isNetProbed = probedExprs.has(`v(${netName})`);
+    const isBodeNode = showAcMarkers && acVisual?.outputNode === netName;
+
+    type BusAnchor = { nodeId: string; leftHandle: string; rightHandle: string; x: number };
+    const busAnchors: BusAnchor[] = [];
+    let jIdx = 0;
+
+    for (const m of sorted) {
+      const p = posOf(m.el.id);
+      if (m.isVert) {
+        const cx = p.x + VERT_CENTER_X;
+        const jId = `__junc_${netName}_${jIdx++}`;
+        const jPos = customPositions?.[jId] ?? { x: cx - 5, y: railY - 5 };
+        nodes.push({
+          id: jId,
+          type: "junction",
+          position: jPos,
+          draggable: false,
+          selectable: false,
+          data: { netName, isBode: isBodeNode, isProbed: isNetProbed },
+        });
+        // Vertical drop wire: junction bottom -> shunt element top pin (0px skew!)
+        const dropEid = `net-${netName}-${jId}-${m.el.id}`;
+        const isSel = selectedEdgeId === dropEid;
+        const st = makeNetEdgeStyle(netName, isSel);
+        addEdge({
+          id: dropEid,
+          source: jId,
+          sourceHandle: "bottom",
+          target: m.el.id,
+          targetHandle: `pin:${m.pin}`,
+          type: "straight",
+          selected: isSel,
+          className: isSel ? "edge-selected" : undefined,
+          data: { edgeKind: "net", netName },
+          interactionWidth: 20,
+          style: { stroke: st.stroke, strokeWidth: st.strokeWidth },
+        });
+        busAnchors.push({ nodeId: jId, leftHandle: "left", rightHandle: "right", x: cx });
+        if (!netTapNode.has(netName)) {
+          netTapNode.set(netName, { id: jId, handle: "bottom" });
+        }
+      } else {
+        busAnchors.push({
+          nodeId: m.el.id,
+          leftHandle: `pin:${m.pin}`,
+          rightHandle: `pin:${m.pin}`,
+          x: p.x + 40,
+        });
+      }
+    }
+
+    // Connect bus anchors horizontally left-to-right along railY (dead-straight horizontal line!)
+    busAnchors.sort((a, b) => a.x - b.x);
+    for (let i = 0; i < busAnchors.length - 1; i++) {
+      const a = busAnchors[i];
+      const b = busAnchors[i + 1];
+      const eid = `net-${netName}-bus-${a.nodeId}-${b.nodeId}`;
+      const isSel = selectedEdgeId === eid;
+      const st = makeNetEdgeStyle(netName, isSel);
       addEdge({
-        id: `net-${netName}-${src.id}-${dst.id}`,
-        source: src.id,
-        target: dst.id,
+        id: eid,
+        source: a.nodeId,
+        sourceHandle: a.rightHandle,
+        target: b.nodeId,
+        targetHandle: b.leftHandle,
         type: "smoothstep",
-        label: i === 0 ? netName : undefined,
-        labelStyle: { fontSize: 10, fontWeight: 600, fill: "var(--muted)" },
-        labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.9 },
+        selected: isSel,
+        className: isSel ? "edge-selected" : undefined,
+        label: i === 0 ? (st.isBodeNode ? `${netName} [BODE]` : netName) : undefined,
+        data: { edgeKind: "net", netName },
+        interactionWidth: 22,
+        labelStyle: { fontSize: 10, fontWeight: 700, fill: st.stroke },
+        labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
         labelBgPadding: [4, 2],
         labelBgBorderRadius: 4,
-        style: { stroke: "var(--wire)", strokeWidth: 1.8 },
+        style: { stroke: st.stroke, strokeWidth: st.strokeWidth },
       });
     }
   }
 
-  // 2) Control signal edges (including feedback from electrical nodes like vout/vref)
-  const nodeSampleSource = new Map<string, string>();
+  // Fallback node tap for single-member electrical nets (e.g. VREF feeding SUMERR directly)
   for (const [netName, members] of netMembers.entries()) {
-    // Pick best representative element for sampling an electrical node
-    const rep =
-      members.find((m) => m.kind === "vsource") ??
-      members.find((m) => m.kind === "capacitor") ??
-      members[0];
-    if (rep) nodeSampleSource.set(netName, rep.id);
+    if (!netTapNode.has(netName) && members[0]) {
+      const m = members[0];
+      if (m.isVert) {
+        const p = posOf(m.el.id);
+        const cx = p.x + VERT_CENTER_X;
+        const railY = isControlElement(m.el) ? CTRL_Y : RAIL_Y;
+        const jId = `__junc_${netName}_0`;
+        nodes.push({
+          id: jId,
+          type: "junction",
+          position: { x: cx - 5, y: railY - 5 },
+          draggable: false,
+          selectable: false,
+          data: { netName, isBode: false, isProbed: probedExprs.has(`v(${netName})`) },
+        });
+        addEdge({
+          id: `net-${netName}-${jId}-${m.el.id}`,
+          source: jId,
+          sourceHandle: "bottom",
+          target: m.el.id,
+          targetHandle: `pin:${m.pin}`,
+          type: "straight",
+          data: { edgeKind: "net", netName },
+          style: { stroke: "var(--wire)", strokeWidth: 1.8 },
+        });
+        netTapNode.set(netName, { id: jId, handle: "right" });
+      } else {
+        netTapNode.set(netName, { id: m.el.id, handle: `pin:${m.pin}` });
+      }
+    }
   }
 
+  // Control & Logic Signal Edges
   for (const el of circuit.elements) {
     const pins = getElementPins(el, gnd);
-    for (const sig of pins.signalInputs) {
-      const srcId = producerOf.get(sig) ?? nodeSampleSource.get(sig);
-      if (!srcId || srcId === el.id) continue;
+    pins.signalInputs.forEach((sig, sIdx) => {
+      const isElecFeedback = netMembers.has(sig);
+      const src = isElecFeedback ? netTapNode.get(sig) : producerOf.get(sig);
+      if (!src || src.id === el.id) return;
+
       const isGateDrive = el.kind === "pwl_switch";
+      const isSigProbed = probedExprs.has(isElecFeedback ? `v(${sig})` : `s(${sig})`);
+      const eid = `sig-${sig}-${src.id}-${el.id}-${sIdx}`;
+      const isSelected = selectedEdgeId === eid;
+
+      let targetHandle: string | undefined;
+      if (el.kind === "pwl_switch") targetHandle = "pin:control.signal";
+      else if (el.kind === "comparator") targetHandle = sig === el.inn ? "pin:inn" : "pin:inp";
+      else if (el.kind === "sr_latch") targetHandle = sig === el.reset ? "pin:reset" : "pin:set";
+      else if (Array.isArray(el.ins)) targetHandle = `pin:ins:${sIdx}`;
+      else if ("in" in el) targetHandle = "pin:in";
+
+      const color = isSelected
+        ? "var(--accent)"
+        : isSigProbed
+          ? "var(--ch4)"
+          : isGateDrive
+            ? "var(--ch1)"
+            : "var(--ch2)";
+
       addEdge({
-        id: `sig-${sig}-${srcId}-${el.id}`,
-        source: srcId,
+        id: eid,
+        source: src.id,
+        sourceHandle: src.handle,
         target: el.id,
+        targetHandle,
         type: "smoothstep",
-        animated: isGateDrive,
+        selected: isSelected,
+        className: isSelected ? "edge-selected" : undefined,
+        animated: isGateDrive || isSelected,
         label: sig,
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          width: 14,
-          height: 14,
-          color: isGateDrive ? "var(--ch1)" : "var(--ch2)",
-        },
-        labelStyle: {
-          fontSize: 10,
-          fontWeight: 600,
-          fill: isGateDrive ? "var(--ch1)" : "var(--ch2)",
-        },
-        labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.9 },
+        interactionWidth: 20,
+        data: { edgeKind: isElecFeedback ? "net" : "signal", netName: sig },
+        markerEnd: { type: MarkerType.ArrowClosed, width: 12, height: 12, color },
+        labelStyle: { fontSize: 10, fontWeight: 700, fill: color },
+        labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
         labelBgPadding: [4, 2],
         labelBgBorderRadius: 4,
         style: {
-          stroke: isGateDrive ? "var(--ch1)" : "var(--ch2)",
-          strokeWidth: 1.5,
+          stroke: color,
+          strokeWidth: isSelected ? 3.2 : isSigProbed ? 2.4 : 1.5,
           strokeDasharray: "5 3",
         },
       });
-    }
+    });
   }
 
   return { nodes, edges };

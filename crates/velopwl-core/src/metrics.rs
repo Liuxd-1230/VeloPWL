@@ -1,4 +1,4 @@
-//! Actionable metrics for transient waveforms (M1).
+//! Actionable metrics for transient and POP waveforms (M1 + M5 power/efficiency).
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
@@ -8,6 +8,23 @@ pub struct Sample {
     pub iin: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PowerSample {
+    pub t: f64,
+    pub p_in: f64,
+    pub p_out: f64,
+    pub p_sw: f64,
+    pub p_diode: f64,
+    pub p_r_other: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LossBreakdown {
+    pub switch_cond_w: f64,
+    pub diode_cond_w: f64,
+    pub resistor_other_w: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
     pub mode: String,
@@ -15,21 +32,48 @@ pub struct Metrics {
     pub vout_ripple_pp: f64,
     pub il_peak: f64,
     pub il_valley: f64,
+    pub il_rms: f64,
+    pub vout_min: f64,
+    pub vout_max: f64,
+    pub p_in_w: f64,
+    pub p_out_w: f64,
+    pub p_loss_w: f64,
+    pub efficiency_pct: f64,
+    pub loss_breakdown: LossBreakdown,
 }
 
 fn trap_avg(ts: &[f64], ys: &[f64]) -> f64 {
     if ts.len() < 2 {
         return if ys.is_empty() { 0.0 } else { ys[0] };
     }
+    let dt_tot = ts[ts.len() - 1] - ts[0];
+    if dt_tot <= 0.0 {
+        return ys[0];
+    }
     let mut a = 0.0;
     for i in 0..ts.len() - 1 {
         a += 0.5 * (ys[i] + ys[i + 1]) * (ts[i + 1] - ts[i]);
     }
-    a / (ts[ts.len() - 1] - ts[0])
+    a / dt_tot
+}
+
+fn trap_rms(ts: &[f64], ys: &[f64]) -> f64 {
+    let sq: Vec<f64> = ys.iter().map(|v| v * v).collect();
+    trap_avg(ts, &sq).max(0.0).sqrt()
 }
 
 /// Metrics use only the last N complete switching periods.
 pub fn compute(samples: &[Sample], period: Option<f64>, cycles: u32) -> Metrics {
+    compute_with_power(samples, &[], period, cycles)
+}
+
+/// Metrics including power, efficiency, loss breakdown, RMS inductor current, and min/max bounds.
+pub fn compute_with_power(
+    samples: &[Sample],
+    power_samples: &[PowerSample],
+    period: Option<f64>,
+    cycles: u32,
+) -> Metrics {
     if samples.is_empty() {
         return Metrics::default();
     }
@@ -61,11 +105,54 @@ pub fn compute(samples: &[Sample], period: Option<f64>, cycles: u32) -> Metrics 
         "CCM"
     }
     .to_string();
+
+    let (p_in_w, p_out_w, loss_breakdown) = if power_samples.len() >= 2 {
+        let mut ps: Vec<&PowerSample> = power_samples
+            .iter()
+            .filter(|p| p.t >= start - 1e-18)
+            .collect();
+        if ps.len() < 2 {
+            ps = power_samples.iter().collect();
+        }
+        let pts: Vec<f64> = ps.iter().map(|x| x.t).collect();
+        let pin = trap_avg(&pts, &ps.iter().map(|x| x.p_in).collect::<Vec<_>>());
+        let pout = trap_avg(&pts, &ps.iter().map(|x| x.p_out).collect::<Vec<_>>());
+        let psw = trap_avg(&pts, &ps.iter().map(|x| x.p_sw).collect::<Vec<_>>());
+        let pd = trap_avg(&pts, &ps.iter().map(|x| x.p_diode).collect::<Vec<_>>());
+        let pr = trap_avg(&pts, &ps.iter().map(|x| x.p_r_other).collect::<Vec<_>>());
+        (
+            pin,
+            pout,
+            LossBreakdown {
+                switch_cond_w: psw,
+                diode_cond_w: pd,
+                resistor_other_w: pr,
+            },
+        )
+    } else {
+        (0.0, 0.0, LossBreakdown::default())
+    };
+
+    let p_loss_w = (p_in_w - p_out_w).max(0.0);
+    let efficiency_pct = if p_in_w > 1e-12 {
+        (p_out_w / p_in_w * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
     Metrics {
         mode,
         vout_avg: trap_avg(&ts, &vs),
         vout_ripple_pp: vmax - vmin,
         il_peak: ipk,
         il_valley: ivl,
+        il_rms: trap_rms(&ts, &ils),
+        vout_min: vmin,
+        vout_max: vmax,
+        p_in_w,
+        p_out_w,
+        p_loss_w,
+        efficiency_pct,
+        loss_breakdown,
     }
 }

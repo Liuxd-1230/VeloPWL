@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 
@@ -42,6 +42,8 @@ export function UplotChart({
   emptyText = "暂无数据",
 }: UplotChartProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<uPlot | null>(null);
+  const fullRangeRef = useRef<{ min: number; max: number } | null>(null);
   const cursorCbRef = useRef(onCursorIndex);
   cursorCbRef.current = onCursorIndex;
 
@@ -49,14 +51,17 @@ export function UplotChart({
     const el = wrapRef.current;
     if (!el || !data || data[0].length === 0) return;
 
+    const xs = data[0];
+    fullRangeRef.current = { min: xs[0], max: xs[xs.length - 1] };
+
     const cs = getComputedStyle(document.documentElement);
     const muted = cs.getPropertyValue("--muted").trim() || "#888";
     const grid = cs.getPropertyValue("--grid").trim() || "rgba(128,128,128,0.12)";
     const resolveColor = (cssVar: string, fb: string) =>
       cs.getPropertyValue(cssVar).trim() || fb;
 
-    const width = Math.max(200, el.clientWidth);
-    const height = Math.max(110, el.clientHeight);
+    const width = Math.max(180, el.clientWidth);
+    const height = Math.max(96, el.clientHeight);
 
     const uAxes: uPlot.Axis[] = (axes ?? [{}, {}]).map((a, idx) => ({
       stroke: muted,
@@ -68,7 +73,7 @@ export function UplotChart({
       side: a.side ?? (idx === 0 ? 2 : 3),
       label: a.label,
       values: a.values,
-      size: a.size ?? (idx === 0 ? 28 : 54),
+      size: a.size ?? (idx === 0 ? 26 : 54),
     }));
 
     const uSeries: uPlot.Series[] = [
@@ -112,23 +117,86 @@ export function UplotChart({
 
     el.innerHTML = "";
     const chart = new uPlot(opts, data, el);
+    chartRef.current = chart;
 
+    let rafId: number | null = null;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.floor(entry.contentRect.width);
         const h = Math.floor(entry.contentRect.height);
         if (w > 40 && h > 40) {
-          chart.setSize({ width: w, height: h });
+          if (rafId !== null) cancelAnimationFrame(rafId);
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (chartRef.current === chart) {
+              chart.setSize({ width: w, height: h });
+            }
+          });
         }
       }
     });
     ro.observe(el);
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       ro.disconnect();
+      chartRef.current = null;
       chart.destroy();
     };
   }, [data, series, axes, scales, themeKey, syncKey]);
+
+  // Keyboard viewport pan (ArrowLeft/Right) & zoom (+/- or ArrowUp/Down) & reset (0 / Home)
+  const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    const u = chartRef.current;
+    const full = fullRangeRef.current;
+    if (!u || !full) return;
+    const curMin = u.scales.x.min ?? full.min;
+    const curMax = u.scales.x.max ?? full.max;
+    const span = curMax - curMin;
+    const fullSpan = full.max - full.min;
+    if (!(span > 0) || !(fullSpan > 0)) return;
+
+    const accel = e.shiftKey ? 0.35 : 0.15;
+
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
+      e.preventDefault();
+      let nextMin = curMin - span * accel;
+      let nextMax = curMax - span * accel;
+      if (nextMin < full.min) {
+        nextMin = full.min;
+        nextMax = Math.min(full.max, full.min + span);
+      }
+      u.setScale("x", { min: nextMin, max: nextMax });
+    } else if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
+      e.preventDefault();
+      let nextMin = curMin + span * accel;
+      let nextMax = curMax + span * accel;
+      if (nextMax > full.max) {
+        nextMax = full.max;
+        nextMin = Math.max(full.min, full.max - span);
+      }
+      u.setScale("x", { min: nextMin, max: nextMax });
+    } else if (e.key === "+" || e.key === "=" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const center = 0.5 * (curMin + curMax);
+      const half = Math.max(fullSpan * 1e-4, span * 0.35);
+      u.setScale("x", {
+        min: Math.max(full.min, center - half),
+        max: Math.min(full.max, center + half),
+      });
+    } else if (e.key === "-" || e.key === "_" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const center = 0.5 * (curMin + curMax);
+      const half = Math.min(fullSpan * 0.5, span * 0.72);
+      u.setScale("x", {
+        min: Math.max(full.min, center - half),
+        max: Math.min(full.max, center + half),
+      });
+    } else if (e.key === "0" || e.key === "Home") {
+      e.preventDefault();
+      u.setScale("x", { min: full.min, max: full.max });
+    }
+  }, []);
 
   if (!data || data[0].length === 0) {
     return (
@@ -138,5 +206,15 @@ export function UplotChart({
     );
   }
 
-  return <div ref={wrapRef} className="uplot-host" />;
+  return (
+    <div
+      ref={wrapRef}
+      className="uplot-host"
+      tabIndex={0}
+      role="region"
+      aria-label="交互式波形图（聚焦后可用 ←/→ 平移，+/- 缩放，0 复位）"
+      title="点击聚焦后支持键盘：←/→ 平移视窗（Shift加速）· +/− 缩放 · 0 复位"
+      onKeyDown={handleKeyDown}
+    />
+  );
 }

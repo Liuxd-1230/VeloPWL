@@ -95,9 +95,10 @@ export function paramUnitHint(name: string): string {
   const n = name.toLowerCase();
   if (n.startsWith("v") || n.includes("volt")) return "V";
   if (n === "fsw" || n.startsWith("freq") || n.endsWith("hz")) return "Hz";
-  if (n === "l" || n.startsWith("l_")) return "H";
+  if (n === "l" || n.startsWith("l_") || n.includes("esl")) return "H";
   if (n === "c" || n.startsWith("c_")) return "F";
   if (n.startsWith("r") && !n.includes("ref")) return "Ω";
+  if (n.includes("esr") || n.includes("dcr")) return "Ω";
   if (n === "d" || n === "duty" || n === "dmin" || n === "dmax") return "";
   return "";
 }
@@ -115,7 +116,17 @@ export function paramSliderBounds(name: string, baseValue: number): {
   if (baseValue <= 0) {
     return { min: baseValue - 10, max: baseValue + 10, step: 0.1, isLog: false };
   }
-  if (n === "rload" || n === "l" || n === "c" || n === "fsw" || n === "ki" || n === "kp") {
+  if (
+    n === "rload" ||
+    n === "l" ||
+    n === "c" ||
+    n === "fsw" ||
+    n === "ki" ||
+    n === "kp" ||
+    n.includes("esr") ||
+    n.includes("esl") ||
+    n.includes("dcr")
+  ) {
     return {
       min: baseValue * 0.15,
       max: baseValue * 6.0,

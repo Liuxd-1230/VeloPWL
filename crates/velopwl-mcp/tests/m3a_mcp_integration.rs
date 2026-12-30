@@ -9,7 +9,7 @@ fn ccm() -> Value {
 #[test]
 fn m3a_tools_definition_has_five_with_schemas() {
     let defs = velopwl_mcp::mcp::tool_definitions();
-    assert_eq!(defs.len(), 6);
+    assert_eq!(defs.len(), 17);
     for d in &defs {
         assert!(d.get("description").and_then(|x| x.as_str()).unwrap_or("").len() > 5);
         assert!(d
@@ -90,7 +90,7 @@ fn m3a_subprocess_stdio_smoke() {
     line.clear();
     rdr.read_line(&mut line).unwrap();
     let tl: Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 17);
     drop(sin);
     let _ = c.wait();
 }

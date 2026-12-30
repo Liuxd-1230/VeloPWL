@@ -35,6 +35,10 @@ pub struct PopResult {
     pub steady_state: State,
     pub monodromy_phi: Vec<Vec<f64>>,
     pub one_cycle_samples: Vec<Sample>,
+    pub one_cycle_probe_names: Vec<String>,
+    pub one_cycle_probe_series: Vec<Vec<f64>>,
+    pub one_cycle_events: Vec<crate::transient::EventRecord>,
+    pub one_cycle_diode_toggles: u64,
     pub metrics: Metrics,
     pub diagnostics: Vec<Diagnostic>,
     pub warmup_cycles: u32,
@@ -236,6 +240,10 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
                 steady_state: initial_state(net),
                 monodromy_phi: vec![],
                 one_cycle_samples: vec![],
+                one_cycle_probe_names: vec![],
+                one_cycle_probe_series: vec![],
+                one_cycle_events: vec![],
+                one_cycle_diode_toggles: 0,
                 metrics: Metrics::default(),
                 diagnostics: vec![Diagnostic::error("POP-NO-CLOCK", "no PwlSwitch clock period")],
                 warmup_cycles: 0,
@@ -342,6 +350,10 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
     let (last, _) = run_transient_from(net, state_from_vec(net, &x, t0), t0 + period, true);
     let metrics = last.metrics.clone();
     let one_cycle_samples = last.samples.clone();
+    let one_cycle_probe_names = last.probe_names.clone();
+    let one_cycle_probe_series = last.probe_series.clone();
+    let one_cycle_events = last.events.clone();
+    let one_cycle_diode_toggles = last.stats.diode_toggles;
 
     if !converged {
         diagnostics.push(Diagnostic::error(
@@ -357,6 +369,10 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         steady_state: st_ss,
         monodromy_phi: phi,
         one_cycle_samples,
+        one_cycle_probe_names,
+        one_cycle_probe_series,
+        one_cycle_events,
+        one_cycle_diode_toggles,
         metrics,
         diagnostics,
         warmup_cycles: warmup_used,

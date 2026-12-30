@@ -162,6 +162,26 @@
             "c": {
               "$ref": "#/definitions/NumExpr"
             },
+            "esl": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "esr": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "ic": {
               "default": 0.0,
               "format": "double",
@@ -194,6 +214,16 @@
         },
         {
           "properties": {
+            "dcr": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "ic": {
               "default": 0.0,
               "format": "double",
@@ -657,6 +687,322 @@
             "kind",
             "out",
             "weights"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "ins": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "and"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "ins",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "ins": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "or"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "ins",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "ins": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "nand"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "ins",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "ins": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "nor"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "ins",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "ins": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "xor"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "ins",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "in": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "not"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "in",
+            "kind",
+            "out"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "init_high": {
+              "default": false,
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "sr_latch"
+              ],
+              "type": "string"
+            },
+            "out": {
+              "type": "string"
+            },
+            "out_bar": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reset": {
+              "type": "string"
+            },
+            "set": {
+              "type": "string"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "out",
+            "reset",
+            "set"
           ],
           "type": "object"
         }

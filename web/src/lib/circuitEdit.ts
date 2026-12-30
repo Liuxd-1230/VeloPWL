@@ -1,0 +1,729 @@
+import type { CircuitElement, CircuitIR } from "../types";
+
+export interface PortDef {
+  id: string; // e.g. "p", "n", "cp", "cn", "inp", "inn", "out", "ins:0", "set", "reset"
+  label: string;
+  side: "left" | "right" | "top" | "bottom";
+  role: "elec" | "signal";
+  polarity?: "+" | "-" | "A" | "K" | "out" | "in";
+}
+
+export interface DeviceSchemaEntry {
+  kind: string;
+  label: string;
+  prefix: string;
+  group: "power" | "control" | "logic";
+  description: string;
+}
+
+export const LOGIC_KINDS = new Set(["and", "or", "nand", "nor", "xor", "not", "sr_latch"]);
+export const MULTI_INPUT_LOGIC_KINDS = new Set(["and", "or", "nand", "nor", "xor"]);
+
+/**
+ * Extensible device registry driving palette, pin handles, creation templates, and inspector.
+ */
+export const DEVICE_REGISTRY: DeviceSchemaEntry[] = [
+  { kind: "resistor", label: "电阻 R", prefix: "R", group: "power", description: "线性电阻 (p+ → n-)" },
+  { kind: "capacitor", label: "电容 C", prefix: "C", group: "power", description: "电容 (p+ → n-, 含 ESR/ESL)" },
+  { kind: "inductor", label: "电感 L", prefix: "L", group: "power", description: "电感 (p+ → n-, 含 DCR)" },
+  { kind: "diode", label: "二极管 D", prefix: "D", group: "power", description: "PWL 开关二极管 (A+ → K-)" },
+  { kind: "pwl_switch", label: "开关 S", prefix: "S", group: "power", description: "二态 PWL 开关 (Clock/Signal)" },
+  { kind: "vsource", label: "电压源 V", prefix: "V", group: "power", description: "DC / Pulse / PWL / Sin 电压源" },
+  { kind: "isource", label: "电流源 I", prefix: "I", group: "power", description: "DC / Pulse / PWL / Sin 电流源" },
+  { kind: "vcvs", label: "压控源 E", prefix: "E", group: "power", description: "4 端口压控电压源 (cp+/cn- → p+/n-)" },
+  { kind: "vccs", label: "跨导源 G", prefix: "G", group: "power", description: "4 端口压控电流源 (cp+/cn- → p+/n-)" },
+  { kind: "sawtooth", label: "锯齿波", prefix: "RAMP", group: "control", description: "PWM 周期载波源" },
+  { kind: "summer", label: "加减器 Σ", prefix: "SUM", group: "control", description: "多输入加权加减器 (支持正负比例)" },
+  { kind: "gain", label: "比例 K", prefix: "GAIN", group: "control", description: "正负比例增益模块" },
+  { kind: "integrator", label: "积分器 ∫", prefix: "INT", group: "control", description: "连续积分器 (k/s)" },
+  { kind: "limiter", label: "限幅器", prefix: "LIM", group: "control", description: "上下限饱和限幅" },
+  { kind: "comparator", label: "比较器", prefix: "CMP", group: "control", description: "双输入带迟滞比较器 (inp+ / inn-)" },
+  { kind: "and", label: "AND 与门", prefix: "UAND", group: "logic", description: "多输入逻辑与门" },
+  { kind: "or", label: "OR 或门", prefix: "UOR", group: "logic", description: "多输入逻辑或门" },
+  { kind: "not", label: "NOT 非门", prefix: "UNOT", group: "logic", description: "逻辑反相器" },
+  { kind: "nand", label: "NAND 与非", prefix: "UNAND", group: "logic", description: "多输入逻辑与非门" },
+  { kind: "nor", label: "NOR 或非", prefix: "UNOR", group: "logic", description: "多输入逻辑或非门" },
+  { kind: "xor", label: "XOR 异或", prefix: "UXOR", group: "logic", description: "多输入逻辑异或门" },
+  { kind: "sr_latch", label: "SR 锁存", prefix: "USR", group: "logic", description: "复位优先 PWM SR 触发器 (S/R → Q/Q̄)" },
+];
+
+export const PALETTE_ITEMS = DEVICE_REGISTRY;
+
+/** True when a 2-terminal electrical element has exactly one terminal tied to ground (vertical shunt). */
+export function isShuntToGround(el: CircuitElement, ground = "gnd"): boolean {
+  if (el.kind === "diode") {
+    const aG = el.anode === ground;
+    const kG = el.cathode === ground;
+    return aG !== kG;
+  }
+  if (
+    el.kind === "resistor" ||
+    el.kind === "capacitor" ||
+    el.kind === "inductor" ||
+    el.kind === "vsource" ||
+    el.kind === "isource" ||
+    el.kind === "pwl_switch"
+  ) {
+    const pG = el.p === ground;
+    const nG = el.n === ground;
+    return pG !== nG;
+  }
+  return false;
+}
+
+/** Return the non-ground electrical pin key for a shunt-to-ground element. */
+export function getShuntTopPin(el: CircuitElement, ground = "gnd"): { pin: string; net: string; label: string } | null {
+  if (!isShuntToGround(el, ground)) return null;
+  if (el.kind === "diode") {
+    return el.anode === ground
+      ? { pin: "cathode", net: String(el.cathode), label: "K" }
+      : { pin: "anode", net: String(el.anode), label: "A" };
+  }
+  return el.n === ground
+    ? { pin: "p", net: String(el.p), label: "+" }
+    : { pin: "n", net: String(el.n), label: "−" };
+}
+
+/** Return exact multi-port handle layout for any element (supports vertical-GND, 2/3/4/N-port devices). */
+export function getDevicePorts(el: CircuitElement, ground = "gnd"): PortDef[] {
+  if (isShuntToGround(el, ground)) {
+    const top = getShuntTopPin(el, ground)!;
+    const ports: PortDef[] = [
+      { id: top.pin, label: top.label, side: "top", role: "elec", polarity: top.pin === "p" ? "+" : top.pin === "n" ? "-" : undefined },
+    ];
+    if (el.kind === "pwl_switch") {
+      ports.push({ id: "control.signal", label: "G", side: "left", role: "signal", polarity: "in" });
+    }
+    return ports;
+  }
+
+  switch (el.kind) {
+    case "diode":
+      return [
+        { id: "anode", label: "A", side: "left", role: "elec", polarity: "A" },
+        { id: "cathode", label: "K", side: "right", role: "elec", polarity: "K" },
+      ];
+    case "vcvs":
+    case "vccs":
+      return [
+        { id: "cp", label: "cp+", side: "left", role: "elec", polarity: "+" },
+        { id: "cn", label: "cn−", side: "left", role: "elec", polarity: "-" },
+        { id: "p", label: "p+", side: "right", role: "elec", polarity: "+" },
+        { id: "n", label: "n−", side: "right", role: "elec", polarity: "-" },
+      ];
+    case "comparator":
+      return [
+        { id: "inp", label: "+", side: "left", role: "signal", polarity: "+" },
+        { id: "inn", label: "−", side: "left", role: "signal", polarity: "-" },
+        { id: "out", label: "", side: "right", role: "signal", polarity: "out" },
+      ];
+    case "summer": {
+      const ins: string[] = Array.isArray(el.ins) ? el.ins : ["in1", "in2"];
+      const weights: number[] = Array.isArray(el.weights) ? el.weights : [];
+      const ports: PortDef[] = ins.map((_, idx) => {
+        const w = weights[idx] ?? 1;
+        const sign = w < 0 ? "−" : "+";
+        const tag = Math.abs(w) === 1 ? sign : `${sign}${Math.abs(w)}`;
+        return {
+          id: `ins:${idx}`,
+          label: tag,
+          side: "left",
+          role: "signal",
+          polarity: w < 0 ? "-" : "+",
+        };
+      });
+      ports.push({ id: "out", label: "", side: "right", role: "signal", polarity: "out" });
+      return ports;
+    }
+    case "and":
+    case "or":
+    case "nand":
+    case "nor":
+    case "xor": {
+      const ins: string[] = Array.isArray(el.ins) ? el.ins : ["a", "b"];
+      const ports: PortDef[] = ins.map((_, idx) => ({
+        id: `ins:${idx}`,
+        label: String.fromCharCode(65 + (idx % 26)),
+        side: "left",
+        role: "signal",
+        polarity: "in",
+      }));
+      ports.push({ id: "out", label: "Y", side: "right", role: "signal", polarity: "out" });
+      return ports;
+    }
+    case "not":
+      return [
+        { id: "in", label: "A", side: "left", role: "signal", polarity: "in" },
+        { id: "out", label: "Y", side: "right", role: "signal", polarity: "out" },
+      ];
+    case "sr_latch": {
+      const ports: PortDef[] = [
+        { id: "set", label: "S", side: "left", role: "signal", polarity: "+" },
+        { id: "reset", label: "R", side: "left", role: "signal", polarity: "-" },
+        { id: "out", label: "Q", side: "right", role: "signal", polarity: "out" },
+      ];
+      if (el.out_bar) {
+        ports.push({ id: "out_bar", label: "Q̄", side: "right", role: "signal", polarity: "out" });
+      }
+      return ports;
+    }
+    case "sawtooth":
+      return [{ id: "out", label: "", side: "right", role: "signal", polarity: "out" }];
+    case "gain":
+    case "integrator":
+    case "limiter":
+      return [
+        { id: "in", label: "", side: "left", role: "signal", polarity: "in" },
+        { id: "out", label: "", side: "right", role: "signal", polarity: "out" },
+      ];
+    case "pwl_switch":
+      return [
+        { id: "p", label: "+", side: "left", role: "elec", polarity: "+" },
+        { id: "n", label: "−", side: "right", role: "elec", polarity: "-" },
+        { id: "control.signal", label: "G", side: "bottom", role: "signal", polarity: "in" },
+      ];
+    default:
+      return [
+        { id: "p", label: "+", side: "left", role: "elec", polarity: "+" },
+        { id: "n", label: "−", side: "right", role: "elec", polarity: "-" },
+      ];
+  }
+}
+
+function nextUniqueId(circuit: CircuitIR, prefix: string): string {
+  const used = new Set(circuit.elements.map((e) => e.id));
+  let idx = 1;
+  while (used.has(`${prefix}${idx}`)) idx++;
+  return `${prefix}${idx}`;
+}
+
+function nextUniqueNet(circuit: CircuitIR, base: string): string {
+  const used = new Set([...(circuit.signals ?? []), ...circuit.nodes]);
+  if (!used.has(base)) return base;
+  let idx = 1;
+  while (used.has(`${base}_${idx}`)) idx++;
+  return `${base}_${idx}`;
+}
+
+export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
+  const gnd = circuit.ground || "gnd";
+  const usedNodes = new Set<string>([gnd]);
+  const usedSignals = new Set<string>();
+  for (const e of circuit.elements) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn"]) {
+      if (typeof e[k] === "string" && e[k]) usedNodes.add(e[k]);
+    }
+    for (const k of ["out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
+      if (typeof e[k] === "string" && e[k]) usedSignals.add(e[k]);
+    }
+    if (Array.isArray(e.ins)) {
+      for (const s of e.ins) if (typeof s === "string") usedSignals.add(s);
+    }
+    if (e.control?.type === "signal" && e.control.signal) {
+      usedSignals.add(e.control.signal);
+    }
+  }
+  const nodes = Array.from(usedNodes);
+  const nodeSet = new Set(nodes);
+  const signals = Array.from(usedSignals).filter((s) => !nodeSet.has(s));
+  return { ...circuit, nodes, signals };
+}
+
+export function createBlankSchematic(name = "new-schematic"): CircuitIR {
+  return {
+    schemaVersion: "0.1.0",
+    meta: { name, description: "Blank schematic created in VeloPWL", tags: ["custom"] },
+    parameters: { Vin: 12.0, Rload: 10.0 },
+    nodes: ["gnd", "vin", "vout"],
+    ground: "gnd",
+    signals: [],
+    elements: [
+      { id: "V1", kind: "vsource", p: "vin", n: "gnd", waveform: { type: "dc", value: "$Vin" } },
+      { id: "R1", kind: "resistor", p: "vin", n: "vout", r: 1.0 },
+      { id: "R2", kind: "resistor", p: "vout", n: "gnd", r: "$Rload" },
+    ],
+    analyses: [
+      {
+        id: "tran",
+        kind: "transient",
+        tEnd: 0.005,
+        hInit: 1e-8,
+        hMin: 1e-11,
+        hMax: 1e-6,
+        metricsWindowCycles: 4,
+        probes: ["v(vout)", "v(vin)", "i(V1)"],
+      },
+    ],
+  };
+}
+
+export function createTemplateSchematic(
+  template: "blank" | "buck_ol" | "boost_ol",
+  name?: string
+): CircuitIR {
+  if (template === "blank") return createBlankSchematic(name || "new-schematic");
+  if (template === "boost_ol") {
+    return {
+      schemaVersion: "0.1.0",
+      meta: { name: name || "new-boost", description: "12V->24V Boost template", tags: ["custom", "boost"] },
+      parameters: { Vin: 12, D: 0.5, fsw: 200000, L: 100e-6, Rdcr: 0.02, C: 100e-6, Resr: 0.05, Rload: 20 },
+      nodes: ["gnd", "vin", "sw", "vout"],
+      ground: "gnd",
+      signals: [],
+      elements: [
+        { id: "V1", kind: "vsource", p: "vin", n: "gnd", waveform: { type: "dc", value: "$Vin" } },
+        { id: "L1", kind: "inductor", p: "vin", n: "sw", l: "$L", ic: 0, dcr: "$Rdcr" },
+        {
+          id: "S1",
+          kind: "pwl_switch",
+          p: "sw",
+          n: "gnd",
+          on: { r: 0.04 },
+          off: { r: 1e7 },
+          control: { type: "clock", freq: "$fsw", duty: "$D", phaseDeg: 0 },
+        },
+        { id: "D1", kind: "diode", anode: "sw", cathode: "vout", vf: 0.35, ron: 0.03, roff: 1e8 },
+        { id: "C1", kind: "capacitor", p: "vout", n: "gnd", c: "$C", ic: 0, esr: "$Resr" },
+        { id: "R1", kind: "resistor", p: "vout", n: "gnd", r: "$Rload" },
+      ],
+      analyses: [
+        { id: "tran", kind: "transient", tEnd: 0.025, hInit: 1e-9, hMin: 1e-12, hMax: 1e-7, metricsWindowCycles: 4, probes: ["v(vout)", "i(L1)", "v(sw)"] },
+      ],
+    };
+  }
+  return {
+    schemaVersion: "0.1.0",
+    meta: { name: name || "new-buck", description: "12V->5V Buck template", tags: ["custom", "buck"] },
+    parameters: { Vin: 12, D: 0.42, fsw: 200000, L: 47e-6, Rdcr: 0.02, C: 220e-6, Resr: 0.05, Rload: 5 },
+    nodes: ["gnd", "vin", "sw", "vout"],
+    ground: "gnd",
+    signals: [],
+    elements: [
+      { id: "V1", kind: "vsource", p: "vin", n: "gnd", waveform: { type: "dc", value: "$Vin" } },
+      {
+        id: "S1",
+        kind: "pwl_switch",
+        p: "vin",
+        n: "sw",
+        on: { r: 0.05 },
+        off: { r: 1e7 },
+        control: { type: "clock", freq: "$fsw", duty: "$D", phaseDeg: 0 },
+      },
+      { id: "D1", kind: "diode", anode: "gnd", cathode: "sw", vf: 0.3, ron: 0.02, roff: 1e8 },
+      { id: "L1", kind: "inductor", p: "sw", n: "vout", l: "$L", ic: 0, dcr: "$Rdcr" },
+      { id: "C1", kind: "capacitor", p: "vout", n: "gnd", c: "$C", ic: 0, esr: "$Resr" },
+      { id: "R1", kind: "resistor", p: "vout", n: "gnd", r: "$Rload" },
+    ],
+    analyses: [
+      { id: "tran", kind: "transient", tEnd: 0.015, hInit: 1e-9, hMin: 1e-12, hMax: 1e-7, metricsWindowCycles: 4, probes: ["v(vout)", "i(L1)", "v(sw)"] },
+    ],
+  };
+}
+
+export function createElementInCircuit(
+  circuit: CircuitIR,
+  kind: string
+): { circuit: CircuitIR; newId: string } {
+  const item = DEVICE_REGISTRY.find((p) => p.kind === kind);
+  const id = nextUniqueId(circuit, item?.prefix ?? "X");
+  const gnd = circuit.ground || "gnd";
+
+  const nodes = new Set(circuit.nodes);
+  const signals = new Set(circuit.signals ?? []);
+  nodes.add(gnd);
+
+  const pFree = nextUniqueNet(circuit, `${id.toLowerCase()}_p`);
+  const nFree = nextUniqueNet({ ...circuit, nodes: [...nodes, pFree] }, `${id.toLowerCase()}_n`);
+
+  let el: CircuitElement;
+  switch (kind) {
+    case "resistor":
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "resistor", p: pFree, n: nFree, r: 10.0 };
+      break;
+    case "capacitor":
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "capacitor", p: pFree, n: nFree, c: 1e-5, ic: 0.0, esr: 0.05 };
+      break;
+    case "inductor":
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "inductor", p: pFree, n: nFree, l: 4.7e-5, ic: 0.0, dcr: 0.02 };
+      break;
+    case "diode":
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "diode", anode: pFree, cathode: nFree, vf: 0.3, ron: 0.02, roff: 1e8 };
+      break;
+    case "pwl_switch":
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = {
+        id,
+        kind: "pwl_switch",
+        p: pFree,
+        n: nFree,
+        on: { r: 0.05 },
+        off: { r: 1e7 },
+        control: { type: "clock", freq: 200000, duty: 0.5, phaseDeg: 0 },
+      };
+      break;
+    case "vsource":
+      nodes.add(pFree);
+      el = { id, kind: "vsource", p: pFree, n: gnd, waveform: { type: "dc", value: 5.0 } };
+      break;
+    case "isource":
+      nodes.add(pFree);
+      el = { id, kind: "isource", p: pFree, n: gnd, waveform: { type: "dc", value: 0.5 } };
+      break;
+    case "vcvs": {
+      const cp = nextUniqueNet({ ...circuit, nodes: [...nodes, pFree, nFree] }, `${id.toLowerCase()}_cp`);
+      nodes.add(cp);
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "vcvs", cp, cn: gnd, p: pFree, n: nFree, gain: 1.0 };
+      break;
+    }
+    case "vccs": {
+      const cp = nextUniqueNet({ ...circuit, nodes: [...nodes, pFree, nFree] }, `${id.toLowerCase()}_cp`);
+      nodes.add(cp);
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "vccs", cp, cn: gnd, p: pFree, n: nFree, gain: 0.1 };
+      break;
+    }
+    case "sawtooth": {
+      const out = nextUniqueNet(circuit, `${id.toLowerCase()}_out`);
+      signals.add(out);
+      el = { id, kind: "sawtooth", out, freq: 200000, amp: 1.0, offset: 0.0, phaseDeg: 0.0 };
+      break;
+    }
+    case "summer": {
+      const in1 = nextUniqueNet(circuit, `${id.toLowerCase()}_in1`);
+      const in2 = nextUniqueNet({ ...circuit, signals: [...signals, in1] }, `${id.toLowerCase()}_in2`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, in1, in2] }, `${id.toLowerCase()}_out`);
+      signals.add(in1);
+      signals.add(in2);
+      signals.add(out);
+      el = { id, kind: "summer", out, ins: [in1, in2], weights: [1.0, -1.0] };
+      break;
+    }
+    case "gain": {
+      const inp = nextUniqueNet(circuit, `${id.toLowerCase()}_in`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, inp] }, `${id.toLowerCase()}_out`);
+      signals.add(inp);
+      signals.add(out);
+      el = { id, kind: "gain", out, in: inp, k: 1.0 };
+      break;
+    }
+    case "integrator": {
+      const inp = nextUniqueNet(circuit, `${id.toLowerCase()}_in`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, inp] }, `${id.toLowerCase()}_out`);
+      signals.add(inp);
+      signals.add(out);
+      el = { id, kind: "integrator", out, in: inp, k: 100.0, ic: 0.0 };
+      break;
+    }
+    case "limiter": {
+      const inp = nextUniqueNet(circuit, `${id.toLowerCase()}_in`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, inp] }, `${id.toLowerCase()}_out`);
+      signals.add(inp);
+      signals.add(out);
+      el = { id, kind: "limiter", out, in: inp, lo: 0.05, hi: 0.9 };
+      break;
+    }
+    case "comparator": {
+      const inp = nextUniqueNet(circuit, `${id.toLowerCase()}_p`);
+      const inn = nextUniqueNet({ ...circuit, signals: [...signals, inp] }, `${id.toLowerCase()}_n`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, inp, inn] }, `${id.toLowerCase()}_out`);
+      signals.add(inp);
+      signals.add(inn);
+      signals.add(out);
+      el = { id, kind: "comparator", out, inp, inn, voh: 1.0, vol: 0.0, hyst: 0.0 };
+      break;
+    }
+    case "and":
+    case "or":
+    case "nand":
+    case "nor":
+    case "xor": {
+      const a = nextUniqueNet(circuit, `${id.toLowerCase()}_a`);
+      const b = nextUniqueNet({ ...circuit, signals: [...signals, a] }, `${id.toLowerCase()}_b`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, a, b] }, `${id.toLowerCase()}_y`);
+      signals.add(a);
+      signals.add(b);
+      signals.add(out);
+      el = { id, kind, out, ins: [a, b], vth: 0.5, voh: 1.0, vol: 0.0 };
+      break;
+    }
+    case "not": {
+      const inp = nextUniqueNet(circuit, `${id.toLowerCase()}_a`);
+      const out = nextUniqueNet({ ...circuit, signals: [...signals, inp] }, `${id.toLowerCase()}_y`);
+      signals.add(inp);
+      signals.add(out);
+      el = { id, kind: "not", out, in: inp, vth: 0.5, voh: 1.0, vol: 0.0 };
+      break;
+    }
+    case "sr_latch": {
+      const s = nextUniqueNet(circuit, `${id.toLowerCase()}_s`);
+      const r = nextUniqueNet({ ...circuit, signals: [...signals, s] }, `${id.toLowerCase()}_r`);
+      const q = nextUniqueNet({ ...circuit, signals: [...signals, s, r] }, `${id.toLowerCase()}_q`);
+      const qb = nextUniqueNet({ ...circuit, signals: [...signals, s, r, q] }, `${id.toLowerCase()}_qb`);
+      signals.add(s);
+      signals.add(r);
+      signals.add(q);
+      signals.add(qb);
+      el = { id, kind: "sr_latch", out: q, out_bar: qb, set: s, reset: r, vth: 0.5, voh: 1.0, vol: 0.0, init_high: false };
+      break;
+    }
+    default:
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = { id, kind: "resistor", p: pFree, n: nFree, r: 10.0 };
+  }
+
+  return {
+    newId: id,
+    circuit: {
+      ...circuit,
+      nodes: Array.from(nodes),
+      signals: Array.from(signals),
+      elements: [...circuit.elements, el],
+    },
+  };
+}
+
+export function renameElementId(circuit: CircuitIR, oldId: string, rawNewId: string): CircuitIR | null {
+  const newId = rawNewId.trim();
+  if (!newId || newId === oldId) return null;
+  if (circuit.elements.some((e) => e.id === newId)) return null;
+  const elements = circuit.elements.map((e) => (e.id === oldId ? { ...e, id: newId } : e));
+  const analyses = circuit.analyses.map((a) => {
+    if (a.kind === "transient" && Array.isArray(a.probes)) {
+      return {
+        ...a,
+        probes: a.probes.map((p: string) => (p === `i(${oldId})` ? `i(${newId})` : p)),
+      };
+    }
+    return a;
+  });
+  return { ...circuit, elements, analyses };
+}
+
+export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: string): CircuitIR | null {
+  const newNet = rawNewNet.trim();
+  if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
+  const elements = circuit.elements.map((el) => {
+    const next = { ...el };
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
+      if (next[k] === oldNet) next[k] = newNet;
+    }
+    if (Array.isArray(next.ins)) {
+      next.ins = next.ins.map((s: string) => (s === oldNet ? newNet : s));
+    }
+    if (next.control?.type === "signal" && next.control.signal === oldNet) {
+      next.control = { ...next.control, signal: newNet };
+    }
+    return next;
+  });
+  const analyses = circuit.analyses.map((a) => {
+    if (a.kind === "transient" && Array.isArray(a.probes)) {
+      return {
+        ...a,
+        probes: a.probes.map((p: string) =>
+          p === `v(${oldNet})` ? `v(${newNet})` : p === `s(${oldNet})` ? `s(${newNet})` : p
+        ),
+      };
+    }
+    return a;
+  });
+  return pruneUnusedNets({ ...circuit, elements, analyses });
+}
+
+export function deleteElementFromCircuit(circuit: CircuitIR, elId: string): CircuitIR {
+  const remaining = circuit.elements.filter((e) => e.id !== elId);
+  return pruneUnusedNets({ ...circuit, elements: remaining });
+}
+
+export function updateElementPin(
+  circuit: CircuitIR,
+  elId: string,
+  field: string,
+  newValue: string
+): CircuitIR {
+  const trimmed = newValue.trim();
+  if (!trimmed) return circuit;
+  const elements = circuit.elements.map((el) => {
+    if (el.id !== elId) return el;
+    if (field === "control.signal") {
+      return { ...el, control: { type: "signal", signal: trimmed, vth: el.control?.vth ?? 0.5 } };
+    }
+    if (field.startsWith("ins:")) {
+      const idx = Number(field.slice(4));
+      const ins = Array.isArray(el.ins) ? [...el.ins] : [];
+      if (idx >= 0 && idx < ins.length) ins[idx] = trimmed;
+      return { ...el, ins };
+    }
+    return { ...el, [field]: trimmed };
+  });
+  return pruneUnusedNets({ ...circuit, elements });
+}
+
+export function groundElementPin(circuit: CircuitIR, elId: string): CircuitIR {
+  const gnd = circuit.ground || "gnd";
+  const el = circuit.elements.find((e) => e.id === elId);
+  if (!el) return circuit;
+  if (el.kind === "diode") return updateElementPin(circuit, elId, "anode", gnd);
+  if ("n" in el) return updateElementPin(circuit, elId, "n", gnd);
+  return circuit;
+}
+
+function getPinValue(el: CircuitElement, pin: string): string | null {
+  if (pin === "control.signal") return el.control?.type === "signal" ? el.control.signal : null;
+  if (pin.startsWith("ins:")) {
+    const idx = Number(pin.slice(4));
+    return Array.isArray(el.ins) ? el.ins[idx] ?? null : null;
+  }
+  const v = el[pin];
+  return typeof v === "string" ? v : null;
+}
+
+function isFreeTempNet(name: string): boolean {
+  return /_(p|n|cp|cn|in|in1|in2|a|b|s|r|q|qb|y|out|free)(_\d+)?$/i.test(name);
+}
+
+export function connectElementPins(
+  circuit: CircuitIR,
+  srcId: string,
+  srcPinRaw: string | null | undefined,
+  dstId: string,
+  dstPinRaw: string | null | undefined
+): CircuitIR | null {
+  if (srcId === dstId) return null;
+  // Support connecting directly to a junction node `__junc_<net>_<idx>`
+  const juncNetOf = (id: string) => {
+    const m = id.match(/^__junc_(.+?)_\d+$/);
+    return m ? m[1] : null;
+  };
+  const srcJuncNet = juncNetOf(srcId);
+  const dstJuncNet = juncNetOf(dstId);
+  if (srcJuncNet && dstJuncNet) return null;
+  if (srcJuncNet) {
+    const dst = circuit.elements.find((e) => e.id === dstId);
+    if (!dst) return null;
+    const dstPin = dstPinRaw?.replace(/^pin:/, "") || "p";
+    return updateElementPin(circuit, dstId, dstPin, srcJuncNet);
+  }
+  if (dstJuncNet) {
+    const src = circuit.elements.find((e) => e.id === srcId);
+    if (!src) return null;
+    const srcPin = srcPinRaw?.replace(/^pin:/, "") || "p";
+    return updateElementPin(circuit, srcId, srcPin, dstJuncNet);
+  }
+
+  const src = circuit.elements.find((e) => e.id === srcId);
+  const dst = circuit.elements.find((e) => e.id === dstId);
+  if (!src || !dst) return null;
+
+  const srcPin = srcPinRaw?.replace(/^pin:/, "") || ("out" in src ? "out" : src.kind === "diode" ? "cathode" : "n");
+  const dstPin = dstPinRaw?.replace(/^pin:/, "") || ("in" in dst ? "in" : dst.kind === "comparator" ? "inp" : dst.kind === "diode" ? "anode" : "p");
+
+  const srcNet = getPinValue(src, srcPin);
+  const dstNet = getPinValue(dst, dstPin);
+
+  if ((srcPin === "out" || srcPin === "out_bar") && srcNet && dst.kind === "pwl_switch") {
+    return updateElementPin(circuit, dstId, "control.signal", srcNet);
+  }
+
+  let sharedNet = srcNet || dstNet;
+  if (srcNet && dstNet) {
+    if (isFreeTempNet(srcNet) && !isFreeTempNet(dstNet)) {
+      sharedNet = dstNet;
+    } else if (!isFreeTempNet(srcNet) && isFreeTempNet(dstNet)) {
+      sharedNet = srcNet;
+    } else if (isFreeTempNet(srcNet) && isFreeTempNet(dstNet)) {
+      sharedNet = nextUniqueNet(circuit, "net");
+    } else {
+      sharedNet = srcNet;
+    }
+  }
+  if (!sharedNet) return null;
+
+  let next = updateElementPin(circuit, srcId, srcPin, sharedNet);
+  next = updateElementPin(next, dstId, dstPin, sharedNet);
+  return next;
+}
+
+export function disconnectEdgeInCircuit(
+  circuit: CircuitIR,
+  targetId: string,
+  netName: string
+): CircuitIR {
+  const dst = circuit.elements.find((e) => e.id === targetId);
+  if (!dst) return circuit;
+  const fresh = nextUniqueNet(circuit, `${targetId.toLowerCase()}_free`);
+
+  if (Array.isArray(dst.ins)) {
+    const idx = dst.ins.indexOf(netName);
+    if (idx >= 0) {
+      const ins = [...dst.ins];
+      ins[idx] = fresh;
+      return pruneUnusedNets({
+        ...circuit,
+        elements: circuit.elements.map((e) => (e.id === targetId ? { ...e, ins } : e)),
+      });
+    }
+  }
+
+  if (dst.kind === "pwl_switch" && dst.control?.type === "signal" && dst.control.signal === netName) {
+    return pruneUnusedNets({
+      ...circuit,
+      elements: circuit.elements.map((e) =>
+        e.id === targetId
+          ? { ...e, control: { type: "clock", freq: 200000, duty: 0.5, phaseDeg: 0 } }
+          : e
+      ),
+    });
+  }
+
+  for (const field of ["p", "n", "anode", "cathode", "in", "inp", "inn", "cp", "cn", "set", "reset"]) {
+    if (dst[field] === netName) {
+      return updateElementPin(circuit, targetId, field, fresh);
+    }
+  }
+  return circuit;
+}
+
+export function getEditablePinFields(el: CircuitElement): Array<{ field: string; label: string; value: string }> {
+  const out: Array<{ field: string; label: string; value: string }> = [];
+  if (el.kind === "diode") {
+    out.push({ field: "anode", label: "阳极 (A+)", value: String(el.anode ?? "") });
+    out.push({ field: "cathode", label: "阴极 (K−)", value: String(el.cathode ?? "") });
+  } else if (el.kind === "vcvs" || el.kind === "vccs") {
+    out.push({ field: "cp", label: "控制正 (cp+)", value: String(el.cp ?? "") });
+    out.push({ field: "cn", label: "控制负 (cn−)", value: String(el.cn ?? "") });
+    out.push({ field: "p", label: "输出正 (p+)", value: String(el.p ?? "") });
+    out.push({ field: "n", label: "输出负 (n−)", value: String(el.n ?? "") });
+  } else if ("p" in el && "n" in el) {
+    out.push({ field: "p", label: "正端 (p+)", value: String(el.p ?? "") });
+    out.push({ field: "n", label: "负端 (n−)", value: String(el.n ?? "") });
+    if (el.kind === "pwl_switch" && el.control?.type === "signal") {
+      out.push({ field: "control.signal", label: "控制信号 (G)", value: String(el.control.signal ?? "") });
+    }
+  } else if (el.kind === "sr_latch") {
+    out.push({ field: "set", label: "置位 (S)", value: String(el.set ?? "") });
+    out.push({ field: "reset", label: "复位 (R)", value: String(el.reset ?? "") });
+    out.push({ field: "out", label: "输出 (Q)", value: String(el.out ?? "") });
+    if (el.out_bar) out.push({ field: "out_bar", label: "反相输出 (Q̄)", value: String(el.out_bar ?? "") });
+  } else if (el.kind === "summer" || MULTI_INPUT_LOGIC_KINDS.has(el.kind)) {
+    if ("out" in el) out.push({ field: "out", label: "输出信号 (out)", value: String(el.out ?? "") });
+  } else {
+    if ("in" in el) out.push({ field: "in", label: "输入 (in)", value: String(el.in ?? "") });
+    if ("inp" in el) out.push({ field: "inp", label: "同相输入 (inp+)", value: String(el.inp ?? "") });
+    if ("inn" in el) out.push({ field: "inn", label: "反相输入 (inn−)", value: String(el.inn ?? "") });
+    if ("out" in el) out.push({ field: "out", label: "输出信号 (out)", value: String(el.out ?? "") });
+  }
+  return out;
+}

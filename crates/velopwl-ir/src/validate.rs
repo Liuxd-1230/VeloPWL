@@ -58,10 +58,29 @@ fn signal_terms(e: &Element) -> Vec<&str> {
         Element::Sawtooth { out, .. } => vec![out],
         Element::Gain { out, input, .. }
         | Element::Limiter { out, input, .. }
-        | Element::Integrator { out, input, .. } => vec![out, input],
-        Element::Summer { out, ins, .. } => {
+        | Element::Integrator { out, input, .. }
+        | Element::Not { out, input, .. } => vec![out, input],
+        Element::Summer { out, ins, .. }
+        | Element::And { out, ins, .. }
+        | Element::Or { out, ins, .. }
+        | Element::Nand { out, ins, .. }
+        | Element::Nor { out, ins, .. }
+        | Element::Xor { out, ins, .. } => {
             let mut v = vec![out.as_str()];
             v.extend(ins.iter().map(|s| s.as_str()));
+            v
+        }
+        Element::SrLatch {
+            out,
+            out_bar,
+            set,
+            reset,
+            ..
+        } => {
+            let mut v = vec![out.as_str(), set.as_str(), reset.as_str()];
+            if let Some(qb) = out_bar {
+                v.push(qb.as_str());
+            }
             v
         }
         Element::PwlSwitch {
@@ -109,8 +128,23 @@ fn is_dc_conductive(e: &Element) -> bool {
 fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
     match e {
         Element::Resistor { r, .. } => vec![r],
-        Element::Capacitor { c, .. } => vec![c],
-        Element::Inductor { l, .. } => vec![l],
+        Element::Capacitor { c, esr, esl, .. } => {
+            let mut v = vec![c];
+            if let Some(e) = esr {
+                v.push(e);
+            }
+            if let Some(e) = esl {
+                v.push(e);
+            }
+            v
+        }
+        Element::Inductor { l, dcr, .. } => {
+            let mut v = vec![l];
+            if let Some(d) = dcr {
+                v.push(d);
+            }
+            v
+        }
         Element::Diode { vf, ron, roff, .. } => vec![vf, ron, roff],
         Element::PwlSwitch { on, off, control, .. } => {
             let mut v = vec![&on.r, &off.r];
@@ -341,17 +375,38 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                     }
                 }
             }
-            Element::Capacitor { id, c, .. } => {
+            Element::Capacitor { id, c, esr, esl, .. } => {
                 if let Ok(v) = c.eval(&ir.parameters) {
                     if v <= 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: c must be > 0")));
                     }
                 }
+                if let Some(ex) = esr {
+                    if let Ok(v) = ex.eval(&ir.parameters) {
+                        if v < 0.0 {
+                            out.push(Diagnostic::error("IR-E009", format!("{id}: esr must be >= 0")));
+                        }
+                    }
+                }
+                if let Some(ex) = esl {
+                    if let Ok(v) = ex.eval(&ir.parameters) {
+                        if v < 0.0 {
+                            out.push(Diagnostic::error("IR-E009", format!("{id}: esl must be >= 0")));
+                        }
+                    }
+                }
             }
-            Element::Inductor { id, l, .. } => {
+            Element::Inductor { id, l, dcr, .. } => {
                 if let Ok(v) = l.eval(&ir.parameters) {
                     if v <= 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: l must be > 0")));
+                    }
+                }
+                if let Some(ex) = dcr {
+                    if let Ok(v) = ex.eval(&ir.parameters) {
+                        if v < 0.0 {
+                            out.push(Diagnostic::error("IR-E009", format!("{id}: dcr must be >= 0")));
+                        }
                     }
                 }
             }

@@ -1,30 +1,90 @@
 import { useMemo, useState } from "react";
-import { Activity, ChevronDown, ChevronUp, Waves } from "lucide-react";
+import {
+  Activity,
+  Calculator,
+  ChevronDown,
+  ChevronUp,
+  Columns2,
+  Layers,
+  Plus,
+  RefreshCw,
+  Rows2,
+  ShieldCheck,
+  Waves,
+  X,
+} from "lucide-react";
 import type uPlot from "uplot";
-import type { AcResponse, PopResponse, ProbeChannel, TransientResponse } from "../types";
-import { formatFreq, formatSI, formatTime } from "../lib/format";
+import type {
+  AcMode,
+  AcResponse,
+  PopResponse,
+  StabilityReport,
+  TraceSpec,
+  TransientConfig,
+  TransientResponse,
+} from "../types";
+import { formatFreq, formatSI, formatTime, parseSIInput } from "../lib/format";
+import { evalMathExpression, inferExprUnit } from "../lib/mathExpr";
 import { UplotChart, type ChartAxisSpec, type ChartSeriesSpec } from "./UplotChart";
 
 interface WaveformDockProps {
   open: boolean;
   height: number;
-  tab: "scope" | "bode";
+  tab: "scope" | "bode" | "stability";
   scopeSource: "pop" | "transient";
   pop: PopResponse | null;
   transient: TransientResponse | null;
   ac: AcResponse | null;
-  activeChannels: Set<ProbeChannel>;
+  stability: StabilityReport | null;
+  busyStability: boolean;
+  traces: TraceSpec[];
+  paneCount: number;
   themeKey: string;
   busyTransient: boolean;
-  acOpts: { fStart: number; fStop: number; pointsPerDecade: number };
+  showMetricsSidebar: boolean;
+  popCycles: number;
+  transientCfg: TransientConfig;
+  acOpts: {
+    mode: AcMode;
+    sourceId: string;
+    outputNode: string;
+    fStart: number;
+    fStop: number;
+    pointsPerDecade: number;
+  };
+  vsourceIds: string[];
+  bodeNodeOptions: string[];
+  hasControlLoop: boolean;
   onToggleOpen: () => void;
   onResize: (h: number) => void;
-  onTabChange: (t: "scope" | "bode") => void;
+  onTabChange: (t: "scope" | "bode" | "stability") => void;
+  onRefreshStability: () => void;
   onScopeSourceChange: (src: "pop" | "transient") => void;
-  onToggleChannel: (ch: ProbeChannel) => void;
-  onRunTransient: () => void;
-  onAcOptsChange: (next: { fStart: number; fStop: number; pointsPerDecade: number }) => void;
-  onRunAc: () => void;
+  onToggleTrace: (id: string) => void;
+  onRemoveTrace: (id: string) => void;
+  onCycleTracePane: (id: string) => void;
+  onAddMathTrace: (expr: string, label: string, pane: number) => void;
+  onSplitAllPanes: () => void;
+  onMergeAllPanes: () => void;
+  onAddPane: () => void;
+  onTransientCfgChange: (next: TransientConfig) => void;
+  onRunTransient: (cfgOverride?: TransientConfig) => void;
+  onAcOptsChange: (next: {
+    mode: AcMode;
+    sourceId: string;
+    outputNode: string;
+    fStart: number;
+    fStop: number;
+    pointsPerDecade: number;
+  }) => void;
+  onRunAc: (optsOverride?: {
+    mode: AcMode;
+    sourceId: string;
+    outputNode: string;
+    fStart: number;
+    fStop: number;
+    pointsPerDecade: number;
+  }) => void;
 }
 
 function adaptiveAxisLabels(splits: number[], unit: string, minDigits = 2): string[] {
@@ -37,13 +97,36 @@ function adaptiveAxisLabels(splits: number[], unit: string, minDigits = 2): stri
     Number.isFinite(step) && step > 0
       ? Math.min(6, Math.max(minDigits, Math.ceil(-Math.log10(step)) + 1))
       : minDigits;
-  return splits.map((v) => `${v.toFixed(digits)} ${unit}`);
+  return splits.map((v) => (unit ? `${v.toFixed(digits)} ${unit}` : v.toFixed(digits)));
+}
+
+function adaptiveTimeLabels(splits: number[]): string[] {
+  if (splits.length === 0) return [];
+  let step = Infinity;
+  for (let i = 1; i < splits.length; i++) {
+    const d = Math.abs(splits[i] - splits[i - 1]);
+    if (d > 0 && d < step) step = d;
+  }
+  const maxAbs = splits.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  // Choose a single consistent SI unit for the axis based on maxAbs
+  const unitSpec =
+    maxAbs >= 1
+      ? { scale: 1, sym: "s" }
+      : maxAbs >= 1e-3
+        ? { scale: 1e-3, sym: "ms" }
+        : maxAbs >= 1e-6
+          ? { scale: 1e-6, sym: "µs" }
+          : { scale: 1e-9, sym: "ns" };
+  const stepScaled = Number.isFinite(step) ? step / unitSpec.scale : 1;
+  const digits =
+    stepScaled > 0 ? Math.min(5, Math.max(1, Math.ceil(-Math.log10(stepScaled)) + 1)) : 2;
+  return splits.map((v) => `${(v / unitSpec.scale).toFixed(digits)} ${unitSpec.sym}`);
 }
 
 const LOG_FREQ_AXIS: ChartAxisSpec = {
   scale: "x",
   side: 2,
-  size: 28,
+  size: 26,
   values: (_u, splits) =>
     splits.map((v) => {
       const hz = Math.pow(10, v);
@@ -53,6 +136,20 @@ const LOG_FREQ_AXIS: ChartAxisSpec = {
     }),
 };
 
+const TRACE_COLORS = [
+  { css: "--ch1", fb: "#facc15" },
+  { css: "--ch2", fb: "#22d3ee" },
+  { css: "--ch4", fb: "#34d399" },
+  { css: "--ch3", fb: "#f472b6" },
+];
+
+function unitOfTrace(tr: TraceSpec): string {
+  if (tr.kind === "math") return inferExprUnit(tr.expr);
+  if (tr.expr.startsWith("v(")) return "V";
+  if (tr.expr.startsWith("i(")) return "A";
+  return "";
+}
+
 export function WaveformDock({
   open,
   height,
@@ -61,81 +158,218 @@ export function WaveformDock({
   pop,
   transient,
   ac,
-  activeChannels,
+  stability,
+  busyStability,
+  traces,
+  paneCount,
   themeKey,
   busyTransient,
+  showMetricsSidebar,
+  popCycles,
+  transientCfg,
   acOpts,
+  vsourceIds,
+  bodeNodeOptions,
+  hasControlLoop,
   onToggleOpen,
   onResize,
   onTabChange,
+  onRefreshStability,
   onScopeSourceChange,
-  onToggleChannel,
+  onToggleTrace,
+  onRemoveTrace,
+  onCycleTracePane,
+  onAddMathTrace,
+  onSplitAllPanes,
+  onMergeAllPanes,
+  onAddPane,
+  onTransientCfgChange,
   onRunTransient,
   onAcOptsChange,
   onRunAc,
 }: WaveformDockProps) {
   const [scopeIdx, setScopeIdx] = useState<number | null>(null);
   const [bodeIdx, setBodeIdx] = useState<number | null>(null);
+  const [showCalc, setShowCalc] = useState(false);
+  const [mathExpr, setMathExpr] = useState("v(sw) * i(S1)");
+  const [mathLabel, setMathLabel] = useState("");
+  const [mathErr, setMathErr] = useState<string | null>(null);
+  const [bodeLayout, setBodeLayout] = useState<"side" | "stack">("side");
 
-  const activeWave = scopeSource === "pop" ? pop?.waveform : transient?.waveform;
+  // Local text drafts for SI transient inputs
+  const [tStartText, setTStartText] = useState(formatSI(transientCfg.tStart, "", 3));
+  const [tEndText, setTEndText] = useState(formatSI(transientCfg.tEnd, "", 3));
+  const [hMaxText, setHMaxText] = useState(formatSI(transientCfg.hMax, "", 3));
+
+  // Sync draft text when switching example changes transientCfg
+  useMemo(() => {
+    setTStartText(transientCfg.tStart === 0 ? "0" : formatSI(transientCfg.tStart, "", 3));
+    setTEndText(formatSI(transientCfg.tEnd, "", 3));
+    setHMaxText(formatSI(transientCfg.hMax, "", 3));
+  }, [transientCfg.tStart, transientCfg.tEnd, transientCfg.hMax]);
+
+  const tiledPopWave = useMemo(() => {
+    const wf = pop?.waveform;
+    if (!wf?.t?.length) return wf;
+    const nCycles = Math.max(1, Math.min(20, Math.round(popCycles || 5)));
+    if (nCycles === 1 || wf.t.length < 2) return wf;
+    const t0 = wf.t[0];
+    const period = wf.t[wf.t.length - 1] - t0;
+    if (!(period > 0)) return wf;
+
+    const len = wf.t.length;
+    const tOut: number[] = [];
+    const voutOut: number[] = [];
+    const ilOut: number[] = [];
+    const iinOut: number[] = [];
+    const probeEntries = Object.entries(wf.probes ?? {}).filter(
+      ([, arr]) => Array.isArray(arr) && arr.length === len
+    );
+    const probesOut: Record<string, number[]> = {};
+    for (const [k] of probeEntries) probesOut[k] = [];
+
+    for (let c = 0; c < nCycles; c++) {
+      const start = c === 0 ? 0 : 1;
+      const offset = c * period;
+      for (let i = start; i < len; i++) {
+        tOut.push(wf.t[i] - t0 + offset);
+        voutOut.push(wf.vout[i]);
+        ilOut.push(wf.il[i]);
+        iinOut.push(wf.iin[i]);
+        for (const [k, arr] of probeEntries) {
+          probesOut[k].push(arr[i]);
+        }
+      }
+    }
+    return {
+      ...wf,
+      t: tOut,
+      vout: voutOut,
+      il: ilOut,
+      iin: iinOut,
+      probes: probesOut,
+    };
+  }, [pop?.waveform, popCycles]);
+
+  const activeWave = scopeSource === "pop" ? tiledPopWave : transient?.waveform;
   const activeMetrics = scopeSource === "pop" ? pop?.metrics : transient?.metrics;
 
-  const scopeData = useMemo<uPlot.AlignedData | null>(() => {
-    if (!activeWave?.t?.length) return null;
-    return [activeWave.t, activeWave.vout, activeWave.il, activeWave.iin];
+  // Build unified map of all raw probe series available in activeWave
+  const seriesMap = useMemo<Record<string, number[]>>(() => {
+    const m: Record<string, number[]> = {};
+    if (!activeWave?.t?.length) return m;
+    m["v(vout)"] = activeWave.vout;
+    m["i(L1)"] = activeWave.il;
+    m["i(V1)"] = activeWave.iin;
+    if (activeWave.probes) {
+      for (const [k, v] of Object.entries(activeWave.probes)) {
+        if (Array.isArray(v) && v.length === activeWave.t.length) {
+          m[k] = v;
+        }
+      }
+    }
+    return m;
   }, [activeWave]);
 
-  const scopeSeries = useMemo<ChartSeriesSpec[]>(
-    () => [
-      {
-        label: "v(vout)",
-        colorVar: "--ch1",
-        fallbackColor: "#facc15",
-        scale: "V",
-        show: activeChannels.has("vout"),
-      },
-      {
-        label: "i(L1)",
-        colorVar: "--ch2",
-        fallbackColor: "#22d3ee",
-        scale: "A",
-        show: activeChannels.has("il"),
-      },
-      {
-        label: "i(Vin)",
-        colorVar: "--ch3",
-        fallbackColor: "#f472b6",
-        scale: "A",
-        show: activeChannels.has("iin"),
-        width: 1.3,
-      },
-    ],
-    [activeChannels]
-  );
+  // Resolve each trace into numeric arrays
+  const resolvedTraces = useMemo(() => {
+    const len = activeWave?.t?.length ?? 0;
+    return traces.map((tr, idx) => {
+      const color = TRACE_COLORS[idx % TRACE_COLORS.length];
+      if (!len) return { trace: tr, color, values: null as number[] | null, error: null as string | null };
+      if (tr.kind === "probe") {
+        const arr = seriesMap[tr.expr] ?? null;
+        return {
+          trace: tr,
+          color,
+          values: arr,
+          error: arr ? null : `等待采样 ${tr.expr}`,
+        };
+      }
+      const ev = evalMathExpression(tr.expr, seriesMap, len);
+      return { trace: tr, color, values: ev.values, error: ev.error };
+    });
+  }, [traces, seriesMap, activeWave]);
 
-  const scopeAxes = useMemo<ChartAxisSpec[]>(
-    () => [
-      {
-        scale: "x",
-        side: 2,
-        size: 28,
-        values: (_u, splits) => splits.map((s) => formatSI(s, "s", 2)),
-      },
-      {
-        scale: "V",
-        side: 3,
-        size: 68,
-        values: (_u, splits) => adaptiveAxisLabels(splits, "V", 2),
-      },
-      {
-        scale: "A",
-        side: 1,
-        size: 60,
-        values: (_u, splits) => adaptiveAxisLabels(splits, "A", 2),
-      },
-    ],
-    []
-  );
+  // Group traces by pane index (0..paneCount-1)
+  const panes = useMemo(() => {
+    const tArr = activeWave?.t ?? [];
+    const list: Array<{
+      paneIdx: number;
+      items: typeof resolvedTraces;
+      data: uPlot.AlignedData | null;
+      series: ChartSeriesSpec[];
+      axes: ChartAxisSpec[];
+    }> = [];
+
+    for (let p = 0; p < paneCount; p++) {
+      const items = resolvedTraces.filter((r) => r.trace.pane === p && r.trace.enabled);
+      const ready = items.filter((r) => r.values && r.values.length === tArr.length);
+
+      if (tArr.length === 0 || ready.length === 0) {
+        list.push({ paneIdx: p, items, data: null, series: [], axes: [] });
+        continue;
+      }
+
+      // Collect distinct physical units in this pane (up to 2 Y axes: left & right)
+      const units: string[] = [];
+      for (const r of ready) {
+        const u = unitOfTrace(r.trace);
+        if (!units.includes(u)) units.push(u);
+      }
+      const primaryUnit = units[0] ?? "";
+      const secondaryUnit = units[1];
+
+      const cols: number[][] = [tArr];
+      const series: ChartSeriesSpec[] = [];
+      for (const r of ready) {
+        cols.push(r.values!);
+        const u = unitOfTrace(r.trace);
+        const scaleKey = secondaryUnit !== undefined && u === secondaryUnit ? "y2" : "y1";
+        series.push({
+          label: r.trace.label,
+          colorVar: r.color.css,
+          fallbackColor: r.color.fb,
+          scale: scaleKey,
+          width: 1.55,
+          dash: r.trace.expr.startsWith("s(") ? [5, 3] : undefined,
+        });
+      }
+
+      const axes: ChartAxisSpec[] = [
+        {
+          scale: "x",
+          side: 2,
+          size: p === paneCount - 1 ? 26 : 18,
+          values: (_u, splits) =>
+            p === paneCount - 1 ? adaptiveTimeLabels(splits) : splits.map(() => ""),
+        },
+        {
+          scale: "y1",
+          side: 3,
+          size: 66,
+          values: (_u, splits) => adaptiveAxisLabels(splits, primaryUnit, 2),
+        },
+      ];
+      if (secondaryUnit !== undefined) {
+        axes.push({
+          scale: "y2",
+          side: 1,
+          size: 60,
+          values: (_u, splits) => adaptiveAxisLabels(splits, secondaryUnit, 2),
+        });
+      }
+
+      list.push({
+        paneIdx: p,
+        items,
+        data: cols as unknown as uPlot.AlignedData,
+        series,
+        axes,
+      });
+    }
+    return list;
+  }, [resolvedTraces, paneCount, activeWave]);
 
   const bodeMagData = useMemo<uPlot.AlignedData | null>(() => {
     if (!ac?.points?.length) return null;
@@ -179,18 +413,34 @@ export function WaveformDock({
     []
   );
 
-  const scopeCursorReadout =
-    activeWave && scopeIdx !== null && scopeIdx < activeWave.t.length
-      ? {
-          t: activeWave.t[scopeIdx],
-          vout: activeWave.vout[scopeIdx],
-          il: activeWave.il[scopeIdx],
-          iin: activeWave.iin[scopeIdx],
-        }
-      : null;
-
   const bodeCursorPoint =
     ac?.points && bodeIdx !== null && bodeIdx < ac.points.length ? ac.points[bodeIdx] : null;
+
+  function commitTransientControls(partial?: Partial<TransientConfig>) {
+    const ts = parseSIInput(tStartText);
+    const te = parseSIInput(tEndText);
+    const hm = parseSIInput(hMaxText);
+    const next: TransientConfig = {
+      ...transientCfg,
+      ...(ts !== null && ts >= 0 ? { tStart: ts } : {}),
+      ...(te !== null && te > 0 ? { tEnd: te } : {}),
+      ...(hm !== null && hm > 0 ? { hMax: hm } : {}),
+      ...(partial ?? {}),
+    };
+    onTransientCfgChange(next);
+    onRunTransient(next);
+  }
+
+  function handleAddMath() {
+    const expr = mathExpr.trim();
+    if (!expr) {
+      setMathErr("请输入表达式");
+      return;
+    }
+    setMathErr(null);
+    onAddMathTrace(expr, mathLabel.trim() || expr, Math.max(0, paneCount - 1));
+    setMathLabel("");
+  }
 
   return (
     <section className="dock" style={{ height: open ? height : 38 }}>
@@ -204,7 +454,7 @@ export function WaveformDock({
           const y0 = e.clientY;
           const h0 = height;
           const onMove = (ev: MouseEvent) => {
-            const next = Math.max(180, Math.min(window.innerHeight - 160, h0 + y0 - ev.clientY));
+            const next = Math.max(190, Math.min(window.innerHeight - 140, h0 + y0 - ev.clientY));
             onResize(next);
           };
           const onUp = () => {
@@ -216,6 +466,7 @@ export function WaveformDock({
         }}
       />
 
+      {/* Row 1: Mode switcher + Trace controls / AC controls */}
       <div className="dock-head">
         <div className="seg" role="tablist" aria-label="波形分析视图">
           <button
@@ -240,7 +491,19 @@ export function WaveformDock({
               if (!open) onToggleOpen();
             }}
           >
-            <Activity size={13} /> 波特图 (AC)
+            <Activity size={13} /> 波特图
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "stability"}
+            className={tab === "stability" ? "active" : ""}
+            onClick={() => {
+              onTabChange("stability");
+              if (!open) onToggleOpen();
+            }}
+          >
+            <ShieldCheck size={13} /> 稳定性
           </button>
         </div>
 
@@ -251,9 +514,9 @@ export function WaveformDock({
                 type="button"
                 className={scopeSource === "pop" ? "active" : ""}
                 onClick={() => onScopeSourceChange("pop")}
-                title="POP 周期稳态单周期波形"
+                title={`POP 周期稳态（显示 ${popCycles} 个稳态开关周期，可在设置中调整）`}
               >
-                POP 稳态
+                POP 稳态 ({popCycles}T)
               </button>
               <button
                 type="button"
@@ -262,46 +525,111 @@ export function WaveformDock({
                   onScopeSourceChange("transient");
                   if (!transient && !busyTransient) onRunTransient();
                 }}
-                title="完整瞬态启动波形 (POST /api/transient)"
+                title="瞬态仿真（可自定义时间窗、步长与点数）"
               >
-                {busyTransient ? "瞬态运行中…" : "完整瞬态"}
+                {busyTransient ? "瞬态中…" : "瞬态"}
               </button>
             </div>
 
-            {scopeSource === "transient" && (
+            <div className="btn-group">
               <button
                 type="button"
                 className="btn btn-xs"
-                onClick={onRunTransient}
-                disabled={busyTransient}
+                onClick={onSplitAllPanes}
+                title="每条曲线独立一个 Plot 子图（同步时间轴）"
               >
-                重跑瞬态
+                <Rows2 size={12} /> 分图
               </button>
-            )}
-
-            <div className="channel-pills" role="group" aria-label="示波器通道开关">
-              {(
-                [
-                  { id: "vout", label: "v(vout)", cls: "ch1" },
-                  { id: "il", label: "i(L1)", cls: "ch2" },
-                  { id: "iin", label: "i(Vin)", cls: "ch3" },
-                ] as const
-              ).map((ch) => (
-                <button
-                  key={ch.id}
-                  type="button"
-                  className={`ch-pill ${ch.cls} ${activeChannels.has(ch.id) ? "on" : ""}`}
-                  onClick={() => onToggleChannel(ch.id)}
-                >
-                  <span className="swatch" />
-                  {ch.label}
-                </button>
-              ))}
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={onMergeAllPanes}
+                title="将所有曲线合并到同一个 Plot 中叠图"
+              >
+                <Layers size={12} /> 合图
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={onAddPane}
+                title="新增一个空白 Plot 窗格（点击曲线上的 P1/P2 可分配）"
+              >
+                <Plus size={12} /> Plot
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs ${showCalc ? "primary" : ""}`}
+                onClick={() => setShowCalc((v) => !v)}
+                title="打开波形计算器，输入数学表达式生成新曲线"
+              >
+                <Calculator size={12} /> ƒx 计算器
+              </button>
             </div>
           </>
-        ) : (
+        ) : tab === "bode" ? (
           <div className="ac-controls">
-            <span className="badge-soft">{ac?.mode ? ac.mode.toUpperCase() : "AUTO"}</span>
+            <select
+              className="input-xs"
+              style={{ width: 112 }}
+              aria-label="AC 传递函数模式"
+              value={acOpts.mode}
+              onChange={(e) => {
+                const next = { ...acOpts, mode: e.target.value as AcMode };
+                onAcOptsChange(next);
+                onRunAc(next);
+              }}
+            >
+              <option value="auto">AUTO</option>
+              <option value="gvd">Gvd (占空比→输出)</option>
+              {hasControlLoop && <option value="gvr">Gvr (参考→输出)</option>}
+              {hasControlLoop && <option value="loop_gain">T(s) 环路增益</option>}
+            </select>
+
+            {(acOpts.mode === "gvr" || acOpts.mode === "loop_gain" || (acOpts.mode === "auto" && hasControlLoop)) &&
+              vsourceIds.length > 0 && (
+                <label className="inline-field">
+                  <span>~AC源</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 68 }}
+                    value={acOpts.sourceId}
+                    onChange={(e) => {
+                      const next = { ...acOpts, sourceId: e.target.value };
+                      onAcOptsChange(next);
+                      onRunAc(next);
+                    }}
+                  >
+                    {vsourceIds.map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+            {bodeNodeOptions.length > 0 && (
+              <label className="inline-field" title="选择 Bode 探针夹在电路中的哪个节点">
+                <span>Bode探针</span>
+                <select
+                  className="input-xs"
+                  style={{ width: 76 }}
+                  value={acOpts.outputNode}
+                  onChange={(e) => {
+                    const next = { ...acOpts, outputNode: e.target.value };
+                    onAcOptsChange(next);
+                    onRunAc(next);
+                  }}
+                >
+                  {bodeNodeOptions.map((n) => (
+                    <option key={n} value={n}>
+                      v({n})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             <label className="inline-field">
               <span>fStart</span>
               <input
@@ -331,7 +659,7 @@ export function WaveformDock({
               <input
                 type="number"
                 className="input-xs numeric"
-                style={{ width: 52 }}
+                style={{ width: 48 }}
                 value={acOpts.pointsPerDecade}
                 min={5}
                 max={200}
@@ -343,22 +671,53 @@ export function WaveformDock({
                 }
               />
             </label>
-            <button type="button" className="btn btn-xs primary" onClick={onRunAc}>
+            <button type="button" className="btn btn-xs primary" onClick={() => onRunAc()}>
               扫频
             </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => setBodeLayout((l) => (l === "side" ? "stack" : "side"))}
+              title="切换幅频/相频并排或上下分图"
+            >
+              {bodeLayout === "side" ? <Rows2 size={12} /> : <Columns2 size={12} />}
+            </button>
+          </div>
+        ) : (
+          <div className="btn-group">
+            <button
+              type="button"
+              className="btn btn-xs primary"
+              disabled={busyStability}
+              onClick={onRefreshStability}
+            >
+              <RefreshCw size={11} /> {busyStability ? "分析中…" : "重新分析"}
+            </button>
+            {stability && (
+              <span className={`stab-inline-pill ${stability.overall_health}`}>
+                {stability.overall_health === "HEALTHY"
+                  ? "稳定"
+                  : stability.overall_health === "MARGINAL"
+                    ? "裕度偏低"
+                    : "失稳 / 次谐波风险"}
+              </span>
+            )}
           </div>
         )}
 
         <span className="spacer" />
 
-        {tab === "scope" && scopeCursorReadout ? (
+        {tab === "scope" && activeWave && scopeIdx !== null && scopeIdx < activeWave.t.length ? (
           <div className="cursor-bar numeric">
-            <span>t={formatTime(scopeCursorReadout.t)}</span>
-            <span className="c1">Vout={scopeCursorReadout.vout.toFixed(4)}V</span>
-            <span className="c2">IL={scopeCursorReadout.il.toFixed(4)}A</span>
-            {activeChannels.has("iin") && (
-              <span className="c3">Iin={scopeCursorReadout.iin.toFixed(4)}A</span>
-            )}
+            <span>t={formatTime(activeWave.t[scopeIdx])}</span>
+            {resolvedTraces
+              .filter((r) => r.trace.enabled && r.values && scopeIdx < r.values.length)
+              .slice(0, 4)
+              .map((r) => (
+                <span key={r.trace.id} style={{ color: `var(${r.color.css})` }}>
+                  {r.trace.label}={formatSI(r.values![scopeIdx], unitOfTrace(r.trace), 4)}
+                </span>
+              ))}
           </div>
         ) : tab === "bode" && bodeCursorPoint ? (
           <div className="cursor-bar numeric">
@@ -366,6 +725,10 @@ export function WaveformDock({
             <span className="c1">Mag={bodeCursorPoint.magDb.toFixed(2)} dB</span>
             <span className="c2">Phase={bodeCursorPoint.phaseDeg.toFixed(1)}°</span>
           </div>
+        ) : tab === "bode" && ac?.sourceLabel ? (
+          <span className="muted numeric">
+            {ac.sourceLabel} → v({ac.outputNode ?? "vout"})
+          </span>
         ) : null}
 
         <button
@@ -373,80 +736,274 @@ export function WaveformDock({
           className="btn btn-xs"
           onClick={onToggleOpen}
           aria-expanded={open}
-          title={open ? "折叠示波器面板" : "展开示波器面板"}
         >
           {open ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
           {open ? "折叠" : "展开"}
         </button>
       </div>
 
+      {/* Sub-bar: Traces + Transient settings + Math Calculator */}
+      {open && tab === "scope" && (
+        <div className="dock-subbar">
+          <div className="trace-list">
+            {resolvedTraces.map(({ trace, color }) => (
+              <div
+                key={trace.id}
+                className={`trace-chip ${trace.enabled ? "on" : ""}`}
+                title={`${trace.kind === "math" ? "计算器公式" : "探针"}: ${trace.expr}`}
+              >
+                <button
+                  type="button"
+                  className="trace-toggle"
+                  onClick={() => onToggleTrace(trace.id)}
+                >
+                  <span className="swatch" style={{ background: `var(${color.css})` }} />
+                  <span>{trace.label}</span>
+                </button>
+                <button
+                  type="button"
+                  className="trace-pane-btn"
+                  onClick={() => onCycleTracePane(trace.id)}
+                  title="点击切换该曲线所在的 Plot 窗格（实现自由分图/合图）"
+                >
+                  P{trace.pane + 1}
+                </button>
+                <button
+                  type="button"
+                  className="trace-del"
+                  onClick={() => onRemoveTrace(trace.id)}
+                  aria-label={`移除 ${trace.label}`}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {scopeSource === "transient" && (
+            <div className="tran-controls">
+              <label className="inline-field">
+                <span>tStart</span>
+                <input
+                  className="input-xs numeric"
+                  style={{ width: 54 }}
+                  value={tStartText}
+                  onChange={(e) => setTStartText(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransientControls()}
+                />
+              </label>
+              <label className="inline-field">
+                <span>tEnd</span>
+                <input
+                  className="input-xs numeric"
+                  style={{ width: 56 }}
+                  value={tEndText}
+                  onChange={(e) => setTEndText(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransientControls()}
+                />
+              </label>
+              <label className="inline-field">
+                <span>hMax</span>
+                <input
+                  className="input-xs numeric"
+                  style={{ width: 54 }}
+                  value={hMaxText}
+                  onChange={(e) => setHMaxText(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransientControls()}
+                />
+              </label>
+              <label className="inline-field">
+                <span>窗口</span>
+                <select
+                  className="input-xs"
+                  style={{ width: 88 }}
+                  value={transientCfg.windowCycles}
+                  onChange={(e) =>
+                    commitTransientControls({ windowCycles: Number(e.target.value) })
+                  }
+                  title="仅查看末 N 周期可彻底消除长瞬态压缩造成的混叠拍频"
+                >
+                  <option value={0}>完整瞬态</option>
+                  <option value={4}>末 4 周期</option>
+                  <option value={8}>末 8 周期</option>
+                  <option value={20}>末 20 周期</option>
+                </select>
+              </label>
+              <label className="inline-field">
+                <span>点数</span>
+                <select
+                  className="input-xs numeric"
+                  style={{ width: 72 }}
+                  value={transientCfg.maxPoints}
+                  onChange={(e) =>
+                    commitTransientControls({ maxPoints: Number(e.target.value) })
+                  }
+                >
+                  <option value={2000}>2000</option>
+                  <option value={6000}>6000</option>
+                  <option value={15000}>15000</option>
+                  <option value={0}>全量</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                className="btn btn-xs primary"
+                disabled={busyTransient}
+                onClick={() => commitTransientControls()}
+              >
+                应用
+              </button>
+              {activeWave?.nPoints !== undefined && (
+                <span className="muted numeric">
+                  {activeWave.nPoints}/{activeWave.sourcePoints} pts
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {open && tab === "scope" && showCalc && (
+        <div className="calc-bar">
+          <span className="muted">ƒx</span>
+          <input
+            type="text"
+            className="input-xs numeric"
+            style={{ width: 240 }}
+            value={mathExpr}
+            onChange={(e) => setMathExpr(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleAddMath()}
+            placeholder="例如 v(sw) * i(S1) 或 v(vin) - v(vout)"
+          />
+          <input
+            type="text"
+            className="input-xs"
+            style={{ width: 110 }}
+            value={mathLabel}
+            onChange={(e) => setMathLabel(e.target.value)}
+            placeholder="曲线名（可选）"
+          />
+          <button type="button" className="btn btn-xs primary" onClick={handleAddMath}>
+            添加计算曲线
+          </button>
+          <div className="btn-group">
+            {[
+              { label: "开关功率", expr: "v(sw) * i(S1)" },
+              { label: "输入输出压差", expr: "v(vin) - v(vout)" },
+              { label: "电感电流平方", expr: "i(L1) ^ 2" },
+            ].map((q) => (
+              <button
+                key={q.label}
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setMathExpr(q.expr)}
+              >
+                {q.label}
+              </button>
+            ))}
+          </div>
+          {mathErr && <span className="c3 muted">{mathErr}</span>}
+        </div>
+      )}
+
       {open && (
         <div className="dock-body">
           {tab === "scope" ? (
             <>
-              <div className="dock-pane dock-pane-main">
-                <UplotChart
-                  data={scopeData}
-                  series={scopeSeries}
-                  axes={scopeAxes}
-                  themeKey={themeKey}
-                  onCursorIndex={setScopeIdx}
-                  emptyText={
-                    scopeSource === "transient"
-                      ? "点击“完整瞬态”运行启动瞬态仿真"
-                      : "点击顶部“运行 (R)”或拖动右侧参数滑块实时查看 POP 稳态波形"
-                  }
-                />
+              <div className="multi-pane-stack">
+                {panes.map((pane) => (
+                  <div key={pane.paneIdx} className="dock-pane">
+                    <div
+                      className="pane-bar"
+                      title="点击波形图后支持键盘操控：←/→ 平移 · +/- 缩放 · 0 复位"
+                    >
+                      <span className="pane-id">Plot {pane.paneIdx + 1}</span>
+                      <span className="pane-traces numeric">
+                        {pane.items.length > 0
+                          ? pane.items.map((r) => r.trace.label).join(" · ")
+                          : "空窗格"}
+                      </span>
+                    </div>
+                    <UplotChart
+                      data={pane.data}
+                      series={pane.series}
+                      axes={pane.axes}
+                      themeKey={themeKey}
+                      syncKey="velopwl-scope"
+                      onCursorIndex={setScopeIdx}
+                      emptyText={
+                        scopeSource === "transient"
+                          ? "点击“应用”运行瞬态仿真，或用探针(P)点击连线/器件添加波形"
+                          : "点击顶部“运行 (R)”查看 POP 稳态波形"
+                      }
+                    />
+                  </div>
+                ))}
               </div>
-              <aside className="metrics-strip">
-                <div className="metric-card">
-                  <span className="m-label">工作模式</span>
-                  <strong className={`m-val ${activeMetrics?.mode === "CCM" ? "c4" : "c1"}`}>
-                    {activeMetrics?.mode ?? "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">Vout 均值</span>
-                  <strong className="m-val numeric">
-                    {activeMetrics ? `${activeMetrics.vout_avg.toFixed(4)} V` : "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">输出纹波 Vpp</span>
-                  <strong className="m-val numeric">
-                    {activeMetrics ? formatSI(activeMetrics.vout_ripple_pp, "V", 3) : "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">电感电流 IL</span>
-                  <strong className="m-val numeric">
-                    {activeMetrics
-                      ? `${activeMetrics.il_valley.toFixed(3)} ~ ${activeMetrics.il_peak.toFixed(3)} A`
-                      : "—"}
-                  </strong>
-                </div>
-                {scopeSource === "pop" && pop ? (
+
+              {showMetricsSidebar && (
+                <aside className="metrics-strip">
                   <div className="metric-card">
-                    <span className="m-label">POP 收敛</span>
-                    <strong className="m-val numeric muted">
-                      {pop.iterations} iter · {pop.elapsedMs.toFixed(2)} ms
+                    <span className="m-label">模式 / Vout 均值</span>
+                    <strong className="m-val numeric">
+                      <span className={activeMetrics?.mode === "CCM" ? "c4" : "c1"}>
+                        {activeMetrics?.mode ?? "—"}
+                      </span>
+                      {" · "}
+                      {activeMetrics ? `${activeMetrics.vout_avg.toFixed(4)} V` : "—"}
                     </strong>
                   </div>
-                ) : scopeSource === "transient" && transient ? (
                   <div className="metric-card">
-                    <span className="m-label">瞬态统计</span>
-                    <strong className="m-val numeric muted">
-                      {transient.stats.steps.toLocaleString()} steps · {transient.stats.events} ev
+                    <span className="m-label">纹波 Vpp</span>
+                    <strong className="m-val numeric">
+                      {activeMetrics ? formatSI(activeMetrics.vout_ripple_pp, "V", 3) : "—"}
                     </strong>
                   </div>
-                ) : null}
-              </aside>
+                  <div className="metric-card">
+                    <span className="m-label">电感电流 IL (谷~峰)</span>
+                    <strong className="m-val numeric">
+                      {activeMetrics
+                        ? `${activeMetrics.il_valley.toFixed(2)}~${activeMetrics.il_peak.toFixed(2)} A`
+                        : "—"}
+                    </strong>
+                  </div>
+                  <div className="metric-card">
+                    <span className="m-label">效率 η / 功率</span>
+                    <strong className="m-val numeric">
+                      {activeMetrics?.efficiency_pct !== undefined &&
+                      activeMetrics.p_in_w &&
+                      activeMetrics.p_in_w > 0 ? (
+                        <>
+                          <span className="c4">{activeMetrics.efficiency_pct.toFixed(2)}%</span>
+                          {" · "}
+                          {activeMetrics.p_out_w?.toFixed(2)}/{activeMetrics.p_in_w.toFixed(2)}W
+                        </>
+                      ) : (
+                        "—"
+                      )}
+                    </strong>
+                  </div>
+                  <div className="metric-card">
+                    <span className="m-label">损耗 (SW / D / ESR+DCR)</span>
+                    <strong className="m-val numeric muted">
+                      {activeMetrics?.loss_breakdown
+                        ? `${formatSI(activeMetrics.loss_breakdown.switch_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.diode_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.resistor_other_w, "W", 2)}`
+                        : "—"}
+                    </strong>
+                  </div>
+                </aside>
+              )}
             </>
-          ) : (
+          ) : tab === "bode" ? (
             <>
-              <div className="bode-split">
+              <div className={`bode-split ${bodeLayout === "stack" ? "is-stack" : ""}`}>
                 <div className="dock-pane">
-                  <span className="pane-tag">幅频特性 |G(jω)| (dB)</span>
+                  <div className="pane-bar" title="点击聚焦后支持 ←/→ 平移、+/- 缩放、0 复位">
+                    <span className="pane-id">幅频 |G(jω)| (dB)</span>
+                    <span className="pane-traces numeric">
+                      {ac?.sourceLabel ? `${ac.sourceLabel} → v(${ac.outputNode ?? "vout"})` : ""}
+                    </span>
+                  </div>
                   <UplotChart
                     data={bodeMagData}
                     series={bodeMagSeries}
@@ -458,7 +1015,15 @@ export function WaveformDock({
                   />
                 </div>
                 <div className="dock-pane">
-                  <span className="pane-tag">相频特性 ∠G(jω) (°)</span>
+                  <div className="pane-bar">
+                    <span className="pane-id">相频 ∠G(jω) (°)</span>
+                    <span className="pane-traces numeric">
+                      {ac?.fcHz ? `fc=${formatFreq(ac.fcHz)}` : ""}
+                      {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
+                        ? ` · PM=${ac.phaseMarginDeg.toFixed(1)}°`
+                        : ""}
+                    </span>
+                  </div>
                   <UplotChart
                     data={bodePhaseData}
                     series={bodePhaseSeries}
@@ -470,45 +1035,193 @@ export function WaveformDock({
                   />
                 </div>
               </div>
-              <aside className="metrics-strip">
-                <div className="metric-card">
-                  <span className="m-label">传递函数</span>
-                  <strong className="m-val">
-                    {ac?.mode === "gvr" ? "Gvr (闭环)" : ac?.mode === "gvd" ? "Gvd (开环)" : "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">DC 增益</span>
-                  <strong className="m-val numeric">
-                    {ac ? `${ac.dcGainDb.toFixed(2)} dB` : "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">谐振峰 f0</span>
-                  <strong className="m-val numeric">
-                    {ac?.resonantPeakHz ? formatFreq(ac.resonantPeakHz) : "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">穿越频率 fc</span>
-                  <strong className="m-val numeric">
-                    {ac?.fcHz ? formatFreq(ac.fcHz) : "—"}
-                  </strong>
-                </div>
-                <div className="metric-card">
-                  <span className="m-label">相位 / 增益裕度</span>
-                  <strong className="m-val numeric">
-                    {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
-                      ? `${ac.phaseMarginDeg.toFixed(1)}°`
-                      : "—"}{" "}
-                    /{" "}
-                    {ac?.gainMarginDb !== null && ac?.gainMarginDb !== undefined
-                      ? `${ac.gainMarginDb.toFixed(1)} dB`
-                      : "—"}
-                  </strong>
-                </div>
-              </aside>
+
+              {showMetricsSidebar && (
+                <aside className="metrics-strip">
+                  <div className="metric-card">
+                    <span className="m-label">传递函数</span>
+                    <strong className="m-val">
+                      {ac?.mode === "loop_gain"
+                        ? "T(s) 环路增益"
+                        : ac?.mode === "gvr"
+                          ? "Gvr (闭环)"
+                          : ac?.mode === "gvd"
+                            ? "Gvd (开环)"
+                            : "—"}
+                    </strong>
+                  </div>
+                  <div className="metric-card">
+                    <span className="m-label">DC 增益</span>
+                    <strong className="m-val numeric">
+                      {ac ? `${ac.dcGainDb.toFixed(2)} dB` : "—"}
+                    </strong>
+                  </div>
+                  <div className="metric-card">
+                    <span className="m-label">谐振峰 f0</span>
+                    <strong className="m-val numeric">
+                      {ac?.resonantPeakHz ? formatFreq(ac.resonantPeakHz) : "—"}
+                    </strong>
+                  </div>
+                  <div className="metric-card">
+                    <span className="m-label">穿越频率 fc</span>
+                    <strong className="m-val numeric">
+                      {ac?.fcHz ? formatFreq(ac.fcHz) : "—"}
+                    </strong>
+                  </div>
+                  <div className="metric-card">
+                    <span className="m-label">相位 / 增益裕度</span>
+                    <strong className="m-val numeric">
+                      {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
+                        ? `${ac.phaseMarginDeg.toFixed(1)}°`
+                        : "—"}{" "}
+                      /{" "}
+                      {ac?.gainMarginDb !== null && ac?.gainMarginDb !== undefined
+                        ? `${ac.gainMarginDb.toFixed(1)} dB`
+                        : "—"}
+                    </strong>
+                  </div>
+                </aside>
+              )}
             </>
+          ) : (
+            <div className="stability-dock-view">
+              {stability ? (
+                <>
+                  <div className="stab-summary-grid">
+                    <div className="metric-card">
+                      <span className="m-label">最大 Floquet 模 |λ|max</span>
+                      <strong className={`m-val numeric ${stability.floquet_stable ? "c4" : "c3"}`}>
+                        {stability.max_floquet_mag.toFixed(4)}
+                      </strong>
+                      <span className="muted">
+                        {stability.floquet_stable ? "位于单位圆内" : "触及或越出单位圆"}
+                      </span>
+                    </div>
+                    <div className="metric-card">
+                      <span className="m-label">主导阻尼比 ζ / 模态频率</span>
+                      <strong className="m-val numeric">
+                        {stability.dominant_damping_ratio !== null
+                          ? stability.dominant_damping_ratio.toFixed(3)
+                          : "过阻尼"}
+                        {stability.dominant_osc_freq_hz
+                          ? ` · ${formatFreq(stability.dominant_osc_freq_hz)}`
+                          : ""}
+                      </strong>
+                      <span className="muted">{stability.damping_classification}</span>
+                    </div>
+                    <div className="metric-card">
+                      <span className="m-label">次谐波 / 倍周期检测</span>
+                      <strong className={`m-val ${stability.subharmonic_risk ? "c3" : "c4"}`}>
+                        {stability.subharmonic_risk ? "存在风险" : "安全"}
+                      </strong>
+                      <span className="muted">
+                        {stability.subharmonic_reason ?? "无负实轴 λ→−1 分岔趋势"}
+                      </span>
+                    </div>
+                    <div className="metric-card">
+                      <span className="m-label">单周期多跳 / 抖振</span>
+                      <strong
+                        className={`m-val ${stability.cycle_events.multi_toggle_detected ? "c3" : "c4"}`}
+                      >
+                        {stability.cycle_events.multi_toggle_detected ? "检测到多跳" : "切换干净"}
+                      </strong>
+                      <span className="muted numeric">
+                        时钟 {stability.cycle_events.clock_edges} · 比较器{" "}
+                        {stability.cycle_events.comparator_events} · 二极管{" "}
+                        {stability.cycle_events.diode_toggles}
+                      </span>
+                    </div>
+                    {stability.ac_summary && (
+                      <>
+                        <div className="metric-card">
+                          <span className="m-label">
+                            AC ({stability.ac_summary.mode.toUpperCase()}) 穿越 / 最差 fc
+                          </span>
+                          <strong className="m-val numeric">
+                            {stability.ac_summary.crossings_count} 次 ·{" "}
+                            {stability.ac_summary.worst_fc_hz
+                              ? formatFreq(stability.ac_summary.worst_fc_hz)
+                              : "—"}
+                          </strong>
+                          <span
+                            className={
+                              stability.ac_summary.secondary_crossing_risk ? "c3 muted" : "muted"
+                            }
+                          >
+                            {stability.ac_summary.secondary_crossing_risk
+                              ? "存在 LC 谐振二次穿越风险"
+                              : "单次 0 dB 穿越"}
+                          </span>
+                        </div>
+                        <div className="metric-card">
+                          <span className="m-label">最差相位 / 增益裕度</span>
+                          <strong
+                            className={`m-val numeric ${
+                              (stability.ac_summary.worst_phase_margin_deg ?? 90) < 45 ? "c3" : "c4"
+                            }`}
+                          >
+                            {stability.ac_summary.worst_phase_margin_deg !== null
+                              ? `${stability.ac_summary.worst_phase_margin_deg.toFixed(1)}°`
+                              : "—"}{" "}
+                            /{" "}
+                            {stability.ac_summary.gain_margin_db !== null
+                              ? `${stability.ac_summary.gain_margin_db.toFixed(1)} dB`
+                              : "—"}
+                          </strong>
+                          <span className={stability.ac_summary.rhpz_suspected ? "c1 muted" : "muted"}>
+                            {stability.ac_summary.rhpz_suspected
+                              ? "存在右半平面零点 (RHPZ)"
+                              : `最小相位 ${stability.ac_summary.min_phase_deg.toFixed(0)}°`}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="stab-detail-cols">
+                    <div className="table-wrap" style={{ flex: 1 }}>
+                      <table className="data-table numeric">
+                        <thead>
+                          <tr>
+                            <th>Floquet Re</th>
+                            <th>Im</th>
+                            <th>|λ|</th>
+                            <th>fn</th>
+                            <th>ζ</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {stability.floquet_modes.slice(0, 6).map((m, i) => (
+                            <tr key={i}>
+                              <td>{m.re.toFixed(4)}</td>
+                              <td>{m.im.toFixed(4)}</td>
+                              <td className={m.mag >= 1.0 ? "c3" : ""}>{m.mag.toFixed(4)}</td>
+                              <td>{m.natural_freq_hz ? formatFreq(m.natural_freq_hz) : "—"}</td>
+                              <td>{m.damping_ratio !== null ? m.damping_ratio.toFixed(2) : "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {stability.recommendations.length > 0 && (
+                      <div className="stab-rec-box">
+                        <div className="section-label">诊断建议</div>
+                        <ul className="rec-list">
+                          {stability.recommendations.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="chart-empty muted">
+                  {busyStability ? "正在计算 Floquet 特征值与 AC 环路裕度…" : "点击「重新分析」或运行仿真查看定量稳定性报告"}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}

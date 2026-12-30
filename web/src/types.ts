@@ -54,12 +54,26 @@ export interface Diagnostic {
   nodes?: string[];
 }
 
+export interface LossBreakdown {
+  switch_cond_w: number;
+  diode_cond_w: number;
+  resistor_other_w: number;
+}
+
 export interface SimMetrics {
   mode: string;
   vout_avg: number;
   vout_ripple_pp: number;
+  vout_min?: number;
+  vout_max?: number;
   il_peak: number;
   il_valley: number;
+  il_rms?: number;
+  p_in_w?: number;
+  p_out_w?: number;
+  p_loss_w?: number;
+  efficiency_pct?: number;
+  loss_breakdown?: LossBreakdown;
 }
 
 export interface WaveformData {
@@ -67,6 +81,7 @@ export interface WaveformData {
   vout: number[];
   il: number[];
   iin: number[];
+  probes?: Record<string, number[]>;
   nPoints?: number;
   sourcePoints?: number;
 }
@@ -111,8 +126,12 @@ export interface AcPoint {
   im: number;
 }
 
+export type AcMode = "auto" | "gvd" | "gvr" | "loop_gain";
+
 export interface AcResponse {
-  mode: "gvd" | "gvr" | string;
+  mode: AcMode | string;
+  sourceLabel?: string;
+  outputNode?: string;
   converged: boolean;
   points: AcPoint[];
   dcGainDb: number;
@@ -160,3 +179,86 @@ export interface ValidateResponse {
 }
 
 export type ProbeChannel = "vout" | "il" | "iin";
+export type ProbeSubMode = "auto" | "voltage" | "current";
+
+export interface TraceSpec {
+  id: string;
+  label: string;
+  kind: "probe" | "math";
+  expr: string; // e.g. "v(vout)", "i(L1)", "s(dctrl)", or "v(sw)*i(S1)"
+  pane: number; // 0, 1, 2...
+  enabled: boolean;
+}
+
+export interface TransientConfig {
+  tStart: number;
+  tEnd: number;
+  hMax: number;
+  maxPoints: number;
+  windowCycles: number; // 0 = full transient, >0 = last N switching cycles (alias-free)
+}
+
+export interface ViewSettings {
+  cleanSchematic: boolean; // true = open transparent schematic symbols (no dark boxes)
+  showMinimap: boolean;
+  showLegend: boolean;
+  showProbeBadges: boolean;
+  showAcMarkers: boolean;
+  showMetricsSidebar: boolean;
+  showPalette: boolean;
+  popCycles: number; // number of steady-state switching cycles to display in POP scope (default 5)
+}
+
+export interface FloquetMode {
+  re: number;
+  im: number;
+  mag: number;
+  angle_deg: number;
+  natural_freq_hz: number | null;
+  damping_ratio: number | null;
+}
+
+export interface StabilityReport {
+  pop_converged: boolean;
+  pop_residual: number;
+  switching_freq_hz: number | null;
+  max_floquet_mag: number;
+  floquet_stable: boolean;
+  floquet_modes: FloquetMode[];
+  dominant_damping_ratio: number | null;
+  dominant_osc_freq_hz: number | null;
+  damping_classification: string;
+  subharmonic_risk: boolean;
+  subharmonic_reason: string | null;
+  cycle_events: {
+    total_events: number;
+    clock_edges: number;
+    diode_events: number;
+    diode_toggles: number;
+    comparator_events: number;
+    multi_toggle_detected: boolean;
+    notes: string[];
+  };
+  ac_summary: {
+    mode: string;
+    dc_gain_db: number;
+    max_mag_db: number;
+    peaking_db: number;
+    crossings_count: number;
+    worst_fc_hz: number | null;
+    worst_phase_margin_deg: number | null;
+    gain_margin_db: number | null;
+    min_phase_deg: number;
+    rhpz_suspected: boolean;
+    secondary_crossing_risk: boolean;
+  } | null;
+  overall_health: "HEALTHY" | "MARGINAL" | "UNSTABLE_OR_RISK" | string;
+  recommendations: string[];
+}
+
+export interface AgentChatResponse {
+  reply: string;
+  toolTrace: Array<Record<string, any>>;
+  stability: StabilityReport | null;
+  proposedCircuit: CircuitIR | null;
+}

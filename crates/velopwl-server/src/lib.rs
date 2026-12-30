@@ -1,21 +1,46 @@
-//! velopwl-server — local REST + WebSocket backend for the VeloPWL workbench (M4).
+//! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
+
+pub mod piagent;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::Json as ExtractJson;
-use axum::http::StatusCode;
+use axum::extract::{Json as ExtractJson, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
+use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
-use velopwl_core::ac::{sweep_control_to_output, sweep_vsource_to_output, AcOptions, AcResult};
+use velopwl_core::ac::{
+    sweep_control_to_node, sweep_control_to_output, sweep_loop_gain_to_node,
+    sweep_vsource_to_node, AcOptions, AcResult,
+};
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::{solve_pop_with, state_labels, PopOptions, PopResult};
+use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::run_transient;
 use velopwl_ir::CircuitIR;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub canvas: Arc<RwLock<Option<CircuitIR>>>,
+    pub tx: broadcast::Sender<Value>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(64);
+        Self {
+            canvas: Arc::new(RwLock::new(None)),
+            tx,
+        }
+    }
+}
 
 type ApiErr = (StatusCode, Json<Value>);
 fn bad(msg: impl Into<String>) -> ApiErr {
@@ -23,7 +48,25 @@ fn bad(msg: impl Into<String>) -> ApiErr {
 }
 
 fn metrics_json(m: &velopwl_core::metrics::Metrics) -> Value {
-    json!({"mode": m.mode, "vout_avg": m.vout_avg, "vout_ripple_pp": m.vout_ripple_pp, "il_peak": m.il_peak, "il_valley": m.il_valley})
+    json!({
+        "mode": m.mode,
+        "vout_avg": m.vout_avg,
+        "vout_ripple_pp": m.vout_ripple_pp,
+        "vout_min": m.vout_min,
+        "vout_max": m.vout_max,
+        "il_peak": m.il_peak,
+        "il_valley": m.il_valley,
+        "il_rms": m.il_rms,
+        "p_in_w": m.p_in_w,
+        "p_out_w": m.p_out_w,
+        "p_loss_w": m.p_loss_w,
+        "efficiency_pct": m.efficiency_pct,
+        "loss_breakdown": {
+            "switch_cond_w": m.loss_breakdown.switch_cond_w,
+            "diode_cond_w": m.loss_breakdown.diode_cond_w,
+            "resistor_other_w": m.loss_breakdown.resistor_other_w
+        }
+    })
 }
 fn stats_json(s: &velopwl_core::transient::SolveStats) -> Value {
     json!({"steps": s.steps, "be_steps": s.be_steps, "tr_steps": s.tr_steps, "events": s.events,
@@ -42,6 +85,49 @@ fn apply_overrides(ir: &mut CircuitIR, ov: Option<&Value>) {
         for (k, v) in m {
             if let Some(x) = v.as_f64() {
                 ir.parameters.insert(k.clone(), x);
+            }
+        }
+    }
+}
+fn apply_extra_probes(ir: &mut CircuitIR, extra: Option<&Value>) {
+    let Some(Value::Array(arr)) = extra else {
+        return;
+    };
+    let extras: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if extras.is_empty() {
+        return;
+    }
+    for a in &mut ir.analyses {
+        if let velopwl_ir::Analysis::Transient(ta) = a {
+            for p in &extras {
+                if !ta.probes.contains(p) {
+                    ta.probes.push(p.clone());
+                }
+            }
+        }
+    }
+}
+fn apply_transient_overrides(ir: &mut CircuitIR, body: &Value) {
+    for a in &mut ir.analyses {
+        if let velopwl_ir::Analysis::Transient(ta) = a {
+            if let Some(ts) = body.get("tStart").and_then(|x| x.as_f64()) {
+                if ts >= 0.0 && ts.is_finite() {
+                    ta.t_start = ts;
+                }
+            }
+            if let Some(te) = body.get("tEnd").and_then(|x| x.as_f64()) {
+                if te > ta.t_start && te.is_finite() {
+                    ta.t_end = te;
+                }
+            }
+            if let Some(hm) = body.get("hMax").and_then(|x| x.as_f64()) {
+                if hm > 0.0 && hm.is_finite() {
+                    ta.h_max = hm.max(ta.h_min);
+                }
             }
         }
     }
@@ -87,11 +173,20 @@ fn pop_response(net: &Netlist, p: &PopResult, include_one: bool) -> Value {
     });
     if include_one {
         let s = &p.one_cycle_samples;
+        let mut probes_map = serde_json::Map::new();
+        for (pi, name) in p.one_cycle_probe_names.iter().enumerate() {
+            if let Some(series) = p.one_cycle_probe_series.get(pi) {
+                if series.len() == s.len() {
+                    probes_map.insert(name.clone(), json!(series));
+                }
+            }
+        }
         v["waveform"] = json!({
             "t": s.iter().map(|x| x.t).collect::<Vec<_>>(),
             "vout": s.iter().map(|x| x.vout).collect::<Vec<_>>(),
             "il": s.iter().map(|x| x.il).collect::<Vec<_>>(),
-            "iin": s.iter().map(|x| x.iin).collect::<Vec<_>>()
+            "iin": s.iter().map(|x| x.iin).collect::<Vec<_>>(),
+            "probes": Value::Object(probes_map)
         });
     }
     v
@@ -111,10 +206,19 @@ fn examples_dir() -> PathBuf {
 }
 async fn examples() -> Result<Json<Value>, ApiErr> {
     let dir = examples_dir();
-    let ids = ["m1_buck_12v5v_ccm", "m1_buck_12v5v_dcm", "m3b_buck_closed_loop"];
+    let ids = [
+        "m1_buck_12v5v_ccm",
+        "m1_buck_12v5v_dcm",
+        "m3b_buck_closed_loop",
+        "m5_boost_12v24v_ccm",
+        "m5_buck_load_step",
+    ];
     let mut arr = Vec::new();
     for id in ids {
         let path = dir.join(format!("{id}.circuit.json"));
+        if !path.exists() {
+            continue;
+        }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| bad(format!("cannot read {}: {e}", path.display())))?;
         let cir: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
@@ -132,6 +236,7 @@ async fn api_validate(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
 async fn api_pop(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
+    apply_extra_probes(&mut ir, body.get("extraProbes"));
     let net = make_net(&ir).map_err(bad)?;
     let d = velopwl_ir::validate(&ir);
     if !d.is_empty() {
@@ -145,59 +250,111 @@ async fn api_pop(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     Ok(Json(pop_response(&net, &p, inc)))
 }
 
-fn peak_downsample(samples: &[velopwl_core::metrics::Sample], max_points: usize) -> Value {
-    let n = samples.len();
+fn peak_downsample(
+    samples: &[velopwl_core::metrics::Sample],
+    probe_names: &[String],
+    probe_series: &[Vec<f64>],
+    max_points: usize,
+    t_window_start: Option<f64>,
+) -> Value {
+    let start_idx = if let Some(tw) = t_window_start {
+        samples
+            .iter()
+            .position(|s| s.t >= tw - 1e-18)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let n_total = samples.len();
+    let n = n_total.saturating_sub(start_idx);
     let mut idx: Vec<usize> = Vec::new();
     if max_points == 0 || n <= max_points {
-        idx.extend(0..n);
+        idx.extend(start_idx..n_total);
     } else {
-        let buckets = (max_points / 2).max(1);
+        let buckets = (max_points / 4).max(1);
         let bs = ((n + buckets - 1) / buckets).max(1);
-        for b in (0..n).step_by(bs) {
-            let end = (b + bs).min(n);
-            let mut imin = b;
-            let mut imax = b;
+        for rel_b in (0..n).step_by(bs) {
+            let b = start_idx + rel_b;
+            let end = (b + bs).min(n_total);
+            let mut v_min = b;
+            let mut v_max = b;
+            let mut i_min = b;
+            let mut i_max = b;
             for i in b..end {
-                if samples[i].vout < samples[imin].vout {
-                    imin = i;
+                if samples[i].vout < samples[v_min].vout {
+                    v_min = i;
                 }
-                if samples[i].vout > samples[imax].vout {
-                    imax = i;
+                if samples[i].vout > samples[v_max].vout {
+                    v_max = i;
+                }
+                if samples[i].il < samples[i_min].il {
+                    i_min = i;
+                }
+                if samples[i].il > samples[i_max].il {
+                    i_max = i;
                 }
             }
-            idx.push(imin);
-            if imax != imin {
-                idx.push(imax);
+            for k in [v_min, v_max, i_min, i_max] {
+                idx.push(k);
             }
         }
         idx.sort_unstable();
         idx.dedup();
         if idx.len() > max_points {
-            idx.truncate(max_points);
+            let mut thinned = Vec::with_capacity(max_points);
+            let m = idx.len();
+            for k in 0..max_points {
+                let p = ((k as f64) * ((m - 1) as f64) / ((max_points - 1) as f64)).round() as usize;
+                thinned.push(idx[p]);
+            }
+            thinned.dedup();
+            idx = thinned;
+        }
+    }
+    let mut probes_map = serde_json::Map::new();
+    for (pi, name) in probe_names.iter().enumerate() {
+        if let Some(series) = probe_series.get(pi) {
+            if series.len() == n_total {
+                probes_map.insert(
+                    name.clone(),
+                    json!(idx.iter().map(|&i| series[i]).collect::<Vec<_>>()),
+                );
+            }
         }
     }
     json!({"t": idx.iter().map(|&i| samples[i].t).collect::<Vec<_>>(),
            "vout": idx.iter().map(|&i| samples[i].vout).collect::<Vec<_>>(),
            "il": idx.iter().map(|&i| samples[i].il).collect::<Vec<_>>(),
            "iin": idx.iter().map(|&i| samples[i].iin).collect::<Vec<_>>(),
-           "nPoints": idx.len(), "sourcePoints": n})
+           "probes": Value::Object(probes_map),
+           "nPoints": idx.len(), "sourcePoints": n_total})
 }
 
 async fn api_transient(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
+    apply_transient_overrides(&mut ir, &body);
+    apply_extra_probes(&mut ir, body.get("extraProbes"));
     let net = make_net(&ir).map_err(bad)?;
     let maxp = body.get("maxPoints").and_then(|x| x.as_u64()).unwrap_or(4000) as usize;
+    let window_cycles = body.get("windowCycles").and_then(|x| x.as_u64()).unwrap_or(0);
     let r = run_transient(&net);
+    let t_win = if window_cycles > 0 {
+        net.switching_period()
+            .and_then(|per| r.samples.last().map(|last| (last.t - per * window_cycles as f64).max(0.0)))
+    } else {
+        body.get("viewStart").and_then(|x| x.as_f64())
+    };
     Ok(Json(
         json!({"converged": r.converged, "metrics": metrics_json(&r.metrics), "stats": stats_json(&r.stats),
-        "diagnostics": diag_json(&r.diagnostics), "waveform": peak_downsample(&r.samples, maxp)}),
+        "diagnostics": diag_json(&r.diagnostics), "waveform": peak_downsample(&r.samples, &r.probe_names, &r.probe_series, maxp, t_win)}),
     ))
 }
 
-fn ac_json(mode: &str, ac: &AcResult) -> Value {
+fn ac_json(mode: &str, ac: &AcResult, source_label: &str, output_node: &str) -> Value {
     let pts: Vec<Value> = ac.points.iter().map(|p| json!({"freqHz": p.freq_hz, "magDb": p.mag_db, "phaseDeg": p.phase_deg, "re": p.re, "im": p.im})).collect();
-    json!({"mode": mode, "converged": ac.converged, "points": pts, "dcGainDb": ac.dc_gain_db,
+    json!({"mode": mode, "sourceLabel": source_label, "outputNode": output_node,
+        "converged": ac.converged, "points": pts, "dcGainDb": ac.dc_gain_db,
         "resonantPeakHz": ac.resonant_peak_hz, "maxMagDb": ac.max_mag_db, "fcHz": ac.fc_hz,
         "phaseMarginDeg": ac.phase_margin_deg, "gainMarginDb": ac.gain_margin_db,
         "diagnostics": diag_json(&ac.diagnostics)})
@@ -228,22 +385,47 @@ async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
         opt.points_per_decade = x as u32;
     }
     let p = pop_auto(&net);
-    let ac = if chosen == "gvr" {
-        let sid = ir
-            .elements
-            .iter()
-            .find_map(|e| match e {
-                velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
-                    Some(id.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| "VREF".to_string());
-        sweep_vsource_to_output(&net, &p, &sid, &opt)
-    } else {
-        sweep_control_to_output(&net, &p, &opt)
+    let sid = body
+        .get("sourceId")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            ir.elements
+                .iter()
+                .find_map(|e| match e {
+                    velopwl_ir::Element::Vsource { id, .. }
+                        if id.to_ascii_uppercase().contains("REF") =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| "VREF".to_string())
+        });
+    let out_node_req = body.get("outputNode").and_then(|x| x.as_str());
+    let out_node = out_node_req
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            net.node_names
+                .get(net.output_node_index())
+                .cloned()
+                .unwrap_or_else(|| "vout".to_string())
+        });
+    let (ac, src_label) = match chosen {
+        "gvr" => (
+            sweep_vsource_to_node(&net, &p, &sid, out_node_req, &opt),
+            format!("V({sid})"),
+        ),
+        "loop_gain" => (
+            sweep_loop_gain_to_node(&net, &p, &sid, out_node_req, &opt),
+            format!("Loop({sid})"),
+        ),
+        _ => (
+            sweep_control_to_node(&net, &p, out_node_req, &opt),
+            "Duty(SW)".to_string(),
+        ),
     };
-    Ok(Json(ac_json(chosen, &ac)))
+    Ok(Json(ac_json(chosen, &ac, &src_label, &out_node)))
 }
 
 async fn api_sweep(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
@@ -336,6 +518,345 @@ async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     }
 }
 
+async fn api_stability(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let mut ir = circuit_from_body(&body).map_err(bad)?;
+    apply_overrides(&mut ir, body.get("overrides"));
+    let d = velopwl_ir::validate(&ir);
+    if !d.is_empty() {
+        return Ok(Json(json!({"valid": false, "diagnostics": diag_json(&d), "stability": Value::Null})));
+    }
+    let (pop, st) = piagent::run_full_stability(&ir).map_err(bad)?;
+    Ok(Json(json!({
+        "valid": true,
+        "metrics": metrics_json(&pop.metrics),
+        "stability": serde_json::to_value(&st).unwrap_or(Value::Null),
+        "diagnostics": diag_json(&pop.diagnostics)
+    })))
+}
+
+// ── Live Canvas Workspace API (shared by Web LLM Agent & velopwl-mcp) ────────
+
+async fn api_canvas_get(State(state): State<AppState>) -> Json<Value> {
+    let guard = state.canvas.read().unwrap();
+    let cir = guard.as_ref().and_then(|c| serde_json::to_value(c).ok());
+    Json(json!({ "circuit": cir }))
+}
+
+async fn api_canvas_sync(
+    State(state): State<AppState>,
+    body: ExtractJson<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    let ir = circuit_from_body(&body).map_err(bad)?;
+    *state.canvas.write().unwrap() = Some(ir);
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn ensure_canvas_circuit(state: &AppState) -> CircuitIR {
+    if let Some(c) = state.canvas.read().unwrap().clone() {
+        return c;
+    }
+    let c = velopwl_ir::edit::new_schematic("blank", "live-schematic");
+    *state.canvas.write().unwrap() = Some(c.clone());
+    c
+}
+
+fn broadcast_canvas(state: &AppState, action: &str, ir: &CircuitIR, sim: Option<Value>) {
+    let mut payload = json!({
+        "type": "canvas_sync",
+        "action": action,
+        "circuit": serde_json::to_value(ir).unwrap_or(Value::Null)
+    });
+    if let Some(s) = sim {
+        payload["simulation"] = s;
+    }
+    let _ = state.tx.send(payload);
+}
+
+fn run_live_simulation(ir: &CircuitIR, mode: &str) -> Result<Value, String> {
+    let diags = velopwl_ir::validate(ir);
+    if !diags.is_empty() {
+        return Ok(json!({
+            "valid": false,
+            "diagnostics": diag_json(&diags)
+        }));
+    }
+    let net = make_net(ir)?;
+    let mut out = json!({ "valid": true });
+
+    if mode == "transient" {
+        let tr = run_transient(&net);
+        out["transient"] = json!({
+            "converged": tr.converged,
+            "metrics": metrics_json(&tr.metrics),
+            "stats": stats_json(&tr.stats),
+            "diagnostics": diag_json(&tr.diagnostics),
+            "waveform": peak_downsample(&tr.samples, &tr.probe_names, &tr.probe_series, 4000, None)
+        });
+        return Ok(out);
+    }
+
+    let pop = pop_auto(&net);
+    out["pop"] = pop_response(&net, &pop, true);
+
+    if mode == "ac" || mode == "stability" || mode == "all" {
+        let is_cl = has_control(ir);
+        let sid = ir
+            .elements
+            .iter()
+            .find_map(|e| match e {
+                velopwl_ir::Element::Vsource { id, .. }
+                    if id.to_ascii_uppercase().contains("REF") =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "VREF".to_string());
+        let out_node = net
+            .node_names
+            .get(net.output_node_index())
+            .cloned()
+            .unwrap_or_else(|| "vout".to_string());
+        let (ac_mode, ac, src_label) = if is_cl {
+            (
+                "loop_gain",
+                sweep_loop_gain_to_node(&net, &pop, &sid, None, &AcOptions::default()),
+                format!("Loop({sid})"),
+            )
+        } else {
+            (
+                "gvd",
+                sweep_control_to_node(&net, &pop, None, &AcOptions::default()),
+                "Duty(SW)".to_string(),
+            )
+        };
+        out["ac"] = ac_json(ac_mode, &ac, &src_label, &out_node);
+        let stab = analyze_stability(&net, &pop, Some((ac_mode, &ac)));
+        out["stability"] = serde_json::to_value(&stab).unwrap_or(Value::Null);
+    } else {
+        let stab = analyze_stability(&net, &pop, None);
+        out["stability"] = serde_json::to_value(&stab).unwrap_or(Value::Null);
+    }
+
+    Ok(out)
+}
+
+async fn api_canvas_tool(
+    State(state): State<AppState>,
+    body: ExtractJson<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    let name = body
+        .get("name")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| bad("missing tool name"))?
+        .to_string();
+    let args = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        match name.as_str() {
+            "get_schematic" => {
+                let ir = ensure_canvas_circuit(&state);
+                let diags = velopwl_ir::validate(&ir);
+                Ok(json!({
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags),
+                    "circuit": serde_json::to_value(&ir).unwrap_or(Value::Null)
+                }))
+            }
+            "new_schematic" => {
+                let tpl = args.get("template").and_then(|x| x.as_str()).unwrap_or("blank");
+                let title = args.get("name").and_then(|x| x.as_str()).unwrap_or("ai-schematic");
+                let ir = velopwl_ir::edit::new_schematic(tpl, title);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                let sim = run_live_simulation(&ir, "all").ok();
+                broadcast_canvas(&state, "new_schematic", &ir, sim.clone());
+                Ok(json!({
+                    "ok": true,
+                    "name": title,
+                    "elements": ir.elements.len(),
+                    "nodes": ir.nodes,
+                    "simulation": sim
+                }))
+            }
+            "set_schematic" => {
+                let ir = parse_circuit(args.get("circuit").unwrap_or(&args))?;
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                let sim = if diags.is_empty() {
+                    run_live_simulation(&ir, "all").ok()
+                } else {
+                    None
+                };
+                broadcast_canvas(&state, "set_schematic", &ir, sim.clone());
+                Ok(json!({
+                    "ok": true,
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags),
+                    "simulation": sim
+                }))
+            }
+            "add_element" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let el = args.get("element").cloned().unwrap_or(args.clone());
+                let id = velopwl_ir::edit::add_element(&mut ir, el)?;
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "add_element", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags)
+                }))
+            }
+            "update_element" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: id")?;
+                let patch = args.get("patch").unwrap_or(&args);
+                let new_id = velopwl_ir::edit::update_element(&mut ir, id, patch)?;
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "update_element", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "id": new_id,
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags)
+                }))
+            }
+            "remove_element" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: id")?;
+                velopwl_ir::edit::remove_element(&mut ir, id)?;
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "remove_element", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "removed": id,
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags)
+                }))
+            }
+            "connect_pins" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let src_id = args
+                    .get("src_id")
+                    .or_else(|| args.get("element_id"))
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: src_id")?;
+                let src_pin = args
+                    .get("src_pin")
+                    .or_else(|| args.get("pin"))
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: src_pin")?;
+                let dst_id = args.get("dst_id").and_then(|x| x.as_str());
+                let dst_pin = args.get("dst_pin").and_then(|x| x.as_str());
+                let net_name = args.get("net").or_else(|| args.get("net_name")).and_then(|x| x.as_str());
+                let net = velopwl_ir::edit::connect_pins(&mut ir, src_id, src_pin, dst_id, dst_pin, net_name)?;
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "connect_pins", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "net": net,
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags)
+                }))
+            }
+            "add_port" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let el_id = args
+                    .get("element_id")
+                    .or_else(|| args.get("id"))
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: element_id")?;
+                let net = args
+                    .get("net")
+                    .or_else(|| args.get("signal"))
+                    .or_else(|| args.get("probe"))
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: net")?;
+                let weight = args.get("weight").and_then(|x| x.as_f64());
+                let desc = velopwl_ir::edit::add_port(&mut ir, el_id, net, weight)?;
+                let diags = velopwl_ir::validate(&ir);
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "add_port", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "detail": desc,
+                    "valid": diags.is_empty(),
+                    "diagnostics": diag_json(&diags)
+                }))
+            }
+            "set_parameter" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let param = args
+                    .get("param")
+                    .or_else(|| args.get("name"))
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: param")?;
+                let val = args
+                    .get("value")
+                    .and_then(|x| x.as_f64())
+                    .ok_or("missing numeric argument: value")?;
+                velopwl_ir::edit::set_parameter(&mut ir, param, val)?;
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                let sim = run_live_simulation(&ir, "all").ok();
+                broadcast_canvas(&state, "set_parameter", &ir, sim.clone());
+                Ok(json!({
+                    "ok": true,
+                    "param": param,
+                    "value": val,
+                    "simulation": sim
+                }))
+            }
+            "run_simulation" => {
+                let ir = if let Some(c) = args.get("circuit") {
+                    let parsed = parse_circuit(c)?;
+                    *state.canvas.write().unwrap() = Some(parsed.clone());
+                    parsed
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("all");
+                let sim = run_live_simulation(&ir, mode)?;
+                broadcast_canvas(&state, "run_simulation", &ir, Some(sim.clone()));
+                Ok(sim)
+            }
+            "analyze_stability" => {
+                let ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let diags = velopwl_ir::validate(&ir);
+                if !diags.is_empty() {
+                    return Ok(json!({"valid": false, "diagnostics": diag_json(&diags)}));
+                }
+                let (pop, st) = piagent::run_full_stability(&ir)?;
+                Ok(json!({
+                    "valid": true,
+                    "metrics": metrics_json(&pop.metrics),
+                    "stability": serde_json::to_value(&st).unwrap_or(Value::Null)
+                }))
+            }
+            _ => Err(format!("unknown canvas tool: {name}")),
+        }
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+
+    Ok(Json(res))
+}
+
 fn ws_run(msg: &Value) -> Value {
     let t0 = Instant::now();
     let out = (|| -> Result<Value, String> {
@@ -344,6 +865,7 @@ fn ws_run(msg: &Value) -> Value {
         }
         let mut ir = parse_circuit(msg.get("circuit").ok_or("missing circuit")?)?;
         apply_overrides(&mut ir, msg.get("overrides"));
+        apply_extra_probes(&mut ir, msg.get("extraProbes"));
         let net = make_net(&ir)?;
         let p = pop_auto(&net);
         let inc = msg
@@ -353,25 +875,53 @@ fn ws_run(msg: &Value) -> Value {
         let mut v = json!({"type": "result", "pop": pop_response(&net, &p, inc)});
         let run_ac = msg.get("runAc").and_then(|x| x.as_bool()).unwrap_or(false);
         if run_ac {
-            let chosen = if has_control(&ir) { "gvr" } else { "gvd" };
-            let ac = if chosen == "gvr" {
-                let sid = ir
-                    .elements
-                    .iter()
-                    .find_map(|e| match e {
-                        velopwl_ir::Element::Vsource { id, .. }
-                            if id.to_ascii_uppercase().contains("REF") =>
-                        {
-                            Some(id.clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "VREF".to_string());
-                sweep_vsource_to_output(&net, &p, &sid, &AcOptions::default())
+            let req_mode = msg.get("acMode").and_then(|x| x.as_str()).unwrap_or("auto");
+            let chosen = if req_mode == "auto" {
+                if has_control(&ir) { "gvr" } else { "gvd" }
             } else {
-                sweep_control_to_output(&net, &p, &AcOptions::default())
+                req_mode
             };
-            v["ac"] = ac_json(chosen, &ac);
+            let sid = msg
+                .get("sourceId")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    ir.elements
+                        .iter()
+                        .find_map(|e| match e {
+                            velopwl_ir::Element::Vsource { id, .. }
+                                if id.to_ascii_uppercase().contains("REF") =>
+                            {
+                                Some(id.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "VREF".to_string())
+                });
+            let out_node_req = msg.get("outputNode").and_then(|x| x.as_str());
+            let out_node = out_node_req
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    net.node_names
+                        .get(net.output_node_index())
+                        .cloned()
+                        .unwrap_or_else(|| "vout".to_string())
+                });
+            let (ac, src_label) = match chosen {
+                "gvr" => (
+                    sweep_vsource_to_node(&net, &p, &sid, out_node_req, &AcOptions::default()),
+                    format!("V({sid})"),
+                ),
+                "loop_gain" => (
+                    sweep_loop_gain_to_node(&net, &p, &sid, out_node_req, &AcOptions::default()),
+                    format!("Loop({sid})"),
+                ),
+                _ => (
+                    sweep_control_to_node(&net, &p, out_node_req, &AcOptions::default()),
+                    "Duty(SW)".to_string(),
+                ),
+            };
+            v["ac"] = ac_json(chosen, &ac, &src_label, &out_node);
         }
         v["elapsedMs"] = json!(t0.elapsed().as_secs_f64() * 1000.0);
         Ok(v)
@@ -379,39 +929,73 @@ fn ws_run(msg: &Value) -> Value {
     out.unwrap_or_else(|e| json!({"type": "error", "message": e}))
 }
 
-async fn ws_sim(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_socket)
+async fn ws_sim(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
-async fn handle_socket(mut socket: WebSocket) {
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            Message::Text(txt) => {
-                let v: Value = match serde_json::from_str(txt.as_str()) {
-                    Ok(v) => v,
-                    Err(e) => json!({"type":"error","message":e.to_string()}),
-                };
-                let res = if v.get("type").and_then(|x| x.as_str()) == Some("run") {
-                    tokio::task::spawn_blocking(move || ws_run(&v))
-                        .await
-                        .unwrap_or_else(|e| json!({"type":"error","message":e.to_string()}))
-                } else {
-                    json!({"type":"error","message":"unknown message"})
-                };
-                if socket
-                    .send(Message::Text(serde_json::to_string(&res).unwrap().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
+
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.tx.subscribe();
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else { break; };
+                match msg {
+                    Message::Text(txt) => {
+                        let v: Value = match serde_json::from_str(txt.as_str()) {
+                            Ok(v) => v,
+                            Err(e) => json!({"type":"error","message":e.to_string()}),
+                        };
+                        let res = if v.get("type").and_then(|x| x.as_str()) == Some("run") {
+                            tokio::task::spawn_blocking(move || ws_run(&v))
+                                .await
+                                .unwrap_or_else(|e| json!({"type":"error","message":e.to_string()}))
+                        } else {
+                            json!({"type":"error","message":"unknown message"})
+                        };
+                        if socket
+                            .send(Message::Text(serde_json::to_string(&res).unwrap().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            live = rx.recv() => {
+                if let Ok(event) = live {
+                    if socket
+                        .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
 
+async fn no_cache_html(
+    req: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    if path == "/" || path.ends_with(".html") {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+        );
+    }
+    resp
+}
+
 pub fn build_router(static_dir: Option<PathBuf>) -> Router {
+    let state = AppState::new();
     let api = Router::new()
         .route("/api/health", get(health))
         .route("/api/examples", get(examples))
@@ -421,11 +1005,17 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/ac", post(api_ac))
         .route("/api/sweep", post(api_sweep))
         .route("/api/import", post(api_import))
+        .route("/api/stability", post(api_stability))
+        .route("/api/canvas", get(api_canvas_get))
+        .route("/api/canvas/sync", post(api_canvas_sync))
+        .route("/api/canvas/tool", post(api_canvas_tool))
         .route("/ws/sim", get(ws_sim))
+        .with_state(state)
         .layer(CorsLayer::permissive());
     if let Some(dir) = static_dir {
         let index = dir.join("index.html");
         api.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
+            .layer(middleware::from_fn(no_cache_html))
     } else {
         api
     }

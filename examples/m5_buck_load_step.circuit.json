@@ -1,0 +1,223 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "m5-buck-load-step",
+    "description": "12V to 5V well-damped closed-loop Buck (native C1 ESR/ESL + L1 DCR, PM > 60 deg) under pulsed load step",
+    "tags": [
+      "M5",
+      "closed-loop",
+      "load-step",
+      "esr-esl-dcr",
+      "stable"
+    ]
+  },
+  "parameters": {
+    "Vin": 12.0,
+    "Vref": 5.0,
+    "fsw": 200000.0,
+    "L": 0.000047,
+    "Rdcr": 0.02,
+    "C": 0.00022,
+    "Resr": 0.08,
+    "Lesl": 5e-9,
+    "Rload": 5.0,
+    "Kp": 0.025,
+    "Ki": 60.0,
+    "Dmin": 0.05,
+    "Dmax": 0.9,
+    "Tstep": 0.025
+  },
+  "nodes": [
+    "gnd",
+    "vin",
+    "vref",
+    "sw",
+    "vout"
+  ],
+  "ground": "gnd",
+  "signals": [
+    "err",
+    "prop",
+    "integ",
+    "ctrl",
+    "dctrl",
+    "ramp",
+    "gate"
+  ],
+  "elements": [
+    {
+      "id": "V1",
+      "kind": "vsource",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
+    },
+    {
+      "id": "VREF",
+      "kind": "vsource",
+      "p": "vref",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vref"
+      }
+    },
+    {
+      "id": "S1",
+      "kind": "pwl_switch",
+      "p": "vin",
+      "n": "sw",
+      "on": {
+        "r": 0.05
+      },
+      "off": {
+        "r": 10000000.0
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate",
+        "vth": 0.5
+      }
+    },
+    {
+      "id": "D1",
+      "kind": "diode",
+      "anode": "gnd",
+      "cathode": "sw",
+      "vf": 0.3,
+      "ron": 0.02,
+      "roff": 100000000.0
+    },
+    {
+      "id": "L1",
+      "kind": "inductor",
+      "p": "sw",
+      "n": "vout",
+      "l": "$L",
+      "ic": 1.0,
+      "dcr": "$Rdcr"
+    },
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "ic": 5.0,
+      "esr": "$Resr",
+      "esl": "$Lesl"
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    },
+    {
+      "id": "ILOAD",
+      "kind": "isource",
+      "p": "vout",
+      "n": "gnd",
+      "waveform": {
+        "type": "pulse",
+        "v1": 0.0,
+        "v2": 1.0,
+        "delay": 0.004,
+        "rise": 0.00002,
+        "fall": 0.00002,
+        "width": 0.008,
+        "period": "$Tstep"
+      }
+    },
+    {
+      "id": "SUMERR",
+      "kind": "summer",
+      "out": "err",
+      "ins": [
+        "vref",
+        "vout"
+      ],
+      "weights": [
+        1.0,
+        -1.0
+      ]
+    },
+    {
+      "id": "GAIN",
+      "kind": "gain",
+      "out": "prop",
+      "in": "err",
+      "k": "$Kp"
+    },
+    {
+      "id": "INT",
+      "kind": "integrator",
+      "out": "integ",
+      "in": "err",
+      "k": "$Ki",
+      "ic": 0.435
+    },
+    {
+      "id": "SUMCTRL",
+      "kind": "summer",
+      "out": "ctrl",
+      "ins": [
+        "prop",
+        "integ"
+      ],
+      "weights": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "id": "LIM",
+      "kind": "limiter",
+      "out": "dctrl",
+      "in": "ctrl",
+      "lo": "$Dmin",
+      "hi": "$Dmax"
+    },
+    {
+      "id": "RAMP",
+      "kind": "sawtooth",
+      "out": "ramp",
+      "freq": "$fsw",
+      "amp": 1.0,
+      "offset": 0.0,
+      "phaseDeg": 0.0
+    },
+    {
+      "id": "CMP",
+      "kind": "comparator",
+      "out": "gate",
+      "inp": "dctrl",
+      "inn": "ramp",
+      "voh": 1.0,
+      "vol": 0.0,
+      "hyst": 0.0
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tEnd": 0.02,
+      "hInit": 1e-9,
+      "hMin": 1e-12,
+      "hMax": 1e-7,
+      "metricsWindowCycles": 4,
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "i(ILOAD)",
+        "s(dctrl)",
+        "s(err)"
+      ]
+    }
+  ]
+}

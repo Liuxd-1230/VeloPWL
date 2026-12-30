@@ -1,10 +1,13 @@
 import type {
+  AcMode,
   AcResponse,
   CircuitIR,
   ExampleEntry,
   ImportResponse,
   PopResponse,
+  StabilityReport,
   SweepResponse,
+  TransientConfig,
   TransientResponse,
   ValidateResponse,
 } from "./types";
@@ -45,18 +48,36 @@ export async function getExamples(): Promise<ExampleEntry[]> {
 export const apiValidate = (circuit: CircuitIR) =>
   post<ValidateResponse>("/api/validate", { circuit });
 
-export const apiPop = (circuit: CircuitIR, overrides?: Record<string, number>) =>
-  post<PopResponse>("/api/pop", { circuit, overrides, includeOneCycle: true });
+export const apiPop = (
+  circuit: CircuitIR,
+  overrides?: Record<string, number>,
+  extraProbes?: string[]
+) =>
+  post<PopResponse>("/api/pop", {
+    circuit,
+    overrides,
+    includeOneCycle: true,
+    extraProbes,
+  });
 
 export const apiAc = (
   circuit: CircuitIR,
   overrides?: Record<string, number>,
-  opts?: { mode?: "auto" | "gvd" | "gvr"; fStart?: number; fStop?: number; pointsPerDecade?: number }
+  opts?: {
+    mode?: AcMode;
+    sourceId?: string;
+    outputNode?: string;
+    fStart?: number;
+    fStop?: number;
+    pointsPerDecade?: number;
+  }
 ) =>
   post<AcResponse>("/api/ac", {
     circuit,
     overrides,
     mode: opts?.mode ?? "auto",
+    sourceId: opts?.sourceId || undefined,
+    outputNode: opts?.outputNode || undefined,
     fStart: opts?.fStart,
     fStop: opts?.fStop,
     pointsPerDecade: opts?.pointsPerDecade,
@@ -65,8 +86,19 @@ export const apiAc = (
 export const apiTransient = (
   circuit: CircuitIR,
   overrides?: Record<string, number>,
-  maxPoints = 2400
-) => post<TransientResponse>("/api/transient", { circuit, overrides, maxPoints });
+  cfg?: Partial<TransientConfig>,
+  extraProbes?: string[]
+) =>
+  post<TransientResponse>("/api/transient", {
+    circuit,
+    overrides,
+    tStart: cfg?.tStart,
+    tEnd: cfg?.tEnd,
+    hMax: cfg?.hMax,
+    maxPoints: cfg?.maxPoints ?? 4000,
+    windowCycles: cfg?.windowCycles ?? 0,
+    extraProbes,
+  });
 
 export const apiSweep = (
   circuit: CircuitIR,
@@ -77,3 +109,15 @@ export const apiSweep = (
 
 export const apiImport = (payload: AnyObj) =>
   post<ImportResponse>("/api/import", payload);
+
+export const apiStability = (circuit: CircuitIR, overrides?: Record<string, number>) =>
+  post<{ valid: boolean; stability: StabilityReport | null; diagnostics: AnyObj[] }>(
+    "/api/stability",
+    { circuit, overrides }
+  );
+
+export const apiCanvasSync = (circuit: CircuitIR) =>
+  post<{ ok: boolean }>("/api/canvas/sync", { circuit });
+
+export const apiCanvasTool = (name: string, args: AnyObj = {}) =>
+  post<AnyObj>("/api/canvas/tool", { name, arguments: args });

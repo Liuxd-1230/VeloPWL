@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, RotateCcw, Sliders, Wrench, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Plus, RotateCcw, Sliders, Trash2, Wrench, X } from "lucide-react";
 import type { CircuitElement, CircuitIR, Diagnostic } from "../types";
 import {
   formatSI,
@@ -9,6 +9,7 @@ import {
   resolveNumExpr,
 } from "../lib/format";
 import { getElementReferencedParams } from "../lib/circuitLayout";
+import { getEditablePinFields, LOGIC_KINDS, MULTI_INPUT_LOGIC_KINDS } from "../lib/circuitEdit";
 
 interface InspectorPanelProps {
   circuit: CircuitIR | null;
@@ -22,6 +23,9 @@ interface InspectorPanelProps {
   onResetAllOverrides: () => void;
   onToggleLiveWs: (v: boolean) => void;
   onUpdateElementField: (elId: string, updater: (el: CircuitElement) => CircuitElement) => void;
+  onUpdateElementPin: (elId: string, field: string, value: string) => void;
+  onRenameElement: (oldId: string, newId: string) => void;
+  onDeleteElement: (elId: string) => void;
   onValidate: () => void;
   onSelectElement: (id: string | null) => void;
 }
@@ -135,6 +139,9 @@ export function InspectorPanel({
   onResetAllOverrides,
   onToggleLiveWs,
   onUpdateElementField,
+  onUpdateElementPin,
+  onRenameElement,
+  onDeleteElement,
   onValidate,
   onSelectElement,
 }: InspectorPanelProps) {
@@ -147,9 +154,24 @@ export function InspectorPanel({
   const selectedEl = circuit?.elements.find((e) => e.id === selectedId) ?? null;
   const paramEntries = Object.entries(circuit?.parameters ?? {});
   const overrideCount = Object.keys(overrides).length;
+  const allNetSuggestions = [...(circuit?.nodes ?? []), ...(circuit?.signals ?? [])];
 
-  const editableDirectFields = (el: CircuitElement): Array<{ key: string; label: string; unit: string; value: any; setter: (v: number) => CircuitElement }> => {
-    const out: Array<{ key: string; label: string; unit: string; value: any; setter: (v: number) => CircuitElement }> = [];
+  const editableDirectFields = (
+    el: CircuitElement
+  ): Array<{
+    key: string;
+    label: string;
+    unit: string;
+    value: any;
+    setter: (v: number) => CircuitElement;
+  }> => {
+    const out: Array<{
+      key: string;
+      label: string;
+      unit: string;
+      value: any;
+      setter: (v: number) => CircuitElement;
+    }> = [];
     if (el.kind === "diode") {
       if (typeof el.vf === "number")
         out.push({ key: "vf", label: "Vf", unit: "V", value: el.vf, setter: (v) => ({ ...el, vf: v }) });
@@ -174,14 +196,165 @@ export function InspectorPanel({
           value: el.off.r,
           setter: (v) => ({ ...el, off: { ...el.off, r: v } }),
         });
+      if (el.control?.type === "clock") {
+        if (typeof el.control.freq === "number")
+          out.push({
+            key: "control.freq",
+            label: "Freq",
+            unit: "Hz",
+            value: el.control.freq,
+            setter: (v) => ({ ...el, control: { ...el.control, freq: v } }),
+          });
+        if (typeof el.control.duty === "number")
+          out.push({
+            key: "control.duty",
+            label: "Duty",
+            unit: "",
+            value: el.control.duty,
+            setter: (v) => ({ ...el, control: { ...el.control, duty: v } }),
+          });
+      } else if (el.control?.type === "signal") {
+        out.push({
+          key: "control.vth",
+          label: "Vth",
+          unit: "V",
+          value: el.control.vth ?? 0.5,
+          setter: (v) => ({ ...el, control: { ...el.control, vth: v } }),
+        });
+      }
     } else if (el.kind === "resistor" && typeof el.r === "number") {
       out.push({ key: "r", label: "R", unit: "Ω", value: el.r, setter: (v) => ({ ...el, r: v }) });
-    } else if (el.kind === "capacitor" && typeof el.c === "number") {
-      out.push({ key: "c", label: "C", unit: "F", value: el.c, setter: (v) => ({ ...el, c: v }) });
-    } else if (el.kind === "inductor" && typeof el.l === "number") {
-      out.push({ key: "l", label: "L", unit: "H", value: el.l, setter: (v) => ({ ...el, l: v }) });
+    } else if (el.kind === "capacitor") {
+      if (typeof el.c === "number")
+        out.push({ key: "c", label: "C", unit: "F", value: el.c, setter: (v) => ({ ...el, c: v }) });
+      if (typeof el.esr !== "string")
+        out.push({
+          key: "esr",
+          label: "ESR",
+          unit: "Ω",
+          value: typeof el.esr === "number" ? el.esr : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.esr = v;
+            else delete next.esr;
+            return next;
+          },
+        });
+      if (typeof el.esl !== "string")
+        out.push({
+          key: "esl",
+          label: "ESL",
+          unit: "H",
+          value: typeof el.esl === "number" ? el.esl : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.esl = v;
+            else delete next.esl;
+            return next;
+          },
+        });
+    } else if (el.kind === "inductor") {
+      if (typeof el.l === "number")
+        out.push({ key: "l", label: "L", unit: "H", value: el.l, setter: (v) => ({ ...el, l: v }) });
+      if (typeof el.dcr !== "string")
+        out.push({
+          key: "dcr",
+          label: "DCR",
+          unit: "Ω",
+          value: typeof el.dcr === "number" ? el.dcr : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.dcr = v;
+            else delete next.dcr;
+            return next;
+          },
+        });
+    } else if (el.kind === "vsource" || el.kind === "isource") {
+      const u = el.kind === "vsource" ? "V" : "A";
+      if (el.waveform?.type === "dc" && typeof el.waveform.value === "number") {
+        out.push({
+          key: "waveform.value",
+          label: "DC 值",
+          unit: u,
+          value: el.waveform.value,
+          setter: (v) => ({ ...el, waveform: { ...el.waveform, value: v } }),
+        });
+      } else if (el.waveform?.type === "pulse") {
+        out.push({
+          key: "waveform.v1",
+          label: "低电平 V1",
+          unit: u,
+          value: el.waveform.v1 ?? 0,
+          setter: (v) => ({ ...el, waveform: { ...el.waveform, v1: v } }),
+        });
+        out.push({
+          key: "waveform.v2",
+          label: "高电平 V2",
+          unit: u,
+          value: el.waveform.v2 ?? 1,
+          setter: (v) => ({ ...el, waveform: { ...el.waveform, v2: v } }),
+        });
+        out.push({
+          key: "waveform.delay",
+          label: "延时 Delay",
+          unit: "s",
+          value: el.waveform.delay ?? 0,
+          setter: (v) => ({ ...el, waveform: { ...el.waveform, delay: v } }),
+        });
+        out.push({
+          key: "waveform.width",
+          label: "脉宽 Width",
+          unit: "s",
+          value: el.waveform.width ?? 0.005,
+          setter: (v) => ({ ...el, waveform: { ...el.waveform, width: v } }),
+        });
+      } else if (el.waveform?.type === "sin") {
+        out.push({
+          key: "waveform.offset",
+          label: "偏置 Offset",
+          unit: u,
+          value: el.waveform.offset ?? 0,
+          setter: (v) => ({ ...el, waveform: { ...el.waveform, offset: v } }),
+        });
+        if (typeof el.waveform.amplitude === "number")
+          out.push({
+            key: "waveform.amplitude",
+            label: "幅值 Amp",
+            unit: u,
+            value: el.waveform.amplitude,
+            setter: (v) => ({ ...el, waveform: { ...el.waveform, amplitude: v } }),
+          });
+        if (typeof el.waveform.freq === "number")
+          out.push({
+            key: "waveform.freq",
+            label: "频率 Freq",
+            unit: "Hz",
+            value: el.waveform.freq,
+            setter: (v) => ({ ...el, waveform: { ...el.waveform, freq: v } }),
+          });
+      }
+    } else if ((el.kind === "vcvs" || el.kind === "vccs") && typeof el.gain === "number") {
+      out.push({ key: "gain", label: "Gain", unit: "", value: el.gain, setter: (v) => ({ ...el, gain: v }) });
+    } else if ((el.kind === "gain" || el.kind === "integrator") && typeof el.k === "number") {
+      out.push({ key: "k", label: "比例 K (可正负)", unit: "", value: el.k, setter: (v) => ({ ...el, k: v }) });
+    } else if (el.kind === "limiter") {
+      if (typeof el.lo === "number")
+        out.push({ key: "lo", label: "下限 Lo", unit: "", value: el.lo, setter: (v) => ({ ...el, lo: v }) });
+      if (typeof el.hi === "number")
+        out.push({ key: "hi", label: "上限 Hi", unit: "", value: el.hi, setter: (v) => ({ ...el, hi: v }) });
+    } else if (el.kind === "sawtooth") {
+      if (typeof el.freq === "number")
+        out.push({ key: "freq", label: "频率", unit: "Hz", value: el.freq, setter: (v) => ({ ...el, freq: v }) });
+      if (typeof el.amp === "number")
+        out.push({ key: "amp", label: "幅值", unit: "V", value: el.amp, setter: (v) => ({ ...el, amp: v }) });
     } else if (el.kind === "comparator") {
-      out.push({ key: "hyst", label: "Hyst", unit: "V", value: el.hyst ?? 0, setter: (v) => ({ ...el, hyst: v }) });
+      out.push({ key: "voh", label: "Voh", unit: "V", value: el.voh ?? 1, setter: (v) => ({ ...el, voh: v }) });
+      out.push({ key: "vol", label: "Vol", unit: "V", value: el.vol ?? 0, setter: (v) => ({ ...el, vol: v }) });
+      out.push({ key: "hyst", label: "迟滞 Hyst", unit: "V", value: el.hyst ?? 0, setter: (v) => ({ ...el, hyst: v }) });
+    } else if (LOGIC_KINDS.has(el.kind)) {
+      out.push({ key: "vth", label: "阈值 Vth", unit: "V", value: el.vth ?? 0.5, setter: (v) => ({ ...el, vth: v }) });
+      out.push({ key: "voh", label: "高电平 Voh", unit: "V", value: el.voh ?? 1, setter: (v) => ({ ...el, voh: v }) });
+      out.push({ key: "vol", label: "低电平 Vol", unit: "V", value: el.vol ?? 0, setter: (v) => ({ ...el, vol: v }) });
     }
     return out;
   };
@@ -217,6 +390,12 @@ export function InspectorPanel({
         </label>
       </div>
 
+      <datalist id="velopwl-net-suggestions">
+        {allNetSuggestions.map((n) => (
+          <option key={n} value={n} />
+        ))}
+      </datalist>
+
       <div className="inspector-body">
         {pane === "params" ? (
           <>
@@ -230,7 +409,7 @@ export function InspectorPanel({
             )}
 
             {paramEntries.length === 0 ? (
-              <div className="muted pad-sm">当前电路未定义全局 parameters。点击画布元件可直接检视属性。</div>
+              <div className="muted pad-sm">当前电路未定义全局 parameters。点击画布元件可直接检视编辑属性。</div>
             ) : (
               <div className="param-list">
                 {paramEntries.map(([name, baseVal]) => {
@@ -254,21 +433,268 @@ export function InspectorPanel({
         ) : selectedEl && circuit ? (
           <div className="el-detail">
             <div className="row">
-              <div>
-                <strong>{selectedEl.id}</strong>
-                <span className="badge-soft" style={{ marginLeft: 6 }}>
-                  {selectedEl.kind}
-                </span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="text"
+                  className="input-xs numeric"
+                  style={{ width: 82, fontWeight: 700 }}
+                  aria-label="元件标识 Label"
+                  title="编辑元件标识 (RefDes/Label)，回车生效"
+                  defaultValue={selectedEl.id}
+                  key={`id-${selectedEl.id}`}
+                  onBlur={(e) => {
+                    if (e.target.value.trim() && e.target.value.trim() !== selectedEl.id) {
+                      onRenameElement(selectedEl.id, e.target.value);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      onRenameElement(selectedEl.id, (e.target as HTMLInputElement).value);
+                    }
+                  }}
+                />
+                <span className="badge-soft">{selectedEl.kind}</span>
               </div>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => onSelectElement(null)}
-                aria-label="取消选中元件"
-              >
-                <X size={13} />
-              </button>
+              <div className="btn-group">
+                <button
+                  type="button"
+                  className="icon-btn danger"
+                  onClick={() => onDeleteElement(selectedEl.id)}
+                  title="删除该元件 (Delete)"
+                  aria-label="删除元件"
+                >
+                  <Trash2 size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => onSelectElement(null)}
+                  aria-label="取消选中元件"
+                >
+                  <X size={13} />
+                </button>
+              </div>
             </div>
+
+            {/* Waveform type selector for Vsource / Isource */}
+            {(selectedEl.kind === "vsource" || selectedEl.kind === "isource") && (
+              <div className="el-section">
+                <div className="row">
+                  <span className="section-label" style={{ marginBottom: 0 }}>激励波形类型</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 92 }}
+                    value={selectedEl.waveform?.type ?? "dc"}
+                    onChange={(e) => {
+                      const t = e.target.value;
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        waveform:
+                          t === "pulse"
+                            ? { type: "pulse", v1: 0, v2: 1, delay: 0.002, rise: 1e-5, fall: 1e-5, width: 0.005, period: 0.02 }
+                            : t === "sin"
+                              ? { type: "sin", offset: 0, amplitude: 1, freq: 1000, phaseDeg: 0 }
+                              : { type: "dc", value: 5 },
+                      }));
+                    }}
+                  >
+                    <option value="dc">DC 直流</option>
+                    <option value="pulse">Pulse 脉冲</option>
+                    <option value="sin">Sin 正弦</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {/* Switch control mode selector */}
+            {selectedEl.kind === "pwl_switch" && (
+              <div className="el-section">
+                <div className="row">
+                  <span className="section-label" style={{ marginBottom: 0 }}>驱动控制模式</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 98 }}
+                    value={selectedEl.control?.type ?? "clock"}
+                    onChange={(e) => {
+                      const t = e.target.value;
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        control:
+                          t === "signal"
+                            ? { type: "signal", signal: "gate", vth: 0.5 }
+                            : { type: "clock", freq: 200000, duty: 0.5, phaseDeg: 0 },
+                      }));
+                    }}
+                  >
+                    <option value="clock">Clock 时钟</option>
+                    <option value="signal">Signal 信号</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {/* Multi-input logic gate dynamic ports (AND/OR/NAND/NOR/XOR) */}
+            {MULTI_INPUT_LOGIC_KINDS.has(selectedEl.kind) && (
+              <div className="el-section">
+                <div className="row" style={{ marginBottom: 6 }}>
+                  <span className="section-label" style={{ marginBottom: 0 }}>逻辑门输入端口</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() =>
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        ins: [...(el.ins ?? []), `in${(el.ins ?? []).length + 1}`],
+                      }))
+                    }
+                  >
+                    <Plus size={11} /> 加端口
+                  </button>
+                </div>
+                {(selectedEl.ins ?? []).map((sig: string, idx: number) => (
+                  <div key={`${selectedEl.id}-lin-${idx}`} className="row" style={{ marginBottom: 4, gap: 4 }}>
+                    <span className="muted numeric" style={{ width: 20 }}>
+                      {String.fromCharCode(65 + (idx % 26))}
+                    </span>
+                    <input
+                      type="text"
+                      list="velopwl-net-suggestions"
+                      className="input-xs numeric"
+                      style={{ flex: 1 }}
+                      defaultValue={sig}
+                      key={`${selectedEl.id}-lsig-${idx}-${sig}`}
+                      onBlur={(e) => onUpdateElementPin(selectedEl.id, `ins:${idx}`, e.target.value)}
+                      onKeyDown={(e) =>
+                        e.key === "Enter" &&
+                        onUpdateElementPin(selectedEl.id, `ins:${idx}`, (e.target as HTMLInputElement).value)
+                      }
+                    />
+                    {(selectedEl.ins ?? []).length > 2 && (
+                      <button
+                        type="button"
+                        className="icon-btn danger"
+                        onClick={() =>
+                          onUpdateElementField(selectedEl.id, (el) => ({
+                            ...el,
+                            ins: (el.ins ?? []).filter((_: any, i: number) => i !== idx),
+                          }))
+                        }
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Summer multi-port weighted inputs (addition/subtraction/scale +/-) */}
+            {selectedEl.kind === "summer" && (
+              <div className="el-section">
+                <div className="row" style={{ marginBottom: 6 }}>
+                  <span className="section-label" style={{ marginBottom: 0 }}>加减/比例输入端 (多端口)</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() =>
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        ins: [...(el.ins ?? []), "vout"],
+                        weights: [...(el.weights ?? []), -1.0],
+                      }))
+                    }
+                  >
+                    <Plus size={11} /> 输入端
+                  </button>
+                </div>
+                {(selectedEl.ins ?? []).map((sig: string, idx: number) => {
+                  const w: number = (selectedEl.weights ?? [])[idx] ?? 1.0;
+                  return (
+                    <div key={`${selectedEl.id}-in-${idx}`} className="row" style={{ marginBottom: 4, gap: 4 }}>
+                      <input
+                        type="number"
+                        step="0.1"
+                        className="input-xs numeric"
+                        style={{ width: 56 }}
+                        title="加减比例权重（正=加，负=减）"
+                        value={w}
+                        onChange={(e) => {
+                          const nw = Number(e.target.value);
+                          if (!Number.isFinite(nw)) return;
+                          onUpdateElementField(selectedEl.id, (el) => {
+                            const ws = [...(el.weights ?? [])];
+                            ws[idx] = nw;
+                            return { ...el, weights: ws };
+                          });
+                        }}
+                      />
+                      <span className="muted">×</span>
+                      <input
+                        type="text"
+                        list="velopwl-net-suggestions"
+                        className="input-xs numeric"
+                        style={{ flex: 1 }}
+                        defaultValue={sig}
+                        key={`${selectedEl.id}-sig-${idx}-${sig}`}
+                        onBlur={(e) => onUpdateElementPin(selectedEl.id, `ins:${idx}`, e.target.value)}
+                        onKeyDown={(e) =>
+                          e.key === "Enter" &&
+                          onUpdateElementPin(selectedEl.id, `ins:${idx}`, (e.target as HTMLInputElement).value)
+                        }
+                      />
+                      {(selectedEl.ins ?? []).length > 1 && (
+                        <button
+                          type="button"
+                          className="icon-btn danger"
+                          onClick={() =>
+                            onUpdateElementField(selectedEl.id, (el) => ({
+                              ...el,
+                              ins: (el.ins ?? []).filter((_: any, i: number) => i !== idx),
+                              weights: (el.weights ?? []).filter((_: any, i: number) => i !== idx),
+                            }))
+                          }
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {(() => {
+              const pinFields = getEditablePinFields(selectedEl);
+              if (pinFields.length === 0) return null;
+              return (
+                <div className="el-section">
+                  <div className="section-label">引脚连接（回车应用）</div>
+                  {pinFields.map((pf) => (
+                    <div key={`${selectedEl.id}-${pf.field}`} className="row" style={{ marginBottom: 4 }}>
+                      <span className="muted">{pf.label}</span>
+                      <input
+                        type="text"
+                        list="velopwl-net-suggestions"
+                        className="input-sm numeric"
+                        style={{ width: 112, textAlign: "left" }}
+                        defaultValue={pf.value}
+                        key={`${selectedEl.id}-${pf.field}-${pf.value}`}
+                        onBlur={(e) => {
+                          if (e.target.value.trim() && e.target.value.trim() !== pf.value) {
+                            onUpdateElementPin(selectedEl.id, pf.field, e.target.value);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            onUpdateElementPin(selectedEl.id, pf.field, (e.target as HTMLInputElement).value);
+                          }
+                        }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
 
             {(() => {
               const refParams = getElementReferencedParams(selectedEl);
@@ -305,9 +731,9 @@ export function InspectorPanel({
                 <div className="el-section">
                   <div className="section-label">器件字面量参数</div>
                   {fields.map((f) => (
-                    <div key={f.key} className="row">
+                    <div key={f.key} className="row" style={{ marginBottom: 4 }}>
                       <span className="muted">
-                        {f.label} ({f.unit})
+                        {f.label} {f.unit ? `(${f.unit})` : ""}
                       </span>
                       <input
                         type="text"
@@ -320,6 +746,14 @@ export function InspectorPanel({
                             onUpdateElementField(selectedEl.id, f.setter.bind(null, parsed));
                           }
                         }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            const parsed = parseSIInput((e.target as HTMLInputElement).value);
+                            if (parsed !== null) {
+                              onUpdateElementField(selectedEl.id, f.setter.bind(null, parsed));
+                            }
+                          }
+                        }}
                       />
                     </div>
                   ))}
@@ -328,7 +762,7 @@ export function InspectorPanel({
             })()}
 
             <div className="el-section">
-              <div className="section-label">连接与原始定义</div>
+              <div className="section-label">原始 IR 定义</div>
               <pre className="json-mini">
                 {JSON.stringify(
                   selectedEl,

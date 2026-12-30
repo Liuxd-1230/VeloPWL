@@ -1,31 +1,121 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bot,
   Braces,
   Crosshair,
   Download,
+  FilePlus2,
+  Moon,
+  MoreHorizontal,
   MousePointer2,
+  PanelLeft,
   Play,
+  Redo2,
+  Settings2,
   SlidersHorizontal,
+  Sun,
+  SunMoon,
+  Undo2,
 } from "lucide-react";
-import { apiAc, apiPop, apiTransient, apiValidate, getExamples } from "./api";
+import { apiAc, apiCanvasSync, apiPop, apiStability, apiTransient, apiValidate, getExamples } from "./api";
+import { AgentPanel } from "./components/AgentPanel";
+import { ComponentPalette } from "./components/ComponentPalette";
 import { ImportDialog } from "./components/ImportDialog";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { JsonEditorDialog } from "./components/JsonEditorDialog";
+import { ModalDialog } from "./components/ModalDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
 import { SweepDialog } from "./components/SweepDialog";
 import { WaveformDock } from "./components/WaveformDock";
+import {
+  connectElementPins,
+  createElementInCircuit,
+  createTemplateSchematic,
+  deleteElementFromCircuit,
+  disconnectEdgeInCircuit,
+  groundElementPin,
+  renameElementId,
+  renameNetLabel,
+  updateElementPin,
+} from "./lib/circuitEdit";
+import { extractProbeRefs } from "./lib/mathExpr";
 import { SimWsClient, type WsStatus } from "./lib/ws";
 import { applyTheme, effectiveTheme, readTheme, watchSystemTheme, type ThemeMode } from "./theme";
 import type {
+  AcMode,
   AcResponse,
   CircuitElement,
   CircuitIR,
   Diagnostic,
   ExampleEntry,
   PopResponse,
-  ProbeChannel,
+  ProbeSubMode,
+  StabilityReport,
+  TraceSpec,
+  TransientConfig,
   TransientResponse,
+  ViewSettings,
 } from "./types";
+
+function defaultTracesFor(ir: CircuitIR): { traces: TraceSpec[]; paneCount: number } {
+  const ta = ir.analyses.find((a) => a.kind === "transient");
+  const rawProbes: string[] = Array.isArray(ta?.probes) ? ta.probes : ["v(vout)", "i(L1)"];
+  const traces: TraceSpec[] = [];
+  const seen = new Set<string>();
+  const add = (expr: string, pane: number, enabled: boolean) => {
+    if (seen.has(expr)) return;
+    seen.add(expr);
+    traces.push({ id: `probe:${expr}`, label: expr, kind: "probe", expr, pane, enabled });
+  };
+  rawProbes.forEach((p, idx) => {
+    // Put voltage on P1, current/extra on P2 by default for clean split reading
+    const pane = p.startsWith("v(") ? 0 : 1;
+    add(p, pane, idx < 3);
+  });
+  if (traces.length === 0) {
+    add("v(vout)", 0, true);
+    add("i(L1)", 1, true);
+  }
+  const maxPane = traces.reduce((m, t) => Math.max(m, t.pane), 0);
+  return { traces, paneCount: Math.max(1, maxPane + 1) };
+}
+
+function defaultTransientCfgFor(ir: CircuitIR): TransientConfig {
+  const ta = ir.analyses.find((a) => a.kind === "transient");
+  const hasPulse = ir.elements.some(
+    (e) => e.waveform?.type === "pulse" || e.waveform?.type === "pwl"
+  );
+  return {
+    tStart: typeof ta?.tStart === "number" ? ta.tStart : 0,
+    tEnd: typeof ta?.tEnd === "number" ? ta.tEnd : 0.015,
+    hMax: typeof ta?.hMax === "number" ? ta.hMax : 1e-7,
+    maxPoints: 6000,
+    // For periodic converters default to last 8 cycles in transient view to prevent aliasing;
+    // for load-step/pulse circuits show full transient!
+    windowCycles: hasPulse ? 0 : 8,
+  };
+}
+
+function defaultRefSource(ir: CircuitIR): string {
+  const ref = ir.elements.find(
+    (e) => e.kind === "vsource" && e.id.toUpperCase().includes("REF")
+  );
+  if (ref) return ref.id;
+  const anyV = ir.elements.find((e) => e.kind === "vsource");
+  return anyV?.id ?? "VREF";
+}
+
+function collectExtraProbes(traces: TraceSpec[]): string[] {
+  const set = new Set<string>();
+  for (const t of traces) {
+    if (t.kind === "probe") {
+      set.add(t.expr);
+    } else {
+      for (const r of extractProbeRefs(t.expr)) set.add(r);
+    }
+  }
+  return Array.from(set);
+}
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(readTheme());
@@ -33,25 +123,65 @@ export default function App() {
     effectiveTheme(readTheme())
   );
 
+  const [viewSettings, setViewSettings] = useState<ViewSettings>(() => {
+    let savedCycles = 5;
+    try {
+      const raw = Number(localStorage.getItem("velopwl.popCycles"));
+      if (Number.isFinite(raw) && raw >= 1 && raw <= 20) savedCycles = Math.round(raw);
+    } catch {
+      // ignore storage errors
+    }
+    return {
+      cleanSchematic: true, // Default: clean transparent schematic symbols (no black boxes)
+      showMinimap: false, // Default: hidden (no black corner box)
+      showLegend: false,
+      showProbeBadges: true,
+      showAcMarkers: true, // Explicitly show ~AC injection & BODE probe locations on schematic
+      showMetricsSidebar: true,
+      showPalette: false,
+      popCycles: savedCycles,
+    };
+  });
+
   const [examples, setExamples] = useState<ExampleEntry[]>([]);
   const [exId, setExId] = useState<string>("");
   const [circuit, setCircuit] = useState<CircuitIR | null>(null);
+  const [undoStack, setUndoStack] = useState<CircuitIR[]>([]);
+  const [redoStack, setRedoStack] = useState<CircuitIR[]>([]);
+
   const [overrides, setOverrides] = useState<Record<string, number>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [lastAddedId, setLastAddedId] = useState<string | null>(null);
   const [tool, setTool] = useState<"select" | "probe">("select");
+  const [probeSubMode, setProbeSubMode] = useState<ProbeSubMode>("auto");
 
   const [dockOpen, setDockOpen] = useState(true);
-  const [dockH, setDockH] = useState(295);
-  const [dockTab, setDockTab] = useState<"scope" | "bode">("scope");
+  const [dockH, setDockH] = useState(310);
+  const [dockTab, setDockTab] = useState<"scope" | "bode" | "stability">("scope");
   const [scopeSource, setScopeSource] = useState<"pop" | "transient">("pop");
-  const [activeChannels, setActiveChannels] = useState<Set<ProbeChannel>>(
-    () => new Set<ProbeChannel>(["vout", "il"])
-  );
+  const [traces, setTraces] = useState<TraceSpec[]>([]);
+  const [paneCount, setPaneCount] = useState<number>(2);
+  const [transientCfg, setTransientCfg] = useState<TransientConfig>({
+    tStart: 0,
+    tEnd: 0.015,
+    hMax: 1e-7,
+    maxPoints: 6000,
+    windowCycles: 8,
+  });
 
   const [pop, setPop] = useState<PopResponse | null>(null);
   const [transient, setTransient] = useState<TransientResponse | null>(null);
   const [ac, setAc] = useState<AcResponse | null>(null);
-  const [acOpts, setAcOpts] = useState({ fStart: 10, fStop: 50000, pointsPerDecade: 60 });
+  const [stability, setStability] = useState<StabilityReport | null>(null);
+  const [busyStability, setBusyStability] = useState(false);
+  const [acOpts, setAcOpts] = useState<{
+    mode: AcMode;
+    sourceId: string;
+    outputNode: string;
+    fStart: number;
+    fStop: number;
+    pointsPerDecade: number;
+  }>({ mode: "auto", sourceId: "VREF", outputNode: "vout", fStart: 10, fStop: 50000, pointsPerDecade: 60 });
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
 
   const [busy, setBusy] = useState(false);
@@ -66,6 +196,12 @@ export default function App() {
   const [showSweep, setShowSweep] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [showJson, setShowJson] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showNewModal, setShowNewModal] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
+  const [newName, setNewName] = useState("my-converter");
+  const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
 
   // Theme lifecycle
   useEffect(() => {
@@ -77,7 +213,7 @@ export default function App() {
     });
   }, [theme]);
 
-  // Persistent WebSocket connection for sub-millisecond live tuning
+  // Persistent WebSocket connection: sub-ms live tuning + live MCP/Agent canvas sync!
   useEffect(() => {
     const client = new SimWsClient(
       (s) => setWsStatus(s),
@@ -88,7 +224,21 @@ export default function App() {
         setDiagnostics(res.pop.diagnostics ?? []);
         setErr(null);
       },
-      (msg) => setErr(msg)
+      (msg) => setErr(msg),
+      (syncEv) => {
+        if (syncEv.circuit) {
+          setCircuit(syncEv.circuit);
+          setExId("__custom__");
+          const trDef = defaultTracesFor(syncEv.circuit);
+          setTraces(trDef.traces);
+          setPaneCount(trDef.paneCount);
+        }
+        if (syncEv.simulation?.pop) setPop(syncEv.simulation.pop);
+        if (syncEv.simulation?.ac) setAc(syncEv.simulation.ac);
+        if (syncEv.simulation?.transient) setTransient(syncEv.simulation.transient);
+        if (syncEv.simulation?.stability) setStability(syncEv.simulation.stability);
+        setErr(null);
+      }
     );
     wsRef.current = client;
     return () => {
@@ -97,15 +247,38 @@ export default function App() {
     };
   }, []);
 
+  // Keep server live canvas synchronized whenever user switches/edits schematics in browser
+  useEffect(() => {
+    if (!circuit) return;
+    void apiCanvasSync(circuit).catch(() => {});
+  }, [circuit]);
+
   const runFullRest = useCallback(
-    async (cir: CircuitIR, ov: Record<string, number>, customAc = acOpts) => {
+    async (
+      cir: CircuitIR,
+      ov: Record<string, number>,
+      customAc: {
+        mode: AcMode;
+        sourceId: string;
+        outputNode: string;
+        fStart: number;
+        fStop: number;
+        pointsPerDecade: number;
+      },
+      extraProbes: string[]
+    ) => {
       setBusy(true);
       setErr(null);
       const t0 = performance.now();
       try {
-        const [p, a] = await Promise.all([apiPop(cir, ov), apiAc(cir, ov, customAc)]);
+        const [p, a, st] = await Promise.all([
+          apiPop(cir, ov, extraProbes),
+          apiAc(cir, ov, customAc),
+          apiStability(cir, ov).catch(() => null),
+        ]);
         setPop(p);
         setAc(a);
+        if (st?.stability) setStability(st.stability);
         setDiagnostics([...(p.diagnostics ?? []), ...(a.diagnostics ?? [])]);
         setLastLatencyMs(performance.now() - t0);
       } catch (e: any) {
@@ -114,10 +287,10 @@ export default function App() {
         setBusy(false);
       }
     },
-    [acOpts]
+    []
   );
 
-  // Load built-in examples on mount and auto-run first example
+  // Load built-in examples ONCE on mount (fixes bug where changing acOpts reset the selected example!)
   useEffect(() => {
     let active = true;
     getExamples()
@@ -125,9 +298,26 @@ export default function App() {
         if (!active) return;
         setExamples(list);
         if (list[0]) {
+          const cir = list[0].circuit;
+          const initTr = defaultTracesFor(cir);
+          const initTc = defaultTransientCfgFor(cir);
+          const initAc = {
+            mode: "auto" as AcMode,
+            sourceId: defaultRefSource(cir),
+            outputNode: cir.nodes.includes("vout")
+              ? "vout"
+              : cir.nodes.find((n) => n !== cir.ground) ?? "vout",
+            fStart: 10,
+            fStop: 50000,
+            pointsPerDecade: 60,
+          };
           setExId(list[0].id);
-          setCircuit(list[0].circuit);
-          void runFullRest(list[0].circuit, {});
+          setCircuit(cir);
+          setTraces(initTr.traces);
+          setPaneCount(initTr.paneCount);
+          setTransientCfg(initTc);
+          setAcOpts(initAc);
+          void runFullRest(cir, {}, initAc, collectExtraProbes(initTr.traces));
         }
       })
       .catch((e) => {
@@ -138,40 +328,95 @@ export default function App() {
     };
   }, [runFullRest]);
 
+  const extraProbes = useMemo(() => collectExtraProbes(traces), [traces]);
+  const probedExprs = useMemo(
+    () => new Set(traces.filter((t) => t.enabled).map((t) => t.expr)),
+    [traces]
+  );
+
+  const commitCircuitEdit = useCallback(
+    (next: CircuitIR) => {
+      if (circuit) {
+        setUndoStack((s) => [...s.slice(-29), circuit]);
+        setRedoStack([]);
+      }
+      setCircuit(next);
+      void apiValidate(next).then((v) => setDiagnostics(v.diagnostics ?? []));
+    },
+    [circuit]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0 || !circuit) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s, circuit]);
+    setCircuit(prev);
+    void apiValidate(prev).then((v) => setDiagnostics(v.diagnostics ?? []));
+  }, [undoStack, circuit]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0 || !circuit) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s, circuit]);
+    setCircuit(next);
+    void apiValidate(next).then((v) => setDiagnostics(v.diagnostics ?? []));
+  }, [redoStack, circuit]);
+
+  const runStabilityNow = useCallback(async () => {
+    if (!circuit) return;
+    setBusyStability(true);
+    try {
+      const res = await apiStability(circuit, overrides);
+      setStability(res.stability);
+    } catch (e: any) {
+      setErr(String(e?.message ?? e));
+    } finally {
+      setBusyStability(false);
+    }
+  }, [circuit, overrides]);
+
   const run = useCallback(() => {
     if (!circuit) return;
     setTransient(null);
-    void runFullRest(circuit, overrides, acOpts);
-  }, [circuit, overrides, acOpts, runFullRest]);
+    void runFullRest(circuit, overrides, acOpts, extraProbes);
+  }, [circuit, overrides, acOpts, extraProbes, runFullRest]);
 
-  const runAcOnly = useCallback(async () => {
-    if (!circuit) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      const a = await apiAc(circuit, overrides, acOpts);
-      setAc(a);
-    } catch (e: any) {
-      setErr(String(e?.message ?? e));
-    } finally {
-      setBusy(false);
-    }
-  }, [circuit, overrides, acOpts]);
+  const runAcOnly = useCallback(
+    async (optsOverride = acOpts) => {
+      if (!circuit) return;
+      setBusy(true);
+      setErr(null);
+      try {
+        const a = await apiAc(circuit, overrides, optsOverride);
+        setAc(a);
+      } catch (e: any) {
+        setErr(String(e?.message ?? e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [circuit, overrides, acOpts]
+  );
 
-  const runTransientNow = useCallback(async () => {
-    if (!circuit) return;
-    setBusyTransient(true);
-    setErr(null);
-    try {
-      const tr = await apiTransient(circuit, overrides, 2400);
-      setTransient(tr);
-      setScopeSource("transient");
-    } catch (e: any) {
-      setErr(String(e?.message ?? e));
-    } finally {
-      setBusyTransient(false);
-    }
-  }, [circuit, overrides]);
+  const runTransientNow = useCallback(
+    async (cfgOverride = transientCfg, probesOverride = extraProbes) => {
+      if (!circuit) return;
+      setBusyTransient(true);
+      setErr(null);
+      try {
+        const tr = await apiTransient(circuit, overrides, cfgOverride, probesOverride);
+        setTransient(tr);
+        setScopeSource("transient");
+      } catch (e: any) {
+        setErr(String(e?.message ?? e));
+      } finally {
+        setBusyTransient(false);
+      }
+    },
+    [circuit, overrides, transientCfg, extraProbes]
+  );
 
   const validateNow = useCallback(async () => {
     if (!circuit) return;
@@ -184,32 +429,67 @@ export default function App() {
     }
   }, [circuit]);
 
-  // Keyboard shortcuts (guarded so typing inside inputs/textareas is never hijacked)
+  const triggerLiveSim = useCallback(
+    (cir: CircuitIR, nextOv: Record<string, number>, probesList = extraProbes) => {
+      setTransient(null);
+      if (!liveWs) return;
+      const sent = wsRef.current?.run(
+        cir,
+        nextOv,
+        true,
+        true,
+        acOpts.mode,
+        probesList,
+        acOpts.sourceId,
+        acOpts.outputNode
+      );
+      if (!sent) {
+        void runFullRest(cir, nextOv, acOpts, probesList);
+      }
+    },
+    [liveWs, runFullRest, acOpts, extraProbes]
+  );
+
+  const handleDeleteElement = useCallback(
+    (elId: string) => {
+      if (!circuit) return;
+      const next = deleteElementFromCircuit(circuit, elId);
+      commitCircuitEdit(next);
+      if (selectedId === elId) setSelectedId(null);
+    },
+    [circuit, selectedId, commitCircuitEdit]
+  );
+
+  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      const tag = (ev.target as HTMLElement | null)?.tagName;
+      const target = ev.target as HTMLElement | null;
+      const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (target?.closest?.(".uplot-host")) return;
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
+        ev.preventDefault();
+        if (ev.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "y") {
+        ev.preventDefault();
+        handleRedo();
+        return;
+      }
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "v" || ev.key === "V") setTool("select");
       if (ev.key === "p" || ev.key === "P") setTool("probe");
       if (ev.key === "r" || ev.key === "R") run();
       if (ev.key === "Escape") setSelectedId(null);
+      if ((ev.key === "Delete" || ev.key === "Backspace") && selectedId) {
+        handleDeleteElement(selectedId);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [run]);
-
-  const triggerLiveSim = useCallback(
-    (cir: CircuitIR, nextOv: Record<string, number>) => {
-      setTransient(null);
-      if (!liveWs) return;
-      const sent = wsRef.current?.run(cir, nextOv, true, true);
-      if (!sent) {
-        void runFullRest(cir, nextOv, acOpts);
-      }
-    },
-    [liveWs, runFullRest, acOpts]
-  );
+  }, [run, handleUndo, handleRedo, selectedId, handleDeleteElement]);
 
   const handleOverrideChange = useCallback(
     (param: string, value: number) => {
@@ -245,32 +525,142 @@ export default function App() {
         ...circuit,
         elements: circuit.elements.map((e) => (e.id === elId ? updater(e) : e)),
       };
-      setCircuit(next);
+      commitCircuitEdit(next);
       triggerLiveSim(next, overrides);
     },
-    [circuit, overrides, triggerLiveSim]
+    [circuit, overrides, commitCircuitEdit, triggerLiveSim]
   );
+
+  const handleUpdateElementPin = useCallback(
+    (elId: string, field: string, value: string) => {
+      if (!circuit) return;
+      const next = updateElementPin(circuit, elId, field, value);
+      commitCircuitEdit(next);
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleAddElement = useCallback(
+    (kind: string) => {
+      if (!circuit) return;
+      const { circuit: next, newId } = createElementInCircuit(circuit, kind);
+      commitCircuitEdit(next);
+      setLastAddedId(newId);
+      setSelectedId(newId);
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleGroundSelected = useCallback(() => {
+    if (!circuit || !selectedId) return;
+    const next = groundElementPin(circuit, selectedId);
+    commitCircuitEdit(next);
+  }, [circuit, selectedId, commitCircuitEdit]);
+
+  const handleConnectPins = useCallback(
+    (
+      srcId: string,
+      srcHandle: string | null | undefined,
+      dstId: string,
+      dstHandle: string | null | undefined
+    ) => {
+      if (!circuit) return;
+      const next = connectElementPins(circuit, srcId, srcHandle, dstId, dstHandle);
+      if (next) commitCircuitEdit(next);
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleDisconnectEdge = useCallback(
+    (targetId: string, netName: string) => {
+      if (!circuit) return;
+      const next = disconnectEdgeInCircuit(circuit, targetId, netName);
+      commitCircuitEdit(next);
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleRenameElement = useCallback(
+    (oldId: string, newId: string) => {
+      if (!circuit) return;
+      const next = renameElementId(circuit, oldId, newId);
+      if (!next) return;
+      commitCircuitEdit(next);
+      if (selectedId === oldId) setSelectedId(newId.trim());
+    },
+    [circuit, selectedId, commitCircuitEdit]
+  );
+
+  const handleRenameNetLabel = useCallback(
+    (oldNet: string, newNet: string) => {
+      if (!circuit) return;
+      const next = renameNetLabel(circuit, oldNet, newNet);
+      if (!next) return;
+      commitCircuitEdit(next);
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleCreateNewSchematic = () => {
+    const cir = createTemplateSchematic(newTpl, newName.trim() || "new-schematic");
+    if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
+    activateCircuit("__custom__", cir);
+    setShowNewModal(false);
+  };
+
+  const activateCircuit = (id: string, cir: CircuitIR) => {
+    const trDef = defaultTracesFor(cir);
+    const tcDef = defaultTransientCfgFor(cir);
+    const nextAc = {
+      mode: "auto" as AcMode,
+      sourceId: defaultRefSource(cir),
+      outputNode: cir.nodes.includes("vout")
+        ? "vout"
+        : cir.nodes.find((n) => n !== cir.ground) ?? "vout",
+      fStart: 10,
+      fStop: 50000,
+      pointsPerDecade: 60,
+    };
+    setExId(id);
+    setCircuit(cir);
+    setLastAddedId(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    setOverrides({});
+    setSelectedId(null);
+    setTransient(null);
+    setDiagnostics([]);
+    setTraces(trDef.traces);
+    setPaneCount(trDef.paneCount);
+    setTransientCfg(tcDef);
+    setAcOpts(nextAc);
+
+    const pList = collectExtraProbes(trDef.traces);
+    const hasPulse = cir.elements.some(
+      (e) => e.waveform?.type === "pulse" || e.waveform?.type === "pwl"
+    );
+    if (hasPulse) {
+      setScopeSource("transient");
+      void runFullRest(cir, {}, nextAc, pList);
+      setBusyTransient(true);
+      void apiTransient(cir, {}, tcDef, pList)
+        .then((tr) => setTransient(tr))
+        .catch((e) => setErr(String(e?.message ?? e)))
+        .finally(() => setBusyTransient(false));
+    } else {
+      setScopeSource("pop");
+      void runFullRest(cir, {}, nextAc, pList);
+    }
+  };
 
   const handleSelectExample = (id: string) => {
     const found = examples.find((e) => e.id === id);
     if (!found) return;
-    setExId(id);
-    setCircuit(found.circuit);
-    setOverrides({});
-    setSelectedId(null);
-    setTransient(null);
-    setDiagnostics([]);
-    void runFullRest(found.circuit, {});
+    activateCircuit(id, found.circuit);
   };
 
   const handleLoadCircuit = (next: CircuitIR) => {
-    setExId("__custom__");
-    setCircuit(next);
-    setOverrides({});
-    setSelectedId(null);
-    setTransient(null);
-    setDiagnostics([]);
-    void runFullRest(next, {});
+    activateCircuit("__custom__", next);
   };
 
   const handleAppendElements = (els: CircuitElement[]) => {
@@ -294,18 +684,129 @@ export default function App() {
       nodes: Array.from(nodes),
       elements: [...circuit.elements, ...deduped],
     };
-    setCircuit(next);
-    void apiValidate(next).then((v) => setDiagnostics(v.diagnostics ?? []));
+    commitCircuitEdit(next);
   };
 
-  const toggleProbeChannel = useCallback((ch: ProbeChannel) => {
-    setActiveChannels((prev) => {
-      const next = new Set(prev);
-      if (next.has(ch) && next.size > 1) next.delete(ch);
-      else next.add(ch);
+  // Probe click handler: toggle existing trace or add & fetch new probe immediately!
+  const handleProbeTrigger = useCallback(
+    (expr: string) => {
+      if (!circuit) return;
+      const existing = traces.find((t) => t.kind === "probe" && t.expr === expr);
+      let nextTraces: TraceSpec[];
+      let needsFetch = false;
+      if (existing) {
+        nextTraces = traces.map((t) =>
+          t.id === existing.id ? { ...t, enabled: !t.enabled } : t
+        );
+      } else {
+        const targetPane = expr.startsWith("v(") ? 0 : Math.min(1, paneCount - 1);
+        nextTraces = [
+          ...traces,
+          { id: `probe:${expr}`, label: expr, kind: "probe", expr, pane: targetPane, enabled: true },
+        ];
+        needsFetch = true;
+      }
+      setTraces(nextTraces);
+      setDockTab("scope");
+      if (!dockOpen) setDockOpen(true);
+
+      if (needsFetch) {
+        const pList = collectExtraProbes(nextTraces);
+        if (scopeSource === "transient") {
+          void runTransientNow(transientCfg, pList);
+        } else {
+          void apiPop(circuit, overrides, pList)
+            .then((p) => setPop(p))
+            .catch((e) => setErr(String(e?.message ?? e)));
+        }
+      }
+    },
+    [circuit, traces, paneCount, dockOpen, scopeSource, overrides, transientCfg, runTransientNow]
+  );
+
+  const handleAddMathTrace = useCallback(
+    (expr: string, label: string, pane: number) => {
+      if (!circuit) return;
+      const id = `math:${Date.now()}`;
+      const nextTraces: TraceSpec[] = [
+        ...traces,
+        { id, label, kind: "math", expr, pane, enabled: true },
+      ];
+      setTraces(nextTraces);
+      const pList = collectExtraProbes(nextTraces);
+      if (scopeSource === "transient") {
+        void runTransientNow(transientCfg, pList);
+      } else {
+        void apiPop(circuit, overrides, pList)
+          .then((p) => setPop(p))
+          .catch((e) => setErr(String(e?.message ?? e)));
+      }
+    },
+    [circuit, traces, scopeSource, overrides, transientCfg, runTransientNow]
+  );
+
+  const handleToggleTrace = useCallback((id: string) => {
+    setTraces((prev) => prev.map((t) => (t.id === id ? { ...t, enabled: !t.enabled } : t)));
+  }, []);
+
+  const handleRemoveTrace = useCallback((id: string) => {
+    setTraces((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const handleCycleTracePane = useCallback(
+    (id: string) => {
+      const mod = Math.max(2, paneCount);
+      setTraces((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, pane: (t.pane + 1) % mod } : t))
+      );
+      if (paneCount < 2) setPaneCount(2);
+    },
+    [paneCount]
+  );
+
+  const handleSplitAllPanes = useCallback(() => {
+    setTraces((prev) => {
+      let p = 0;
+      const next = prev.map((t) => (t.enabled ? { ...t, pane: p++ } : t));
+      setPaneCount(Math.max(1, p));
       return next;
     });
   }, []);
+
+  const handleMergeAllPanes = useCallback(() => {
+    setTraces((prev) => prev.map((t) => ({ ...t, pane: 0 })));
+    setPaneCount(1);
+  }, []);
+
+  const handleAddPane = useCallback(() => {
+    setPaneCount((c) => Math.min(4, c + 1));
+  }, []);
+
+  const vsourceIds = useMemo(
+    () => (circuit?.elements ?? []).filter((e) => e.kind === "vsource").map((e) => e.id),
+    [circuit]
+  );
+
+  const bodeNodeOptions = useMemo(() => {
+    if (!circuit) return [];
+    const gnd = circuit.ground || "gnd";
+    return circuit.nodes.filter((n) => n !== gnd);
+  }, [circuit]);
+
+  const hasControlLoop = !!circuit?.elements.some(
+    (e) => e.kind === "comparator" || e.kind === "sawtooth"
+  );
+
+  const effectiveAcVisual = useMemo(() => {
+    if (!circuit) return null;
+    const mode =
+      acOpts.mode === "auto" ? (hasControlLoop ? "gvr" : "gvd") : acOpts.mode;
+    return {
+      mode,
+      sourceId: acOpts.sourceId,
+      outputNode: acOpts.outputNode || "vout",
+    };
+  }, [circuit, acOpts, hasControlLoop]);
 
   return (
     <div className="workbench">
@@ -330,12 +831,32 @@ export default function App() {
           )}
         </select>
 
+        <button
+          type="button"
+          className="btn"
+          onClick={() => setShowNewModal(true)}
+          title="新建空白或模板原理图"
+        >
+          <FilePlus2 size={13} /> 新建
+        </button>
+
+        <button
+          type="button"
+          className={`btn ${viewSettings.showPalette ? "primary" : ""}`}
+          onClick={() =>
+            setViewSettings((s) => ({ ...s, showPalette: !s.showPalette }))
+          }
+          title="展开/收起左侧元件库（放置新器件）"
+        >
+          <PanelLeft size={13} /> 器件库
+        </button>
+
         <div className="seg" role="tablist" aria-label="画布工具模式">
           <button
             type="button"
             className={tool === "select" ? "active" : ""}
             onClick={() => setTool("select")}
-            title="选择并编辑元件 (V)"
+            title="选择、拖拽与编辑元件 (V)"
           >
             <MousePointer2 size={13} /> 选择 V
           </button>
@@ -343,11 +864,25 @@ export default function App() {
             type="button"
             className={tool === "probe" ? "active" : ""}
             onClick={() => setTool("probe")}
-            title="点击电感/输出电容/电源切换示波器探针通道 (P)"
+            title="探针模式：点连线测电压、点器件测电流、点控制块测信号 (P)"
           >
             <Crosshair size={13} /> 探针 P
           </button>
         </div>
+
+        {tool === "probe" && (
+          <select
+            className="btn"
+            style={{ padding: "0 6px" }}
+            aria-label="探针类型"
+            value={probeSubMode}
+            onChange={(e) => setProbeSubMode(e.target.value as ProbeSubMode)}
+          >
+            <option value="auto">自动 (线V/件I)</option>
+            <option value="voltage">仅电压 V</option>
+            <option value="current">仅电流 I</option>
+          </select>
+        )}
 
         <button
           type="button"
@@ -359,53 +894,136 @@ export default function App() {
           <Play size={13} /> {busy ? "仿真中…" : "运行 R"}
         </button>
 
+        <div className="btn-group">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            title="撤销 (Ctrl+Z)"
+            aria-label="撤销"
+          >
+            <Undo2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleRedo}
+            disabled={redoStack.length === 0}
+            title="重做 (Ctrl+Y)"
+            aria-label="重做"
+          >
+            <Redo2 size={14} />
+          </button>
+        </div>
+
         <div className="spacer" />
 
         <div className="status-strip">
-          <span
-            className={`status-badge ${pop?.converged ? "ok" : pop ? "warn" : ""}`}
-            title="当前稳态工作模式"
-          >
-            {pop?.metrics?.mode ?? "就绪"}
-          </span>
           {pop?.metrics && (
             <span className="numeric status-readout">
-              Vout <b>{pop.metrics.vout_avg.toFixed(4)} V</b>
+              <span className={pop.metrics.mode === "CCM" ? "c4" : "c1"}>{pop.metrics.mode}</span>
+              {" · "}
+              <b>{pop.metrics.vout_avg.toFixed(3)} V</b>
             </span>
           )}
-          {lastLatencyMs !== null && (
-            <span className="numeric muted status-ms">{lastLatencyMs.toFixed(1)} ms</span>
+          {stability && (
+            <button
+              type="button"
+              className={`stab-inline-pill ${stability.overall_health}`}
+              onClick={() => {
+                setDockTab("stability");
+                if (!dockOpen) setDockOpen(true);
+              }}
+              title="点击查看完整稳定性分析（Floquet / 阻尼 / 次谐波 / 多跳 / AC 裕度）"
+            >
+              {stability.overall_health === "HEALTHY"
+                ? "稳定"
+                : stability.overall_health === "MARGINAL"
+                  ? "裕度偏低"
+                  : "失稳风险"}
+            </button>
           )}
         </div>
 
         <div className="btn-group">
-          <button type="button" className="btn" onClick={() => setShowSweep(true)}>
-            <SlidersHorizontal size={13} /> 参数扫描
-          </button>
-          <button type="button" className="btn" onClick={() => setShowImport(true)}>
-            <Download size={13} /> 导入模型
-          </button>
           <button
             type="button"
-            className="btn"
-            onClick={() => setShowJson(true)}
-            title="查看或编辑 CircuitIR JSON"
+            className={`btn ${rightPane === "agent" ? "primary" : ""}`}
+            onClick={() => setRightPane((p) => (p === "agent" ? "inspector" : "agent"))}
+            title="切换右侧面板到实时 AI Agent（支持直接绘电路、加端口与运行仿真）"
           >
-            <Braces size={13} /> IR JSON
+            <Bot size={13} /> Agent
           </button>
-        </div>
 
-        <div className="seg seg-theme" role="group" aria-label="外观主题">
-          {(["system", "light", "dark"] as ThemeMode[]).map((m) => (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() =>
+              setTheme((m) => (m === "system" ? "light" : m === "light" ? "dark" : "system"))
+            }
+            title={`切换主题（当前：${theme === "system" ? "跟随系统" : theme === "light" ? "浅色" : "深色"}）`}
+            aria-label="切换外观主题"
+          >
+            {theme === "system" ? <SunMoon size={15} /> : theme === "light" ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+
+          <div className="more-menu-wrap">
             <button
-              key={m}
               type="button"
-              className={theme === m ? "active" : ""}
-              onClick={() => setTheme(m)}
+              className={`icon-btn ${showMoreMenu ? "active" : ""}`}
+              onClick={() => setShowMoreMenu((v) => !v)}
+              title="更多工具（参数扫描 / 导入网表 / JSON / 显示设置）"
+              aria-label="更多工具"
             >
-              {m === "system" ? "System" : m === "light" ? "Light" : "Dark"}
+              <MoreHorizontal size={15} />
             </button>
-          ))}
+            {showMoreMenu && (
+              <div className="more-menu" onMouseLeave={() => setShowMoreMenu(false)}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowSweep(true);
+                  }}
+                >
+                  <SlidersHorizontal size={13} /> 参数扫描
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowImport(true);
+                  }}
+                >
+                  <Download size={13} /> 导入 SPICE / 器件
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowJson(true);
+                  }}
+                >
+                  <Braces size={13} /> 编辑 CircuitIR JSON
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowSettings(true);
+                  }}
+                >
+                  <Settings2 size={13} /> 显示设置
+                </button>
+                {lastLatencyMs !== null && (
+                  <div className="more-menu-foot muted numeric">
+                    上次求解 {lastLatencyMs.toFixed(1)} ms
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -414,16 +1032,31 @@ export default function App() {
           className="stage-area"
           style={{ paddingBottom: dockOpen ? dockH : 38 }}
         >
+          {viewSettings.showPalette && (
+            <ComponentPalette
+              selectedId={selectedId}
+              onAddElement={handleAddElement}
+              onGroundSelected={handleGroundSelected}
+            />
+          )}
+
           <div className="canvas-region">
             <SchematicCanvas
               circuit={circuit}
               overrides={overrides}
               selectedId={selectedId}
+              lastAddedId={lastAddedId}
               toolMode={tool}
-              activeChannels={activeChannels}
+              probeSubMode={probeSubMode}
+              probedExprs={probedExprs}
               metrics={pop?.metrics}
+              viewSettings={viewSettings}
+              acVisual={effectiveAcVisual}
               onSelectElement={setSelectedId}
-              onToggleProbeChannel={toggleProbeChannel}
+              onProbeTrigger={handleProbeTrigger}
+              onConnectPins={handleConnectPins}
+              onDisconnectEdge={handleDisconnectEdge}
+              onRenameNetLabel={handleRenameNetLabel}
             />
             {err && (
               <div className="toast-err" role="alert">
@@ -440,21 +1073,32 @@ export default function App() {
             )}
           </div>
 
-          <InspectorPanel
-            circuit={circuit}
-            overrides={overrides}
-            selectedId={selectedId}
-            diagnostics={diagnostics}
-            liveWs={liveWs}
-            wsStatus={wsStatus}
-            onOverrideChange={handleOverrideChange}
-            onResetOverride={handleResetOverride}
-            onResetAllOverrides={handleResetAllOverrides}
-            onToggleLiveWs={setLiveWs}
-            onUpdateElementField={handleUpdateElementField}
-            onValidate={() => void validateNow()}
-            onSelectElement={setSelectedId}
-          />
+          {rightPane === "inspector" ? (
+            <InspectorPanel
+              circuit={circuit}
+              overrides={overrides}
+              selectedId={selectedId}
+              diagnostics={diagnostics}
+              liveWs={liveWs}
+              wsStatus={wsStatus}
+              onOverrideChange={handleOverrideChange}
+              onResetOverride={handleResetOverride}
+              onResetAllOverrides={handleResetAllOverrides}
+              onToggleLiveWs={setLiveWs}
+              onUpdateElementField={handleUpdateElementField}
+              onUpdateElementPin={handleUpdateElementPin}
+              onRenameElement={handleRenameElement}
+              onDeleteElement={handleDeleteElement}
+              onValidate={() => void validateNow()}
+              onSelectElement={setSelectedId}
+            />
+          ) : (
+            <AgentPanel
+              circuit={circuit}
+              stability={stability}
+              onClose={() => setRightPane("inspector")}
+            />
+          )}
         </div>
 
         <WaveformDock
@@ -465,18 +1109,40 @@ export default function App() {
           pop={pop}
           transient={transient}
           ac={ac}
-          activeChannels={activeChannels}
+          stability={stability}
+          busyStability={busyStability}
+          traces={traces}
+          paneCount={paneCount}
           themeKey={resolvedTheme}
           busyTransient={busyTransient}
+          showMetricsSidebar={viewSettings.showMetricsSidebar}
+          popCycles={viewSettings.popCycles}
+          transientCfg={transientCfg}
           acOpts={acOpts}
+          vsourceIds={vsourceIds}
+          bodeNodeOptions={bodeNodeOptions}
+          hasControlLoop={hasControlLoop}
           onToggleOpen={() => setDockOpen((v) => !v)}
           onResize={setDockH}
-          onTabChange={setDockTab}
+          onTabChange={(t) => {
+            setDockTab(t);
+            if (t === "stability" && !stability && !busyStability) {
+              void runStabilityNow();
+            }
+          }}
+          onRefreshStability={() => void runStabilityNow()}
           onScopeSourceChange={setScopeSource}
-          onToggleChannel={toggleProbeChannel}
-          onRunTransient={() => void runTransientNow()}
+          onToggleTrace={handleToggleTrace}
+          onRemoveTrace={handleRemoveTrace}
+          onCycleTracePane={handleCycleTracePane}
+          onAddMathTrace={handleAddMathTrace}
+          onSplitAllPanes={handleSplitAllPanes}
+          onMergeAllPanes={handleMergeAllPanes}
+          onAddPane={handleAddPane}
+          onTransientCfgChange={setTransientCfg}
+          onRunTransient={(cfg) => void runTransientNow(cfg)}
           onAcOptsChange={setAcOpts}
-          onRunAc={() => void runAcOnly()}
+          onRunAc={(opts) => void runAcOnly(opts)}
         />
       </main>
 
@@ -500,6 +1166,164 @@ export default function App() {
         onClose={() => setShowJson(false)}
         onApply={handleLoadCircuit}
       />
+
+      <ModalDialog
+        open={showNewModal}
+        onClose={() => setShowNewModal(false)}
+        title="新建原理图"
+        subtitle="从空白电路或常见功率拓扑起步，也可随时打开 Agent 用自然语言实时搭建"
+      >
+        <div className="param-list">
+          <label className="field">
+            <span>原理图名称</span>
+            <input
+              type="text"
+              className="input"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="例如 buck-24v-to-12v"
+            />
+          </label>
+          <div className="tpl-grid">
+            {[
+              { id: "blank", title: "空白电路", desc: "最简电源+分压骨架，适合从零搭建" },
+              { id: "buck_ol", title: "Buck 模板 (12V→5V)", desc: "含电感 DCR 与电容 ESR 的同步/异步骨架" },
+              { id: "boost_ol", title: "Boost 模板 (12V→24V)", desc: "升压拓扑，含电感/二极管/输出电容" },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`tpl-card ${newTpl === t.id ? "active" : ""}`}
+                onClick={() => setNewTpl(t.id as "blank" | "buck_ol" | "boost_ol")}
+              >
+                <strong>{t.title}</strong>
+                <span className="muted">{t.desc}</span>
+              </button>
+            ))}
+          </div>
+          <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
+            <button type="button" className="btn" onClick={() => setShowNewModal(false)}>
+              取消
+            </button>
+            <button type="button" className="btn primary" onClick={handleCreateNewSchematic}>
+              创建并打开
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      <ModalDialog
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
+        title="原理图与波形显示设置"
+        subtitle="自由开关各类覆盖框、缩略图与指标栏，保持画面简洁透明"
+      >
+        <div className="settings-list">
+          <div className="setting-row">
+            <div>
+              <strong>POP 稳态显示周期数</strong>
+              <div className="muted">设置 POP 示波器平铺展示的稳态开关周期数（默认 5 个，范围 1–20）</div>
+            </div>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              step={1}
+              className="input-sm numeric"
+              style={{ width: 68 }}
+              aria-label="POP 稳态显示周期数"
+              value={viewSettings.popCycles}
+              onChange={(e) => {
+                const v = Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 1)));
+                try {
+                  localStorage.setItem("velopwl.popCycles", String(v));
+                } catch {
+                  // ignore
+                }
+                setViewSettings((s) => ({ ...s, popCycles: v }));
+              }}
+            />
+          </div>
+          <label className="setting-row">
+            <div>
+              <strong>纯电路符号模式（推荐 · 无黑盒卡片）</strong>
+              <div className="muted">关闭厚重矩形外框，直接在画布上渲染矢量电路符号</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={viewSettings.cleanSchematic}
+              onChange={(e) =>
+                setViewSettings((s) => ({ ...s, cleanSchematic: e.target.checked }))
+              }
+            />
+          </label>
+          <label className="setting-row">
+            <div>
+              <strong>显示缩略图 MiniMap</strong>
+              <div className="muted">默认关闭，避免在角落出现遮挡元件的暗色小方块</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={viewSettings.showMinimap}
+              onChange={(e) =>
+                setViewSettings((s) => ({ ...s, showMinimap: e.target.checked }))
+              }
+            />
+          </label>
+          <label className="setting-row">
+            <div>
+              <strong>显示原理图 ~AC 激励点与 BODE 探针标注</strong>
+              <div className="muted">直接在电路图上标出小信号 AC 注入位置与 Bode 观测节点</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={viewSettings.showAcMarkers}
+              onChange={(e) =>
+                setViewSettings((s) => ({ ...s, showAcMarkers: e.target.checked }))
+              }
+            />
+          </label>
+          <label className="setting-row">
+            <div>
+              <strong>显示元件探针读数气泡</strong>
+              <div className="muted">在电感/输出电容上方显示 Vout / IL 实时摘要标签</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={viewSettings.showProbeBadges}
+              onChange={(e) =>
+                setViewSettings((s) => ({ ...s, showProbeBadges: e.target.checked }))
+              }
+            />
+          </label>
+          <label className="setting-row">
+            <div>
+              <strong>显示画布功率/控制图例</strong>
+              <div className="muted">在画布右上角显示颜色图例与重置布局按钮</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={viewSettings.showLegend}
+              onChange={(e) =>
+                setViewSettings((s) => ({ ...s, showLegend: e.target.checked }))
+              }
+            />
+          </label>
+          <label className="setting-row">
+            <div>
+              <strong>显示波形/波特图右侧指标侧栏</strong>
+              <div className="muted">关闭后波形与波特图将铺满整个底部 Dock 宽度</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={viewSettings.showMetricsSidebar}
+              onChange={(e) =>
+                setViewSettings((s) => ({ ...s, showMetricsSidebar: e.target.checked }))
+              }
+            />
+          </label>
+        </div>
+      </ModalDialog>
     </div>
   );
 }

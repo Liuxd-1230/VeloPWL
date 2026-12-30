@@ -85,6 +85,118 @@ pub fn tool_definitions() -> Vec<Value> {
                 }, "required": ["mode"]
             }
         }),
+        json!({
+            "name": "analyze_stability",
+            "description": "Run a comprehensive switching-circuit stability & dynamic health audit: Floquet multipliers, damping ratio, subharmonic/period-doubling risk, per-cycle multi-toggle chattering, AC multi-crossing margins, and RHPZ detection.",
+            "inputSchema": with(json!({}))
+        }),
+        json!({
+            "name": "get_schematic",
+            "description": "Read the current live workbench schematic CircuitIR JSON and topology diagnostics (syncs with running velopwl-server if available).",
+            "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "new_schematic",
+            "description": "Create a new blank, Buck, or Boost schematic on the live canvas and run initial simulation.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "template": {"type": "string", "enum": ["blank", "buck_ol", "boost_ol"], "default": "blank"},
+                    "name": {"type": "string", "description": "Name of the new schematic"}
+                }
+            }
+        }),
+        json!({
+            "name": "set_schematic",
+            "description": "Replace the live workbench canvas with a complete CircuitIR 0.1.0 JSON object and broadcast it live to the UI.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": { "circuit": {"type": "object", "description": "Complete CircuitIR 0.1.0 JSON"} },
+                "required": ["circuit"]
+            }
+        }),
+        json!({
+            "name": "add_element",
+            "description": "Add any power, control, or digital logic gate element (resistor, capacitor with esr/esl, inductor with dcr, diode, pwl_switch, vsource, isource, vcvs, vccs, comparator, sawtooth, summer, gain, integrator, limiter, and, or, nand, nor, xor, not, sr_latch) directly onto the live schematic.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "element": {"type": "object", "description": "CircuitIR Element JSON object including id, kind, pins, and parameters"}
+                },
+                "required": ["element"]
+            }
+        }),
+        json!({
+            "name": "update_element",
+            "description": "Patch any existing element's parameters, pins, ID/label (new_id), ESR/ESL/DCR, weights, waveform, or control mode on the live schematic.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Existing element ID"},
+                    "patch": {"type": "object", "description": "Partial JSON fields to update (use new_id to rename)"}
+                },
+                "required": ["id", "patch"]
+            }
+        }),
+        json!({
+            "name": "remove_element",
+            "description": "Remove an element by ID from the live schematic and prune unused nets.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": { "id": {"type": "string"} },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "connect_pins",
+            "description": "Connect two element pins onto a shared electrical net or control signal (or tie a single pin to gnd / a named net).",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "src_id": {"type": "string"},
+                    "src_pin": {"type": "string", "description": "Pin name e.g. p, n, anode, cathode, out, in, inp, inn, set, reset, ins:0, control.signal"},
+                    "dst_id": {"type": "string"},
+                    "dst_pin": {"type": "string"},
+                    "net": {"type": "string", "description": "Optional explicit net/signal name (e.g. gnd, vout, sw)"}
+                },
+                "required": ["src_id", "src_pin"]
+            }
+        }),
+        json!({
+            "name": "add_port",
+            "description": "Add a new input port to a multi-port element (summer with optional weight, and/or/nand/nor/xor logic gates) or add a waveform probe port (element_id='probe', net='v(sw)' or 'i(L1)').",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "Element ID (e.g. SUM1, AND1) or 'probe'"},
+                    "net": {"type": "string", "description": "Signal/net name or probe expression"},
+                    "weight": {"type": "number", "description": "Signed scale weight (for summer)"}
+                },
+                "required": ["element_id", "net"]
+            }
+        }),
+        json!({
+            "name": "set_parameter",
+            "description": "Set or create a named circuit parameter ($Param) on the live schematic and re-run live simulation.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "param": {"type": "string"},
+                    "value": {"type": "number"}
+                },
+                "required": ["param", "value"]
+            }
+        }),
+        json!({
+            "name": "run_simulation",
+            "description": "Run POP, AC Bode, transient, and stability analysis on the live schematic and push live waveforms & stability diagnostics to the workbench UI.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["all", "pop", "ac", "transient", "stability"], "default": "all"}
+                }
+            }
+        }),
     ]
 }
 

@@ -4,6 +4,7 @@
 //! via schemars (see schema::circuit_ir_schema).
 
 pub mod diagnostics;
+pub mod edit;
 pub mod model;
 pub mod params;
 pub mod pwl;

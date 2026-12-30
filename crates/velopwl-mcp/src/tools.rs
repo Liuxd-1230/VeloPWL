@@ -1,27 +1,102 @@
-//! velopwl-mcp core tool executor.  All tools accept a CircuitIR JSON object or a path.
+//! velopwl-mcp core tool executor: simulation + live schematic drawing & editing bridge.
 
 use serde_json::{json, Value};
-use std::time::Instant;
-use velopwl_core::ac::{sweep_control_to_output, AcOptions};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use velopwl_core::ac::{sweep_control_to_output, sweep_loop_gain, sweep_vsource_to_output, AcOptions};
 use velopwl_core::metrics::Metrics;
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::{solve_pop, solve_pop_with, state_labels, PopOptions};
+use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 6] = [
+pub const TOOL_NAMES: [&str; 17] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
     "run_ac_bode",
     "sweep_params",
     "import_model",
+    "analyze_stability",
+    "get_schematic",
+    "new_schematic",
+    "set_schematic",
+    "add_element",
+    "update_element",
+    "remove_element",
+    "connect_pins",
+    "add_port",
+    "set_parameter",
+    "run_simulation",
 ];
+
+static LOCAL_CANVAS: OnceLock<Mutex<Option<CircuitIR>>> = OnceLock::new();
+
+fn local_canvas() -> &'static Mutex<Option<CircuitIR>> {
+    LOCAL_CANVAS.get_or_init(|| Mutex::new(None))
+}
+
+/// If a local `velopwl-server` workbench is running, forward live canvas tools to it so
+/// external MCP clients (Claude/Cursor/Codex/Antigravity) draw and simulate directly on the user's screen!
+fn try_forward_to_live_server(name: &str, args: &Value) -> Option<Result<Value, String>> {
+    let url = std::env::var("VELOPWL_SERVER_URL").unwrap_or_else(|_| "127.0.0.1:3001".to_string());
+    let host_port = url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("127.0.0.1:3001");
+    let addr: SocketAddr = host_port.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let body = serde_json::to_string(&json!({ "name": name, "arguments": args })).ok()?;
+    let req = format!(
+        "POST /api/canvas/tool HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next().unwrap_or("");
+    let ok_status = status_line.contains(" 200 ");
+    let parsed: Value = serde_json::from_str(resp_body.trim()).unwrap_or_else(|_| json!({"raw": resp_body}));
+    if ok_status {
+        Some(Ok(parsed))
+    } else {
+        let err_msg = parsed
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("live server returned error")
+            .to_string();
+        Some(Err(err_msg))
+    }
+}
 
 pub fn metrics_json(m: &Metrics) -> Value {
     json!({
-        "mode": m.mode, "vout_avg": m.vout_avg, "vout_ripple_pp": m.vout_ripple_pp,
-        "il_peak": m.il_peak, "il_valley": m.il_valley
+        "mode": m.mode,
+        "vout_avg": m.vout_avg,
+        "vout_ripple_pp": m.vout_ripple_pp,
+        "vout_min": m.vout_min,
+        "vout_max": m.vout_max,
+        "il_peak": m.il_peak,
+        "il_valley": m.il_valley,
+        "il_rms": m.il_rms,
+        "p_in_w": m.p_in_w,
+        "p_out_w": m.p_out_w,
+        "p_loss_w": m.p_loss_w,
+        "efficiency_pct": m.efficiency_pct,
+        "loss_breakdown": {
+            "switch_cond_w": m.loss_breakdown.switch_cond_w,
+            "diode_cond_w": m.loss_breakdown.diode_cond_w,
+            "resistor_other_w": m.loss_breakdown.resistor_other_w
+        }
     })
 }
 
@@ -49,7 +124,12 @@ pub fn get_circuit(args: &Value) -> Result<CircuitIR, String> {
     Err("missing required argument: circuit or path".into())
 }
 
-fn waveform_from_samples(samples: &[velopwl_core::metrics::Sample], max_points: usize) -> Value {
+fn waveform_from_samples(
+    samples: &[velopwl_core::metrics::Sample],
+    probe_names: &[String],
+    probe_series: &[Vec<f64>],
+    max_points: usize,
+) -> Value {
     let n = samples.len();
     let mut idx: Vec<usize> = Vec::new();
     if max_points >= n || n == 0 {
@@ -68,7 +148,24 @@ fn waveform_from_samples(samples: &[velopwl_core::metrics::Sample], max_points: 
     let vout: Vec<f64> = idx.iter().map(|&i| samples[i].vout).collect();
     let il: Vec<f64> = idx.iter().map(|&i| samples[i].il).collect();
     let iin: Vec<f64> = idx.iter().map(|&i| samples[i].iin).collect();
-    json!({"t": t, "vout": vout, "il": il, "iin": iin, "n_points": idx.len(), "source_points": n})
+    let mut probes_obj = serde_json::Map::new();
+    for (pi, name) in probe_names.iter().enumerate() {
+        if let Some(series) = probe_series.get(pi) {
+            if series.len() == n {
+                let vals: Vec<f64> = idx.iter().map(|&i| series[i]).collect();
+                probes_obj.insert(name.clone(), json!(vals));
+            }
+        }
+    }
+    json!({
+        "t": t,
+        "vout": vout,
+        "il": il,
+        "iin": iin,
+        "probes": Value::Object(probes_obj),
+        "n_points": idx.len(),
+        "source_points": n
+    })
 }
 
 fn summary_of(ir: &CircuitIR) -> Value {
@@ -104,7 +201,7 @@ pub fn run_transient_tool(args: &Value) -> Result<Value, String> {
         "diagnostics": diag_json(&r.diagnostics)
     });
     if maxpts > 0 {
-        out["waveform"] = waveform_from_samples(&r.samples, maxpts);
+        out["waveform"] = waveform_from_samples(&r.samples, &r.probe_names, &r.probe_series, maxpts);
     }
     Ok(out)
 }
@@ -120,10 +217,12 @@ pub fn run_pop_tool(args: &Value) -> Result<Value, String> {
         opt.max_iter = v as u32;
     }
     let p = solve_pop_with(&net, &opt);
+    let stab = analyze_stability(&net, &p, None);
     let mut out = json!({
         "converged": p.converged, "iterations": p.iterations, "residual_norm": p.residual_norm,
         "elapsed_ms": p.elapsed_ms, "steady_state_vec": p.steady_state_vec,
         "state_labels": state_labels(&net), "metrics": metrics_json(&p.metrics),
+        "stability": serde_json::to_value(&stab).unwrap_or(Value::Null),
         "diagnostics": diag_json(&p.diagnostics)
     });
     if args
@@ -131,7 +230,12 @@ pub fn run_pop_tool(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        out["one_cycle_waveform"] = waveform_from_samples(&p.one_cycle_samples, usize::MAX);
+        out["one_cycle_waveform"] = waveform_from_samples(
+            &p.one_cycle_samples,
+            &p.one_cycle_probe_names,
+            &p.one_cycle_probe_series,
+            usize::MAX,
+        );
     }
     Ok(out)
 }
@@ -139,7 +243,18 @@ pub fn run_pop_tool(args: &Value) -> Result<Value, String> {
 pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
     let ir = get_circuit(args)?;
     let net = Netlist::from_ir(&ir).map_err(|e| format!("compile error: {e}"))?;
-    let pop = solve_pop(&net);
+    let mut pop = solve_pop(&net);
+    if !pop.converged {
+        let relaxed = PopOptions {
+            tol: 5.0e-3,
+            rel_tol: 1.0e-3,
+            ..PopOptions::default()
+        };
+        let q = solve_pop_with(&net, &relaxed);
+        if q.converged {
+            pop = q;
+        }
+    }
     let mut opt = AcOptions::default();
     if let Some(v) = args.get("f_start").and_then(|v| v.as_f64()) {
         opt.f_start = v;
@@ -150,7 +265,33 @@ pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
     if let Some(v) = args.get("points_per_decade").and_then(|v| v.as_u64()) {
         opt.points_per_decade = v as u32;
     }
-    let ac = sweep_control_to_output(&net, &pop, &opt);
+    let has_ctrl = ir.elements.iter().any(|e| {
+        matches!(
+            e,
+            velopwl_ir::Element::Comparator { .. } | velopwl_ir::Element::Sawtooth { .. }
+        )
+    });
+    let req_mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
+    let chosen = if req_mode == "auto" {
+        if has_ctrl { "gvr" } else { "gvd" }
+    } else {
+        req_mode
+    };
+    let ref_id = ir
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "VREF".to_string());
+    let ac = match chosen {
+        "gvr" => sweep_vsource_to_output(&net, &pop, &ref_id, &opt),
+        "loop_gain" => sweep_loop_gain(&net, &pop, &ref_id, &opt),
+        _ => sweep_control_to_output(&net, &pop, &opt),
+    };
     let include = args
         .get("include_points")
         .and_then(|v| v.as_bool())
@@ -161,12 +302,16 @@ pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
             a.extend(b);
         }
     }
+    let stab = analyze_stability(&net, &pop, Some((chosen, &ac)));
     let mut out = json!({
+        "mode": chosen,
         "converged": pop.converged && ac.converged, "pop_iterations": pop.iterations,
         "pop_elapsed_ms": pop.elapsed_ms, "dc_gain_db": ac.dc_gain_db,
         "resonant_peak_hz": ac.resonant_peak_hz, "max_mag_db": ac.max_mag_db,
         "fc_hz": ac.fc_hz, "phase_margin_deg": ac.phase_margin_deg,
-        "gain_margin_db": ac.gain_margin_db, "diagnostics": diags
+        "gain_margin_db": ac.gain_margin_db,
+        "stability": serde_json::to_value(&stab).unwrap_or(Value::Null),
+        "diagnostics": diags
     });
     if include {
         let pts: Vec<Value> = ac
@@ -280,6 +425,181 @@ pub fn import_model_tool(args: &Value) -> Result<Value, String> {
     }
 }
 
+pub fn analyze_stability_tool(args: &Value) -> Result<Value, String> {
+    let ir = get_circuit(args)?;
+    let diags = velopwl_ir::validate(&ir);
+    if !diags.is_empty() {
+        return Ok(json!({
+            "valid": false,
+            "diagnostics": diag_json(&diags),
+            "stability": Value::Null
+        }));
+    }
+    let net = Netlist::from_ir(&ir).map_err(|e| format!("compile error: {e}"))?;
+    let mut pop = solve_pop(&net);
+    if !pop.converged {
+        let relaxed = PopOptions {
+            tol: 5.0e-3,
+            rel_tol: 1.0e-3,
+            ..PopOptions::default()
+        };
+        let q = solve_pop_with(&net, &relaxed);
+        if q.converged {
+            pop = q;
+        }
+    }
+    let has_ctrl = ir.elements.iter().any(|e| {
+        matches!(
+            e,
+            velopwl_ir::Element::Comparator { .. } | velopwl_ir::Element::Sawtooth { .. }
+        )
+    });
+    let ref_id = ir
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "VREF".to_string());
+    let opt = AcOptions::default();
+    let (mode, ac) = if has_ctrl {
+        ("loop_gain", sweep_loop_gain(&net, &pop, &ref_id, &opt))
+    } else {
+        ("gvd", sweep_control_to_output(&net, &pop, &opt))
+    };
+    let report = analyze_stability(&net, &pop, Some((mode, &ac)));
+    Ok(json!({
+        "valid": true,
+        "metrics": metrics_json(&pop.metrics),
+        "stability": serde_json::to_value(&report).unwrap_or(Value::Null),
+        "diagnostics": diag_json(&pop.diagnostics)
+    }))
+}
+
+fn ensure_local_canvas() -> CircuitIR {
+    let mut g = local_canvas().lock().unwrap();
+    if let Some(ref c) = *g {
+        return c.clone();
+    }
+    let c = velopwl_ir::edit::new_schematic("blank", "mcp-schematic");
+    *g = Some(c.clone());
+    c
+}
+
+fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "get_schematic" => {
+            let ir = ensure_local_canvas();
+            let diags = velopwl_ir::validate(&ir);
+            Ok(json!({
+                "valid": diags.is_empty(),
+                "diagnostics": diag_json(&diags),
+                "circuit": serde_json::to_value(&ir).unwrap_or(Value::Null)
+            }))
+        }
+        "new_schematic" => {
+            let tpl = args.get("template").and_then(|x| x.as_str()).unwrap_or("blank");
+            let title = args.get("name").and_then(|x| x.as_str()).unwrap_or("mcp-schematic");
+            let ir = velopwl_ir::edit::new_schematic(tpl, title);
+            *local_canvas().lock().unwrap() = Some(ir.clone());
+            Ok(json!({"ok": true, "name": title, "elements": ir.elements.len(), "nodes": ir.nodes}))
+        }
+        "set_schematic" => {
+            let ir: CircuitIR = serde_json::from_value(args.get("circuit").unwrap_or(args).clone())
+                .map_err(|e| format!("invalid circuit: {e}"))?;
+            let diags = velopwl_ir::validate(&ir);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+        }
+        "add_element" => {
+            let mut ir = ensure_local_canvas();
+            let el = args.get("element").cloned().unwrap_or_else(|| args.clone());
+            let id = velopwl_ir::edit::add_element(&mut ir, el)?;
+            let diags = velopwl_ir::validate(&ir);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "id": id, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+        }
+        "update_element" => {
+            let mut ir = ensure_local_canvas();
+            let id = args.get("id").and_then(|x| x.as_str()).ok_or("missing argument: id")?;
+            let patch = args.get("patch").unwrap_or(args);
+            let new_id = velopwl_ir::edit::update_element(&mut ir, id, patch)?;
+            let diags = velopwl_ir::validate(&ir);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "id": new_id, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+        }
+        "remove_element" => {
+            let mut ir = ensure_local_canvas();
+            let id = args.get("id").and_then(|x| x.as_str()).ok_or("missing argument: id")?;
+            velopwl_ir::edit::remove_element(&mut ir, id)?;
+            let diags = velopwl_ir::validate(&ir);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "removed": id, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+        }
+        "connect_pins" => {
+            let mut ir = ensure_local_canvas();
+            let src_id = args
+                .get("src_id")
+                .or_else(|| args.get("element_id"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: src_id")?;
+            let src_pin = args
+                .get("src_pin")
+                .or_else(|| args.get("pin"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: src_pin")?;
+            let dst_id = args.get("dst_id").and_then(|x| x.as_str());
+            let dst_pin = args.get("dst_pin").and_then(|x| x.as_str());
+            let net_name = args.get("net").or_else(|| args.get("net_name")).and_then(|x| x.as_str());
+            let net = velopwl_ir::edit::connect_pins(&mut ir, src_id, src_pin, dst_id, dst_pin, net_name)?;
+            let diags = velopwl_ir::validate(&ir);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "net": net, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+        }
+        "add_port" => {
+            let mut ir = ensure_local_canvas();
+            let el_id = args
+                .get("element_id")
+                .or_else(|| args.get("id"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: element_id")?;
+            let net = args
+                .get("net")
+                .or_else(|| args.get("signal"))
+                .or_else(|| args.get("probe"))
+                .and_then(|x| x.as_str())
+                .ok_or("missing argument: net")?;
+            let weight = args.get("weight").and_then(|x| x.as_f64());
+            let detail = velopwl_ir::edit::add_port(&mut ir, el_id, net, weight)?;
+            let diags = velopwl_ir::validate(&ir);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "detail": detail, "valid": diags.is_empty(), "diagnostics": diag_json(&diags)}))
+        }
+        "set_parameter" => {
+            let mut ir = ensure_local_canvas();
+            let param = args.get("param").or_else(|| args.get("name")).and_then(|x| x.as_str()).ok_or("missing argument: param")?;
+            let val = args.get("value").and_then(|x| x.as_f64()).ok_or("missing numeric argument: value")?;
+            velopwl_ir::edit::set_parameter(&mut ir, param, val)?;
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "param": param, "value": val}))
+        }
+        "run_simulation" => {
+            let ir = ensure_local_canvas();
+            let cir_val = serde_json::to_value(&ir).map_err(|e| e.to_string())?;
+            let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("all");
+            if mode == "transient" {
+                run_transient_tool(&json!({"circuit": cir_val}))
+            } else {
+                analyze_stability_tool(&json!({"circuit": cir_val}))
+            }
+        }
+        _ => Err(format!("unknown canvas tool: {name}")),
+    }
+}
+
 pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "validate_circuit" => validate_circuit(args),
@@ -288,6 +608,23 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "run_ac_bode" => run_ac_bode_tool(args),
         "sweep_params" => sweep_params_tool(args),
         "import_model" => import_model_tool(args),
+        "analyze_stability" => analyze_stability_tool(args),
+        "get_schematic"
+        | "new_schematic"
+        | "set_schematic"
+        | "add_element"
+        | "update_element"
+        | "remove_element"
+        | "connect_pins"
+        | "add_port"
+        | "set_parameter"
+        | "run_simulation" => {
+            if let Some(res) = try_forward_to_live_server(name, args) {
+                res
+            } else {
+                execute_canvas_tool_local(name, args)
+            }
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }
