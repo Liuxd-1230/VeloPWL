@@ -448,6 +448,50 @@ V1 vin 0 DC 1
         .any(|e| matches!(e, Element::SrLatch { out_bar: None, .. })));
 }
 
+#[test]
+fn srlatch_out_bar_with_equals_roundtrips() {
+    let ir = base_ir(
+        "sr-outbar-eq",
+        vec![
+            Element::Vsource {
+                id: "V1".into(),
+                p: "vin".into(),
+                n: "0".into(),
+                waveform: Waveform::Dc {
+                    value: NumExpr::Number(1.0),
+                },
+            },
+            Element::SrLatch {
+                id: "SR1".into(),
+                out: "q".into(),
+                out_bar: Some("q=b".into()),
+                set: "s".into(),
+                reset: "r".into(),
+                vth: 0.5,
+                voh: 1.0,
+                vol: 0.0,
+                init_high: false,
+            },
+        ],
+    );
+    let exported = export_spice_netlist(&ir);
+    assert!(
+        exported.content.contains("out_bar=\"q=b\""),
+        "quoted out_bar missing:\n{}",
+        exported.content
+    );
+    let re = import_spice(&exported.content);
+    assert!(re.ok, "{:?}\n{}", re.diagnostics, exported.content);
+    assert!(re.elements.iter().any(|e| matches!(
+        e,
+        Element::SrLatch {
+            id,
+            out_bar: Some(qb),
+            ..
+        } if id == "SR1" && qb == "q=b"
+    )));
+}
+
 fn compensator_ir(comp_type: &str, z2: Option<f64>, p2: Option<f64>) -> CircuitIR {
     let mut ir = base_ir(
         &format!("{comp_type}-comp"),

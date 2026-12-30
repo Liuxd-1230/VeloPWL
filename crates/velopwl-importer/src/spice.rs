@@ -657,9 +657,7 @@ fn parse_kv_fields(rest: &str) -> BTreeMap<String, String> {
             i += 1;
         }
         let mut val = String::new();
-        if i >= chars.len() || next_token_is_kv_pair(&chars, i) {
-            // `key=` at EOL, or `key=` followed by another `next_key=...`, is empty.
-        } else if chars[i] == '"' {
+        if i < chars.len() && chars[i] == '"' {
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 val.push(chars[i]);
@@ -668,6 +666,8 @@ fn parse_kv_fields(rest: &str) -> BTreeMap<String, String> {
             if i < chars.len() {
                 i += 1;
             }
+        } else if i >= chars.len() || next_token_is_kv_pair(&chars, i) {
+            // `key=` at EOL, or `key=` followed by another `next_key=...`, is empty.
         } else {
             while i < chars.len() && !chars[i].is_whitespace() {
                 val.push(chars[i]);
