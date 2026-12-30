@@ -13,7 +13,7 @@ use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 23] = [
+pub const TOOL_NAMES: [&str; 25] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
@@ -37,6 +37,8 @@ pub const TOOL_NAMES: [&str; 23] = [
     "add_port",
     "set_parameter",
     "run_simulation",
+    "transform_element",
+    "manage_subcircuit",
 ];
 
 static LOCAL_CANVAS: OnceLock<Mutex<Option<CircuitIR>>> = OnceLock::new();
@@ -603,6 +605,40 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
                 analyze_stability_tool(&json!({"circuit": cir_val}))
             }
         }
+        "transform_element" => {
+            let mut ir = ensure_local_canvas();
+            let id = args.get("id").and_then(|x| x.as_str()).ok_or("missing argument: id")?;
+            let x = args.get("x").and_then(|v| v.as_f64());
+            let y = args.get("y").and_then(|v| v.as_f64());
+            let rot = args.get("rot").or_else(|| args.get("rotation")).and_then(|v| v.as_i64()).map(|v| v as i32);
+            let flip_x = args.get("flip_x").or_else(|| args.get("flipX")).and_then(|v| v.as_bool());
+            let flip_y = args.get("flip_y").or_else(|| args.get("flipY")).and_then(|v| v.as_bool());
+            let layout = velopwl_ir::edit::transform_element(&mut ir, id, x, y, rot, flip_x, flip_y)?;
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "id": id, "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)}))
+        }
+        "manage_subcircuit" => {
+            let mut ir = ensure_local_canvas();
+            let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("group");
+            let gid = args.get("group_id").or_else(|| args.get("id")).and_then(|x| x.as_str());
+            let gname = args.get("name").and_then(|x| x.as_str());
+            let members: Option<Vec<String>> = args
+                .get("members")
+                .and_then(|x| x.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+            let collapsed = args.get("collapsed").and_then(|x| x.as_bool());
+            let detail = velopwl_ir::edit::manage_subcircuit(
+                &mut ir,
+                action,
+                gid,
+                gname,
+                members.as_deref(),
+                collapsed,
+            )?;
+            let groups_val = serde_json::to_value(&ir.groups).unwrap_or(Value::Null);
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(json!({"ok": true, "detail": detail, "groups": groups_val}))
+        }
         _ => Err(format!("unknown canvas tool: {name}")),
     }
 }
@@ -813,7 +849,9 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         | "connect_pins"
         | "add_port"
         | "set_parameter"
-        | "run_simulation" => {
+        | "run_simulation"
+        | "transform_element"
+        | "manage_subcircuit" => {
             if let Some(res) = try_forward_to_live_server(name, args) {
                 res
             } else {

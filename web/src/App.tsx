@@ -38,12 +38,27 @@ import {
   createElementInCircuit,
   createTemplateSchematic,
   deleteElementFromCircuit,
+  deleteElementsFromCircuit,
   disconnectEdgeInCircuit,
+  duplicateElementsInCircuit,
+  flipElementsInCircuit,
   groundElementPin,
+  groupElementsIntoSubcircuit,
   renameElementId,
   renameNetLabel,
+  rotateElementsInCircuit,
+  toggleSubcircuitCollapse,
+  ungroupSubcircuit,
   updateElementPin,
+  updateWireOffsetInCircuit,
 } from "./lib/circuitEdit";
+import {
+  buildMacroFromGroup,
+  deleteSubcircuitMacro,
+  listSubcircuitLibrary,
+  saveSubcircuitMacro,
+  type SavedSubcircuitMacro,
+} from "./lib/subcircuits";
 import type { CompDesignState } from "./lib/compensator";
 import { extractProbeRefs } from "./lib/mathExpr";
 import { SimWsClient, type WsStatus } from "./lib/ws";
@@ -54,6 +69,7 @@ import type {
   CircuitElement,
   CircuitIR,
   Diagnostic,
+  ElementLayout,
   ExampleEntry,
   PopResponse,
   ProbeSubMode,
@@ -209,6 +225,9 @@ export default function App() {
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [compDesignerOpen, setCompDesignerOpen] = useState(false);
   const [savedProjects, setSavedProjects] = useState<SavedProject[]>(() => listLocalProjects());
+  const [savedMacros, setSavedMacros] = useState<SavedSubcircuitMacro[]>(() =>
+    listSubcircuitLibrary()
+  );
   const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
   const [newName, setNewName] = useState("my-converter");
   const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
@@ -491,11 +510,8 @@ export default function App() {
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "v" || ev.key === "V") setTool("select");
       if (ev.key === "p" || ev.key === "P") setTool("probe");
-      if (ev.key === "r" || ev.key === "R") run();
+      if ((ev.key === "r" || ev.key === "R") && !selectedId) run();
       if (ev.key === "Escape") setSelectedId(null);
-      if ((ev.key === "Delete" || ev.key === "Backspace") && selectedId) {
-        handleDeleteElement(selectedId);
-      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -610,6 +626,129 @@ export default function App() {
     },
     [circuit, commitCircuitEdit]
   );
+
+  // M11 CAD Free-Drawing & Hierarchical Subcircuit Handlers
+  const handleCommitPositions = useCallback(
+    (positions: Record<string, { x: number; y: number }>) => {
+      if (!circuit) return;
+      const layout = { ...(circuit.layout ?? {}) };
+      for (const [id, p] of Object.entries(positions)) {
+        layout[id] = { ...(layout[id] ?? {}), x: p.x, y: p.y };
+      }
+      setCircuit({ ...circuit, layout });
+    },
+    [circuit]
+  );
+
+  const handleResetLayout = useCallback(() => {
+    if (!circuit) return;
+    commitCircuitEdit({ ...circuit, layout: {}, wireOffsets: {} });
+  }, [circuit, commitCircuitEdit]);
+
+  const handleRotateElements = useCallback(
+    (ids: string[], deltaDeg = 90) => {
+      if (!circuit) return;
+      commitCircuitEdit(rotateElementsInCircuit(circuit, ids, deltaDeg));
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleFlipElements = useCallback(
+    (ids: string[], axis: "x" | "y") => {
+      if (!circuit) return;
+      commitCircuitEdit(flipElementsInCircuit(circuit, ids, axis));
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleDeleteElements = useCallback(
+    (ids: string[]) => {
+      if (!circuit) return;
+      commitCircuitEdit(deleteElementsFromCircuit(circuit, ids));
+      if (selectedId && ids.includes(selectedId)) setSelectedId(null);
+    },
+    [circuit, selectedId, commitCircuitEdit]
+  );
+
+  const handleDuplicateElements = useCallback(
+    (elements: CircuitElement[], layout: Record<string, ElementLayout>): string[] => {
+      if (!circuit) return [];
+      const res = duplicateElementsInCircuit(circuit, elements, layout, { x: 48, y: 48 });
+      commitCircuitEdit(res.circuit);
+      return res.newIds;
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleWireOffsetChange = useCallback(
+    (edgeId: string, nextOffset: number) => {
+      setCircuit((prev) => (prev ? updateWireOffsetInCircuit(prev, edgeId, nextOffset) : prev));
+    },
+    []
+  );
+
+  const handleGroupSubcircuit = useCallback(
+    (memberIds: string[], name?: string) => {
+      if (!circuit) return;
+      const res = groupElementsIntoSubcircuit(circuit, memberIds, name);
+      if (res) {
+        commitCircuitEdit(res.circuit);
+        setSelectedId(null);
+      }
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleToggleSubcircuit = useCallback(
+    (groupId: string) => {
+      if (!circuit) return;
+      commitCircuitEdit(toggleSubcircuitCollapse(circuit, groupId));
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleUngroupSubcircuit = useCallback(
+    (groupId: string) => {
+      if (!circuit) return;
+      commitCircuitEdit(ungroupSubcircuit(circuit, groupId));
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleSaveSubcircuitMacro = useCallback(
+    (groupId: string) => {
+      if (!circuit) return;
+      const grp = (circuit.groups ?? []).find((g) => g.id === groupId);
+      if (!grp) return;
+      const macro = buildMacroFromGroup(circuit, grp.name, grp.members);
+      setSavedMacros(saveSubcircuitMacro(macro));
+      setViewSettings((s) => ({ ...s, showPalette: true }));
+    },
+    [circuit]
+  );
+
+  const handleInstantiateMacro = useCallback(
+    (macro: SavedSubcircuitMacro) => {
+      if (!circuit) return;
+      const mergedParams = { ...(circuit.parameters ?? {}) };
+      for (const [k, v] of Object.entries(macro.parameters ?? {})) {
+        if (!(k in mergedParams)) mergedParams[k] = v;
+      }
+      const dup = duplicateElementsInCircuit(
+        { ...circuit, parameters: mergedParams },
+        macro.elements,
+        macro.layout,
+        { x: 64, y: 64 }
+      );
+      const grouped = groupElementsIntoSubcircuit(dup.circuit, dup.newIds, macro.name);
+      commitCircuitEdit(grouped ? grouped.circuit : dup.circuit);
+    },
+    [circuit, commitCircuitEdit]
+  );
+
+  const handleDeleteMacro = useCallback((id: string) => {
+    setSavedMacros(deleteSubcircuitMacro(id));
+  }, []);
 
   const handleCreateNewSchematic = () => {
     const cir = createTemplateSchematic(newTpl, newName.trim() || "new-schematic");
@@ -1209,8 +1348,11 @@ export default function App() {
           {viewSettings.showPalette && (
             <ComponentPalette
               selectedId={selectedId}
+              macros={savedMacros}
               onAddElement={handleAddElement}
               onGroundSelected={handleGroundSelected}
+              onInstantiateMacro={handleInstantiateMacro}
+              onDeleteMacro={handleDeleteMacro}
             />
           )}
 
@@ -1231,6 +1373,17 @@ export default function App() {
               onConnectPins={handleConnectPins}
               onDisconnectEdge={handleDisconnectEdge}
               onRenameNetLabel={handleRenameNetLabel}
+              onCommitPositions={handleCommitPositions}
+              onResetLayout={handleResetLayout}
+              onRotateElements={handleRotateElements}
+              onFlipElements={handleFlipElements}
+              onDeleteElements={handleDeleteElements}
+              onDuplicateElements={handleDuplicateElements}
+              onWireOffsetChange={handleWireOffsetChange}
+              onGroupSubcircuit={handleGroupSubcircuit}
+              onToggleSubcircuit={handleToggleSubcircuit}
+              onUngroupSubcircuit={handleUngroupSubcircuit}
+              onSaveSubcircuitMacro={handleSaveSubcircuitMacro}
             />
             {err && (
               <div className="toast-err" role="alert">
@@ -1263,6 +1416,8 @@ export default function App() {
               onUpdateElementPin={handleUpdateElementPin}
               onRenameElement={handleRenameElement}
               onDeleteElement={handleDeleteElement}
+              onRotateElement={(id) => handleRotateElements([id], 90)}
+              onFlipElement={(id, axis) => handleFlipElements([id], axis)}
               onValidate={() => void validateNow()}
               onSelectElement={setSelectedId}
               onOpenCompDesigner={() => {

@@ -86,11 +86,50 @@ const LIVE_TOOLS = [
     function: {
       name: "add_element",
       description:
-        "Add any power, control, or digital logic gate element (resistor, capacitor, inductor, transformer, diode, pwl_switch, vsource, isource, vcvs, vccs, compensator, comparator, sawtooth, summer, gain, integrator, limiter, and, or, nand, nor, xor, not, sr_latch, deadtime) directly onto the live canvas.",
+        "Add any power, port/net_label, control, or digital logic gate element (resistor, capacitor, inductor, transformer, diode, pwl_switch, vsource, isource, vcvs, vccs, net_label, compensator, comparator, sawtooth, summer, gain, integrator, limiter, and, or, nand, nor, xor, not, sr_latch, deadtime) directly onto the live canvas.",
       parameters: {
         type: "object",
         properties: { element: { type: "object" } },
         required: ["element"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "transform_element",
+      description:
+        "Set CAD layout geometry on an element (or subcircuit group): x/y canvas coordinates, rot (0/90/180/270 degrees), flipX, flipY.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          x: { type: "number" },
+          y: { type: "number" },
+          rot: { type: "number" },
+          flipX: { type: "boolean" },
+          flipY: { type: "boolean" },
+        },
+        required: ["id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "manage_subcircuit",
+      description:
+        "Package elements into a hierarchical collapsible Subcircuit macro block (action: group, collapse, expand, ungroup).",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["group", "collapse", "expand", "ungroup"] },
+          group_id: { type: "string" },
+          name: { type: "string" },
+          members: { type: "array", items: { type: "string" } },
+          collapsed: { type: "boolean" },
+        },
+        required: ["action"],
       },
     },
   },
@@ -652,7 +691,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           <div className="el-section">
             <div className="row" style={{ marginBottom: 6 }}>
               <span className="section-label" style={{ marginBottom: 0 }}>
-                MCP 实时画布接入（23 个工具）
+                MCP 实时画布接入（25 个工具）
               </span>
               <button type="button" className="btn btn-xs" onClick={handleCopyMcp}>
                 {copiedMcp ? <Check size={11} /> : <Copy size={11} />}
@@ -660,11 +699,11 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               </button>
             </div>
             <p className="muted" style={{ margin: "0 0 6px" }}>
-              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、连线、设计 I/II/III 型补偿、跑负载/线性阶跃、FFT/蒙特卡洛/优化并同步至本页面：
+              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、设计 I/II/III 型补偿、跑负载/线性阶跃、FFT/蒙特卡洛/优化并同步至本页面：
             </p>
             <pre className="json-mini">{MCP_SNIPPET}</pre>
             <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
-              <strong>画布绘图 (10)：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · connect_pins · add_port · set_parameter · run_simulation
+              <strong>画布绘图 (12)：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · transform_element · manage_subcircuit · connect_pins · add_port · set_parameter · run_simulation
               <br />
               <strong>仿真与设计 (13)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · run_step_response · import_model
             </div>

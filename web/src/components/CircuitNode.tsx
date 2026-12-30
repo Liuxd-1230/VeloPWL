@@ -1,6 +1,103 @@
-import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { useEffect, useRef } from "react";
+import { Handle, Position, useUpdateNodeInternals, type NodeProps } from "@xyflow/react";
 import { getDevicePorts } from "../lib/circuitEdit";
-import type { CircuitNodeData, JunctionNodeData } from "../lib/circuitLayout";
+import type { CircuitNodeData, JunctionNodeData, SubcircuitNodeData } from "../lib/circuitLayout";
+
+const SIDE_ORDER: Array<"left" | "top" | "right" | "bottom"> = ["left", "top", "right", "bottom"];
+const SIDE_TO_POS: Record<"left" | "top" | "right" | "bottom", Position> = {
+  left: Position.Left,
+  top: Position.Top,
+  right: Position.Right,
+  bottom: Position.Bottom,
+};
+
+/** Transform a port side under mirror (flipX/flipY) + clockwise rotation (0/90/180/270). */
+export function transformPortSide(
+  side: "left" | "top" | "right" | "bottom",
+  rot = 0,
+  flipX = false,
+  flipY = false
+): "left" | "top" | "right" | "bottom" {
+  let s = side;
+  if (flipX) {
+    if (s === "left") s = "right";
+    else if (s === "right") s = "left";
+  }
+  if (flipY) {
+    if (s === "top") s = "bottom";
+    else if (s === "bottom") s = "top";
+  }
+  const steps = (((Math.round(rot / 90) % 4) + 4) % 4);
+  const idx = SIDE_ORDER.indexOf(s);
+  return SIDE_ORDER[(idx + steps) % 4];
+}
+
+/** Hierarchical collapsed Subcircuit Macro IC block node (double-click to expand). */
+export function SubcircuitNode({ data, selected }: NodeProps) {
+  const d = data as SubcircuitNodeData;
+  const leftPorts = d.ports.filter((p) => p.direction !== "out");
+  const rightPorts = d.ports.filter((p) => p.direction === "out");
+  const balancedLeft = leftPorts.length > 0 ? leftPorts : d.ports.slice(0, Math.ceil(d.ports.length / 2));
+  const balancedRight =
+    rightPorts.length > 0 ? rightPorts : d.ports.slice(Math.ceil(d.ports.length / 2));
+  const rows = Math.max(2, balancedLeft.length, balancedRight.length);
+  const bodyH = Math.max(68, rows * 22 + 26);
+
+  return (
+    <div
+      className={`subckt-node ${selected ? "is-selected" : ""}`}
+      style={{ minHeight: bodyH }}
+      title={`子电路 ${d.name} (${d.memberCount} 个内部元件) · 双击展开`}
+    >
+      {balancedLeft.map((p, idx) => (
+        <Handle
+          key={`L-${p.net}`}
+          type="target"
+          id={`port:${p.net}`}
+          position={Position.Left}
+          className="shandle"
+          style={{ top: 34 + idx * 20 }}
+          title={`端口 ${p.net}`}
+        />
+      ))}
+      {balancedRight.map((p, idx) => (
+        <Handle
+          key={`R-${p.net}`}
+          type="source"
+          id={`port:${p.net}`}
+          position={Position.Right}
+          className="shandle"
+          style={{ top: 34 + idx * 20 }}
+          title={`端口 ${p.net}`}
+        />
+      ))}
+      <div className="subckt-head">
+        <span className="subckt-badge">SUB</span>
+        <strong className="subckt-name">{d.name}</strong>
+        <span className="muted numeric" style={{ fontSize: 10 }}>
+          {d.memberCount}件
+        </span>
+      </div>
+      <div className="subckt-pins">
+        <div className="subckt-col">
+          {balancedLeft.map((p) => (
+            <span key={p.net} className="subckt-pin-tag numeric">
+              {p.net}
+            </span>
+          ))}
+        </div>
+        <div className="subckt-col right">
+          {balancedRight.map((p) => (
+            <span key={p.net} className="subckt-pin-tag numeric">
+              {p.net}
+            </span>
+          ))}
+        </div>
+      </div>
+      <div className="subckt-foot muted">双击展开内部原理图</div>
+    </div>
+  );
+}
 
 /** Crisp electrical T-junction / solder dot positioned on exact bus centerlines. */
 export function JunctionNode({ data }: NodeProps) {
@@ -366,9 +463,63 @@ function handleYFor(idx: number, count: number): number {
   return CENTER_Y - span / 2 + (idx * span) / (count - 1);
 }
 
-export function CircuitNode({ data, selected }: NodeProps) {
+export function CircuitNode({ id, data, selected }: NodeProps) {
   const d = data as CircuitNodeData;
+  const updateNodeInternals = useUpdateNodeInternals();
   const ports = getDevicePorts(d.element, d.groundName);
+  const rot = (((d.rot ?? 0) % 360) + 360) % 360;
+  const flipX = Boolean(d.flipX);
+  const flipY = Boolean(d.flipY);
+  const hasTransform = rot !== 0 || flipX || flipY;
+
+  const prevTransformRef = useRef(`${rot}:${flipX}:${flipY}:${d.isVerticalGnd}:${d.cleanSchematic}`);
+  useEffect(() => {
+    const sig = `${rot}:${flipX}:${flipY}:${d.isVerticalGnd}:${d.cleanSchematic}`;
+    if (prevTransformRef.current !== sig) {
+      prevTransformRef.current = sig;
+      updateNodeInternals(id);
+    }
+  }, [id, rot, flipX, flipY, d.isVerticalGnd, d.cleanSchematic, updateNodeInternals]);
+
+  // ── 0. Net Label / Global Power Port (wireless same-name net connector) ──
+  if (d.element.kind === "net_label") {
+    const role = String(d.element.role || "label");
+    const netName = String(d.element.net || "net");
+    const portSide = transformPortSide(role === "out" ? "left" : "right", rot, flipX, flipY);
+    return (
+      <div
+        className={`netlabel-node role-${role} ${selected ? "is-selected" : ""}`}
+        title={`网络标号 ${netName} (${role}) · 同名标号自动电气联通`}
+      >
+        <Handle
+          type="source"
+          id="pin:net"
+          position={SIDE_TO_POS[portSide]}
+          className="shandle"
+          title={`网络端口 ${netName}`}
+        />
+        {role === "vcc" ? (
+          <div className="netlabel-vcc">
+            <svg width="26" height="16" viewBox="0 0 26 16" fill="none" aria-hidden="true">
+              <path d="M4 5h18M13 5v11" stroke="var(--ch3)" strokeWidth="2.1" strokeLinecap="round" />
+            </svg>
+            <span className="numeric">{netName}</span>
+          </div>
+        ) : role === "gnd" ? (
+          <div className="netlabel-vcc">
+            <svg width="26" height="18" viewBox="0 0 26 18" fill="none" aria-hidden="true">
+              <path d="M13 0v7M4 7h18M7 11h12M10 15h6" stroke="var(--wire)" strokeWidth="1.9" strokeLinecap="round" />
+            </svg>
+            <span className="numeric">{netName}</span>
+          </div>
+        ) : (
+          <div className={`netlabel-flag role-${role}`}>
+            <span className="netlabel-tag numeric">{netName}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   const acBadges = d.showAcMarkers && (d.acInjectLabel || d.bodeProbeLabel) && (
     <div className="ac-marker-stack">
@@ -391,11 +542,25 @@ export function CircuitNode({ data, selected }: NodeProps) {
       d.secondaryInfo.includes("ESL") ||
       d.secondaryInfo.includes("DCR"));
 
-  // ── 1. Vertical Shunt-to-GND Component (exact centerline x=22px, single Top electrical pin, built-in 3-bar GND) ──
+  // ── 1. Vertical Shunt-to-GND Component (supports rotation & mirror with exact matching pin side!) ──
   if (d.isVerticalGnd && d.cleanSchematic) {
     const topPort = ports.find((p) => p.side === "top");
     const leftPort = ports.find((p) => p.side === "left");
     const diodePointsUp = d.element.kind === "diode" && d.element.anode === d.groundName;
+    const effTopSide = transformPortSide("top", rot, flipX, flipY);
+    const effLeftSide = transformPortSide("left", rot, flipX, flipY);
+    const vertTransform = hasTransform
+      ? `rotate(${rot}deg) scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})`
+      : undefined;
+
+    const topHandleStyle =
+      effTopSide === "top"
+        ? { left: 22, top: 0 }
+        : effTopSide === "bottom"
+          ? { left: 22, bottom: 0 }
+          : effTopSide === "right"
+            ? { right: 0, top: "50%" }
+            : { left: 0, top: "50%" };
 
     const cls = [
       "snode-vert",
@@ -412,9 +577,9 @@ export function CircuitNode({ data, selected }: NodeProps) {
           <Handle
             type="target"
             id={`pin:${topPort.id}`}
-            position={Position.Top}
+            position={SIDE_TO_POS[effTopSide]}
             className="shandle"
-            style={{ left: 22, top: 0 }}
+            style={topHandleStyle}
             title={`端口 ${topPort.id} (${topPort.label})`}
           />
         )}
@@ -422,9 +587,9 @@ export function CircuitNode({ data, selected }: NodeProps) {
           <Handle
             type="target"
             id={`pin:${leftPort.id}`}
-            position={Position.Left}
+            position={SIDE_TO_POS[effLeftSide]}
             className="shandle gate-handle"
-            style={{ top: 28 }}
+            style={effLeftSide === "left" || effLeftSide === "right" ? { top: 28 } : { left: 22 }}
             title={`控制端口 ${leftPort.id}`}
           />
         )}
@@ -436,7 +601,21 @@ export function CircuitNode({ data, selected }: NodeProps) {
           </div>
         )}
 
-        <VerticalGndSymbolSvg kind={d.element.kind} diodePointsUp={diodePointsUp} />
+        <div
+          style={
+            vertTransform
+              ? {
+                  transform: vertTransform,
+                  transformOrigin: "22px 37px",
+                  width: 44,
+                  height: 74,
+                  display: "flex",
+                }
+              : undefined
+          }
+        >
+          <VerticalGndSymbolSvg kind={d.element.kind} diodePointsUp={diodePointsUp} />
+        </div>
 
         <div className="snode-vert-meta">
           <div className="snode-vert-id">
@@ -451,49 +630,88 @@ export function CircuitNode({ data, selected }: NodeProps) {
     );
   }
 
-  // ── 2. Horizontal Series / Control / Multi-Port / Logic Gate Component (exact wire centerline y=42px) ──
+  // ── 2. Horizontal / Rotatable CAD Component (supports 0/90/180/270° rotation & X/Y mirror!) ──
+  const mappedPorts = ports.map((p) => ({
+    ...p,
+    effSide: transformPortSide(p.side, rot, flipX, flipY),
+  }));
+  const bySide = {
+    left: mappedPorts.filter((p) => p.effSide === "left"),
+    right: mappedPorts.filter((p) => p.effSide === "right"),
+    top: mappedPorts.filter((p) => p.effSide === "top"),
+    bottom: mappedPorts.filter((p) => p.effSide === "bottom"),
+  };
   const leftPorts = ports.filter((p) => p.side === "left");
   const rightPorts = ports.filter((p) => p.side === "right");
-  const bottomPorts = ports.filter((p) => p.side === "bottom");
+  const isVerticalRot = rot === 90 || rot === 270;
+  const svgTransform = hasTransform
+    ? `rotate(${rot}deg) scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})`
+    : undefined;
 
   const handleClass = d.cleanSchematic ? "shandle" : "chandle";
 
-  const renderHorizHandles = () => (
-    <>
-      {leftPorts.map((p, idx) => (
-        <Handle
-          key={p.id}
-          type="target"
-          id={`pin:${p.id}`}
-          position={Position.Left}
-          className={handleClass}
-          style={d.cleanSchematic ? { top: handleYFor(idx, leftPorts.length) } : undefined}
-          title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
-        />
-      ))}
-      {rightPorts.map((p, idx) => (
-        <Handle
-          key={p.id}
-          type="source"
-          id={`pin:${p.id}`}
-          position={Position.Right}
-          className={handleClass}
-          style={d.cleanSchematic ? { top: handleYFor(idx, rightPorts.length) } : undefined}
-          title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
-        />
-      ))}
-      {bottomPorts.map((p) => (
-        <Handle
-          key={p.id}
-          type="target"
-          id={`pin:${p.id}`}
-          position={Position.Bottom}
-          className={`${handleClass} gate-handle`}
-          title={`控制端口 ${p.id}`}
-        />
-      ))}
-    </>
-  );
+  const renderHorizHandles = () => {
+    const spreadPct = (idx: number, count: number) =>
+      count <= 1 ? "50%" : `${25 + (idx * 50) / (count - 1)}%`;
+    const hType = (p: { side: string; polarity?: string }) =>
+      p.side === "right" || p.polarity === "out" ? "source" : "target";
+    return (
+      <>
+        {bySide.left.map((p, idx) => (
+          <Handle
+            key={p.id}
+            type={hType(p)}
+            id={`pin:${p.id}`}
+            position={Position.Left}
+            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
+            style={
+              d.cleanSchematic && !isVerticalRot
+                ? { top: handleYFor(idx, bySide.left.length) }
+                : { top: spreadPct(idx, bySide.left.length) }
+            }
+            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
+          />
+        ))}
+        {bySide.right.map((p, idx) => (
+          <Handle
+            key={p.id}
+            type={hType(p)}
+            id={`pin:${p.id}`}
+            position={Position.Right}
+            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
+            style={
+              d.cleanSchematic && !isVerticalRot
+                ? { top: handleYFor(idx, bySide.right.length) }
+                : { top: spreadPct(idx, bySide.right.length) }
+            }
+            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
+          />
+        ))}
+        {bySide.top.map((p, idx) => (
+          <Handle
+            key={p.id}
+            type={hType(p)}
+            id={`pin:${p.id}`}
+            position={Position.Top}
+            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
+            style={{ left: spreadPct(idx, bySide.top.length) }}
+            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
+          />
+        ))}
+        {bySide.bottom.map((p, idx) => (
+          <Handle
+            key={p.id}
+            type={hType(p)}
+            id={`pin:${p.id}`}
+            position={Position.Bottom}
+            className={`${handleClass} ${p.id === "control.signal" ? "gate-handle" : ""}`}
+            style={{ left: spreadPct(idx, bySide.bottom.length) }}
+            title={`端口 ${p.id}${p.label ? ` (${p.label})` : ""}`}
+          />
+        ))}
+      </>
+    );
+  };
 
   if (d.cleanSchematic) {
     const cls = [
@@ -522,8 +740,10 @@ export function CircuitNode({ data, selected }: NodeProps) {
           {d.isProbed && <span className="probed-dot" title="已接入探针" />}
         </div>
 
-        <div className="snode-svg-wrap">
-          {leftPorts.some((p) => p.label) && (
+        <div
+          className={`snode-svg-wrap ${isVerticalRot ? "is-rot-vert" : ""}`}
+        >
+          {!hasTransform && leftPorts.some((p) => p.label) && (
             <div className="pin-col pin-col-left">
               {leftPorts.map((p) => (
                 <span key={p.id} className={`pin-micro ${p.polarity === "-" ? "neg" : ""}`}>
@@ -532,8 +752,10 @@ export function CircuitNode({ data, selected }: NodeProps) {
               ))}
             </div>
           )}
-          <HorizontalSymbolSvg kind={d.element.kind} />
-          {rightPorts.some((p) => p.label) && (
+          <div style={svgTransform ? { transform: svgTransform, display: "inline-flex" } : { display: "inline-flex" }}>
+            <HorizontalSymbolSvg kind={d.element.kind} />
+          </div>
+          {!hasTransform && rightPorts.some((p) => p.label) && (
             <div className="pin-col pin-col-right">
               {rightPorts.map((p) => (
                 <span key={p.id} className="pin-micro">

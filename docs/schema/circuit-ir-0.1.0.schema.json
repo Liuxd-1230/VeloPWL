@@ -1275,8 +1275,69 @@
             "vref"
           ],
           "type": "object"
+        },
+        {
+          "description": "Named schematic net label / global power port (\"label\" | \"vcc\" | \"gnd\" | \"in\" | \"out\"). Connects electrically by shared net name without drawing long cross-canvas wires.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "net_label"
+              ],
+              "type": "string"
+            },
+            "net": {
+              "type": "string"
+            },
+            "role": {
+              "default": "label",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "net"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "ElementLayout": {
+      "additionalProperties": false,
+      "properties": {
+        "flipX": {
+          "default": false,
+          "type": "boolean"
+        },
+        "flipY": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rot": {
+          "default": 0,
+          "description": "Clockwise rotation in degrees (0, 90, 180, 270)",
+          "format": "int32",
+          "type": "integer"
+        },
+        "x": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "y": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "Meta": {
       "additionalProperties": false,
@@ -1335,6 +1396,33 @@
       "required": [
         "x",
         "y"
+      ],
+      "type": "object"
+    },
+    "SubcircuitGroup": {
+      "additionalProperties": false,
+      "properties": {
+        "collapsed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "members": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "members",
+        "name"
       ],
       "type": "object"
     },
@@ -1536,6 +1624,18 @@
     "ground": {
       "type": "string"
     },
+    "groups": {
+      "items": {
+        "$ref": "#/definitions/SubcircuitGroup"
+      },
+      "type": "array"
+    },
+    "layout": {
+      "additionalProperties": {
+        "$ref": "#/definitions/ElementLayout"
+      },
+      "type": "object"
+    },
     "meta": {
       "allOf": [
         {
@@ -1571,6 +1671,13 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "wireOffsets": {
+      "additionalProperties": {
+        "format": "double",
+        "type": "number"
+      },
+      "type": "object"
     }
   },
   "required": [

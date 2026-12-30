@@ -325,6 +325,37 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "transform_element",
+            "description": "Move, rotate (0/90/180/270 deg), or mirror (flip_x/flip_y) any schematic element or subcircuit block on the live CAD canvas.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Element or Subcircuit group ID"},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "rot": {"type": "integer", "enum": [0, 90, 180, 270]},
+                    "flip_x": {"type": "boolean"},
+                    "flip_y": {"type": "boolean"}
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "manage_subcircuit",
+            "description": "Group multiple elements into a reusable hierarchical Subcircuit macro block, collapse/expand it on the schematic, or ungroup it.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["group", "collapse", "expand", "toggle", "ungroup"], "default": "group"},
+                    "group_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "members": {"type": "array", "items": {"type": "string"}},
+                    "collapsed": {"type": "boolean"}
+                },
+                "required": ["action"]
+            }
+        }),
     ]
 }
 

@@ -17,6 +17,32 @@ pub struct Meta {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ElementLayout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// Clockwise rotation in degrees (0, 90, 180, 270)
+    #[serde(default)]
+    pub rot: i32,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubcircuitGroup {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CircuitIR {
@@ -31,6 +57,12 @@ pub struct CircuitIR {
     pub signals: Vec<String>,
     pub elements: Vec<Element>,
     pub analyses: Vec<Analysis>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layout: BTreeMap<String, ElementLayout>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wire_offsets: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SubcircuitGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -360,6 +392,18 @@ pub enum Element {
         #[serde(default = "default_r1_ref")]
         r1_ref: f64,
     },
+    /// Named schematic net label / global power port ("label" | "vcc" | "gnd" | "in" | "out").
+    /// Connects electrically by shared net name without drawing long cross-canvas wires.
+    NetLabel {
+        id: String,
+        net: String,
+        #[serde(default = "default_net_label_role")]
+        role: String,
+    },
+}
+
+pub fn default_net_label_role() -> String {
+    "label".to_string()
 }
 
 pub fn default_logic_vth() -> f64 {
@@ -472,7 +516,8 @@ impl Element {
             | Element::Not { id, .. }
             | Element::SrLatch { id, .. }
             | Element::Deadtime { id, .. }
-            | Element::Compensator { id, .. } => id,
+            | Element::Compensator { id, .. }
+            | Element::NetLabel { id, .. } => id,
         }
     }
 }

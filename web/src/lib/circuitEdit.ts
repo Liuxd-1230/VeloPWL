@@ -12,7 +12,7 @@ export interface DeviceSchemaEntry {
   kind: string;
   label: string;
   prefix: string;
-  group: "power" | "control" | "logic";
+  group: "power" | "control" | "logic" | "port";
   description: string;
 }
 
@@ -48,6 +48,10 @@ export const DEVICE_REGISTRY: DeviceSchemaEntry[] = [
   { kind: "xor", label: "XOR 异或", prefix: "UXOR", group: "logic", description: "多输入逻辑异或门" },
   { kind: "sr_latch", label: "SR 锁存", prefix: "USR", group: "logic", description: "复位优先 PWM SR 触发器 (S/R → Q/Q̄)" },
   { kind: "deadtime", label: "死区驱动 DT", prefix: "DT", group: "logic", description: "非交叠互补死区发生器 (in → H / L)" },
+  { kind: "net_label", label: "网络标号", prefix: "LBL", group: "port", description: "同名网络无线互联标签（消除跨屏飞线）" },
+  { kind: "port_vcc", label: "电源端口 VCC", prefix: "VCC", group: "port", description: "全局电源网络端口标号" },
+  { kind: "port_in", label: "输入端口 IN", prefix: "PIN", group: "port", description: "信号/电气输入端口旗帜" },
+  { kind: "port_out", label: "输出端口 OUT", prefix: "POUT", group: "port", description: "信号/电气输出端口旗帜" },
 ];
 
 export const PALETTE_ITEMS = DEVICE_REGISTRY;
@@ -204,6 +208,8 @@ export function getDevicePorts(el: CircuitElement, ground = "gnd"): PortDef[] {
         { id: "n", label: "−", side: "right", role: "elec", polarity: "-" },
         { id: "control.signal", label: "G", side: "bottom", role: "signal", polarity: "in" },
       ];
+    case "net_label":
+      return [{ id: "net", label: "", side: el.role === "out" ? "left" : "right", role: "elec" }];
     default:
       return [
         { id: "p", label: "+", side: "left", role: "elec", polarity: "+" },
@@ -232,7 +238,7 @@ export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
   const usedNodes = new Set<string>([gnd]);
   const usedSignals = new Set<string>();
   for (const e of circuit.elements) {
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "net"]) {
       if (typeof e[k] === "string" && e[k]) usedNodes.add(e[k]);
     }
     for (const k of ["out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset"]) {
@@ -546,6 +552,32 @@ export function createElementInCircuit(
       el = { id, kind: "deadtime", in: inp, out_hi: hi, out_lo: lo, t_dead: 80e-9, vth: 0.5, voh: 1.0, vol: 0.0 };
       break;
     }
+    case "net_label":
+    case "port_vcc":
+    case "port_in":
+    case "port_out": {
+      const role =
+        kind === "port_vcc"
+          ? "vcc"
+          : kind === "port_in"
+            ? "in"
+            : kind === "port_out"
+              ? "out"
+              : "label";
+      const defaultNet =
+        role === "vcc"
+          ? nodes.has("vin")
+            ? "vin"
+            : "vcc"
+          : role === "out"
+            ? nodes.has("vout")
+              ? "vout"
+              : "out"
+            : nextUniqueNet(circuit, "net");
+      if (!nodes.has(defaultNet) && !signals.has(defaultNet)) nodes.add(defaultNet);
+      el = { id, kind: "net_label", net: defaultNet, role };
+      break;
+    }
     default:
       nodes.add(pFree);
       nodes.add(nFree);
@@ -585,7 +617,7 @@ export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: st
   if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
   const elements = circuit.elements.map((el) => {
     const next = { ...el };
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset", "net"]) {
       if (next[k] === oldNet) next[k] = newNet;
     }
     if (Array.isArray(next.ins)) {
@@ -790,6 +822,8 @@ export function getEditablePinFields(el: CircuitElement): Array<{ field: string;
     out.push({ field: "reset", label: "复位 (R)", value: String(el.reset ?? "") });
     out.push({ field: "out", label: "输出 (Q)", value: String(el.out ?? "") });
     if (el.out_bar) out.push({ field: "out_bar", label: "反相输出 (Q̄)", value: String(el.out_bar ?? "") });
+  } else if (el.kind === "net_label") {
+    out.push({ field: "net", label: "绑定网络/信号 (net)", value: String(el.net ?? "") });
   } else if (el.kind === "compensator") {
     out.push({ field: "vref", label: "参考正端 (vref+)", value: String(el.vref ?? "") });
     out.push({ field: "vfb", label: "反馈负端 (vfb−)", value: String(el.vfb ?? "") });
@@ -807,4 +841,190 @@ export function getEditablePinFields(el: CircuitElement): Array<{ field: string;
     if ("out" in el) out.push({ field: "out", label: "输出信号 (out)", value: String(el.out ?? "") });
   }
   return out;
+}
+
+// ============================================================================
+// M11 CAD Free-Drawing Primitives: Rotate, Mirror, Copy/Paste, Batch Delete,
+// Wire Offsets & Subcircuit Macro Grouping / Instantiation
+// ============================================================================
+
+export function rotateElementsInCircuit(
+  circuit: CircuitIR,
+  ids: string[],
+  deltaDeg = 90
+): CircuitIR {
+  if (ids.length === 0) return circuit;
+  const layout = { ...(circuit.layout ?? {}) };
+  for (const id of ids) {
+    const cur = layout[id] ?? {};
+    const nextRot = ((((cur.rot ?? 0) + deltaDeg) % 360) + 360) % 360;
+    layout[id] = { ...cur, rot: nextRot };
+  }
+  return { ...circuit, layout };
+}
+
+export function flipElementsInCircuit(
+  circuit: CircuitIR,
+  ids: string[],
+  axis: "x" | "y"
+): CircuitIR {
+  if (ids.length === 0) return circuit;
+  const layout = { ...(circuit.layout ?? {}) };
+  for (const id of ids) {
+    const cur = layout[id] ?? {};
+    layout[id] =
+      axis === "x"
+        ? { ...cur, flipX: !cur.flipX }
+        : { ...cur, flipY: !cur.flipY };
+  }
+  return { ...circuit, layout };
+}
+
+export function deleteElementsFromCircuit(circuit: CircuitIR, ids: string[]): CircuitIR {
+  if (ids.length === 0) return circuit;
+  const delSet = new Set(ids);
+  const remaining = circuit.elements.filter((e) => !delSet.has(e.id));
+  const layout = { ...(circuit.layout ?? {}) };
+  for (const id of ids) delete layout[id];
+  const groups = (circuit.groups ?? [])
+    .filter((g) => !delSet.has(g.id))
+    .map((g) => ({ ...g, members: g.members.filter((m) => !delSet.has(m)) }))
+    .filter((g) => g.members.length >= 2);
+  return pruneUnusedNets({ ...circuit, elements: remaining, layout, groups });
+}
+
+export function duplicateElementsInCircuit(
+  circuit: CircuitIR,
+  sourceElements: CircuitElement[],
+  sourceLayout: Record<string, { x?: number; y?: number; rot?: number; flipX?: boolean; flipY?: boolean }>,
+  offsetPx = { x: 48, y: 48 }
+): { circuit: CircuitIR; newIds: string[] } {
+  if (sourceElements.length === 0) return { circuit, newIds: [] };
+  const gnd = circuit.ground || "gnd";
+  const usedIds = new Set(circuit.elements.map((e) => e.id));
+  const usedNets = new Set([...circuit.nodes, ...(circuit.signals ?? [])]);
+
+  const allocId = (baseId: string): string => {
+    const m = baseId.match(/^([A-Za-z_]+)(\d*)$/);
+    const prefix = m ? m[1] : baseId;
+    let n = m && m[2] ? Number(m[2]) + 1 : 2;
+    while (usedIds.has(`${prefix}${n}`)) n++;
+    const id = `${prefix}${n}`;
+    usedIds.add(id);
+    return id;
+  };
+
+  // Remap nets that are strictly internal to the copied selection; preserve external / gnd / net_label nets
+  const selIds = new Set(sourceElements.map((e) => e.id));
+  const extNets = new Set<string>([gnd]);
+  for (const e of circuit.elements) {
+    if (selIds.has(e.id)) continue;
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset", "net"]) {
+      if (typeof e[k] === "string") extNets.add(e[k]);
+    }
+    if (Array.isArray(e.ins)) for (const s of e.ins) extNets.add(s);
+    if (e.control?.type === "signal" && e.control.signal) extNets.add(e.control.signal);
+  }
+
+  const netMap = new Map<string, string>();
+  const mapNet = (n: string): string => {
+    if (n === gnd || extNets.has(n)) return n;
+    if (netMap.has(n)) return netMap.get(n)!;
+    let idx = 2;
+    while (usedNets.has(`${n}_${idx}`)) idx++;
+    const fresh = `${n}_${idx}`;
+    usedNets.add(fresh);
+    netMap.set(n, fresh);
+    return fresh;
+  };
+
+  const nextLayout = { ...(circuit.layout ?? {}) };
+  const added: CircuitElement[] = [];
+  const newIds: string[] = [];
+
+  for (const raw of sourceElements) {
+    const clone: CircuitElement = structuredClone(raw);
+    const oldId = clone.id;
+    const newId = allocId(oldId);
+    clone.id = newId;
+    if (clone.kind !== "net_label") {
+      for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset"]) {
+        if (typeof clone[k] === "string") clone[k] = mapNet(clone[k]);
+      }
+      if (Array.isArray(clone.ins)) {
+        clone.ins = clone.ins.map((s: string) => mapNet(s));
+      }
+      if (clone.control?.type === "signal" && clone.control.signal) {
+        clone.control = { ...clone.control, signal: mapNet(clone.control.signal) };
+      }
+    }
+    const prevL = sourceLayout[oldId];
+    nextLayout[newId] = {
+      ...(prevL ?? {}),
+      x: (prevL?.x ?? 260) + offsetPx.x,
+      y: (prevL?.y ?? 160) + offsetPx.y,
+    };
+    added.push(clone);
+    newIds.push(newId);
+  }
+
+  return {
+    newIds,
+    circuit: pruneUnusedNets({
+      ...circuit,
+      elements: [...circuit.elements, ...added],
+      layout: nextLayout,
+    }),
+  };
+}
+
+export function groupElementsIntoSubcircuit(
+  circuit: CircuitIR,
+  memberIds: string[],
+  name?: string
+): { circuit: CircuitIR; groupId: string } | null {
+  const valid = memberIds.filter((id) => circuit.elements.some((e) => e.id === id));
+  if (valid.length < 2) return null;
+  const existing = circuit.groups ?? [];
+  let idx = 1;
+  while (existing.some((g) => g.id === `SUB${idx}`)) idx++;
+  const groupId = `SUB${idx}`;
+  const cleanName = name?.trim() || `Subcircuit ${idx}`;
+  const memSet = new Set(valid);
+  const nextGroups = existing
+    .map((g) => ({ ...g, members: g.members.filter((m) => !memSet.has(m)) }))
+    .filter((g) => g.members.length >= 2);
+  nextGroups.push({ id: groupId, name: cleanName, members: valid, collapsed: true });
+  return {
+    groupId,
+    circuit: { ...circuit, groups: nextGroups },
+  };
+}
+
+export function toggleSubcircuitCollapse(circuit: CircuitIR, groupId: string): CircuitIR {
+  const groups = (circuit.groups ?? []).map((g) =>
+    g.id === groupId ? { ...g, collapsed: !g.collapsed } : g
+  );
+  return { ...circuit, groups };
+}
+
+export function ungroupSubcircuit(circuit: CircuitIR, groupId: string): CircuitIR {
+  const groups = (circuit.groups ?? []).filter((g) => g.id !== groupId);
+  const layout = { ...(circuit.layout ?? {}) };
+  delete layout[groupId];
+  return { ...circuit, groups, layout };
+}
+
+export function updateWireOffsetInCircuit(
+  circuit: CircuitIR,
+  edgeId: string,
+  offset: number
+): CircuitIR {
+  const wireOffsets = { ...(circuit.wireOffsets ?? {}) };
+  if (Math.abs(offset) < 0.5) {
+    delete wireOffsets[edgeId];
+  } else {
+    wireOffsets[edgeId] = offset;
+  }
+  return { ...circuit, wireOffsets };
 }

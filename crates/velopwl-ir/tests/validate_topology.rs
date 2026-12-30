@@ -173,3 +173,50 @@ fn schema_generation_is_stable_and_has_defs() {
     let s2 = velopwl_ir::schema::circuit_ir_schema();
     assert_eq!(s, s2);
 }
+
+#[test]
+fn m11_net_label_transform_and_subcircuit_workflow() {
+    let mut ir = parse(CCM);
+    // 1. Add a wireless NetLabel port referencing existing net `vout`
+    velopwl_ir::edit::add_element(
+        &mut ir,
+        json!({"id": "LBL1", "kind": "net_label", "net": "vout", "role": "out"}),
+    )
+    .expect("add net_label");
+    let d = validate(&ir);
+    assert!(d.is_empty(), "NetLabel should validate cleanly: {:?}", codes(&d));
+
+    // 2. Transform element: rotate 90°, flip X, position (320, 128)
+    velopwl_ir::edit::transform_element(&mut ir, "L1", Some(320.0), Some(128.0), Some(90), Some(true), None)
+        .expect("transform L1");
+    let lay = ir.layout.get("L1").expect("layout entry");
+    assert_eq!(lay.x, Some(320.0));
+    assert_eq!(lay.y, Some(128.0));
+    assert_eq!(lay.rot, 90);
+    assert!(lay.flip_x);
+
+    // 3. Group L1 + C1 into a collapsible subcircuit, expand it, then ungroup it
+    let members = vec!["L1".to_string(), "C1".to_string()];
+    let msg = velopwl_ir::edit::manage_subcircuit(
+        &mut ir,
+        "group",
+        None,
+        Some("LC Output Filter"),
+        Some(&members),
+        Some(true),
+    )
+    .expect("group subcircuit");
+    assert!(msg.contains("SUB1"), "unexpected msg: {msg}");
+    assert_eq!(ir.groups.len(), 1);
+    let gid = ir.groups[0].id.clone();
+    assert_eq!(gid, "SUB1");
+    assert!(ir.groups[0].collapsed);
+
+    velopwl_ir::edit::manage_subcircuit(&mut ir, "expand", Some(&gid), None, None, None)
+        .expect("expand subcircuit");
+    assert!(!ir.groups[0].collapsed);
+
+    velopwl_ir::edit::manage_subcircuit(&mut ir, "ungroup", Some(&gid), None, None, None)
+        .expect("ungroup subcircuit");
+    assert!(ir.groups.is_empty());
+}

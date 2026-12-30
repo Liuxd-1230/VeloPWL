@@ -1,6 +1,8 @@
 //! Pure live schematic editing primitives shared by velopwl-server (Web Agent) and velopwl-mcp.
 
-use crate::model::{Analysis, CircuitIR, Element, SwitchControl, TransientAnalysis};
+use crate::model::{
+    Analysis, CircuitIR, Element, ElementLayout, SubcircuitGroup, SwitchControl, TransientAnalysis,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -168,6 +170,11 @@ pub fn sync_nets(ir: &mut CircuitIR) {
                 sigs.insert(out.clone());
                 sigs.insert(vref.clone());
                 sigs.insert(vfb.clone());
+            }
+            Element::NetLabel { net, .. } => {
+                if !elec.contains(net) && !sigs.contains(net) {
+                    elec.insert(net.clone());
+                }
             }
         }
     }
@@ -403,4 +410,114 @@ pub fn set_parameter(ir: &mut CircuitIR, name: &str, value: f64) -> Result<(), S
     }
     ir.parameters.insert(name.trim().to_string(), value);
     Ok(())
+}
+
+/// Update CAD layout transform (position x/y, rotation 0/90/180/270, flip_x/flip_y) for an element or group.
+pub fn transform_element(
+    ir: &mut CircuitIR,
+    id: &str,
+    x: Option<f64>,
+    y: Option<f64>,
+    rot: Option<i32>,
+    flip_x: Option<bool>,
+    flip_y: Option<bool>,
+) -> Result<ElementLayout, String> {
+    let exists = ir.elements.iter().any(|e| e.id() == id) || ir.groups.iter().any(|g| g.id == id);
+    if !exists {
+        return Err(format!("element or group '{id}' not found"));
+    }
+    let entry = ir.layout.entry(id.to_string()).or_default();
+    if let Some(vx) = x.filter(|v| v.is_finite()) {
+        entry.x = Some(vx);
+    }
+    if let Some(vy) = y.filter(|v| v.is_finite()) {
+        entry.y = Some(vy);
+    }
+    if let Some(r) = rot {
+        entry.rot = ((r % 360) + 360) % 360;
+        // Snap to 90-degree increments
+        entry.rot = ((entry.rot + 45) / 90 * 90) % 360;
+    }
+    if let Some(fx) = flip_x {
+        entry.flip_x = fx;
+    }
+    if let Some(fy) = flip_y {
+        entry.flip_y = fy;
+    }
+    Ok(entry.clone())
+}
+
+/// Create, collapse/expand, or ungroup a reusable SubcircuitGroup macro on the schematic.
+pub fn manage_subcircuit(
+    ir: &mut CircuitIR,
+    action: &str,
+    group_id: Option<&str>,
+    name: Option<&str>,
+    members: Option<&[String]>,
+    collapsed: Option<bool>,
+) -> Result<String, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "group" | "create" => {
+            let mems = members.ok_or("missing members list for group")?;
+            if mems.len() < 2 {
+                return Err("a subcircuit group needs at least 2 member element IDs".into());
+            }
+            for m in mems {
+                if !ir.elements.iter().any(|e| e.id() == m) {
+                    return Err(format!("member element '{m}' not found"));
+                }
+            }
+            let gid = group_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let mut idx = 1usize;
+                    while ir.groups.iter().any(|g| g.id == format!("SUB{idx}")) {
+                        idx += 1;
+                    }
+                    format!("SUB{idx}")
+                });
+            let gname = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| gid.clone());
+            // Remove members from any prior group so groups stay disjoint
+            for g in &mut ir.groups {
+                g.members.retain(|m| !mems.contains(m));
+            }
+            ir.groups.retain(|g| g.id != gid && g.members.len() >= 2);
+            ir.groups.push(SubcircuitGroup {
+                id: gid.clone(),
+                name: gname.clone(),
+                members: mems.to_vec(),
+                collapsed: collapsed.unwrap_or(true),
+            });
+            Ok(format!("grouped {} elements into subcircuit '{}' ({})", mems.len(), gname, gid))
+        }
+        "toggle" | "collapse" | "expand" => {
+            let gid = group_id.ok_or("missing group_id")?;
+            let g = ir
+                .groups
+                .iter_mut()
+                .find(|g| g.id == gid)
+                .ok_or_else(|| format!("subcircuit group '{gid}' not found"))?;
+            g.collapsed = match action.trim().to_ascii_lowercase().as_str() {
+                "collapse" => true,
+                "expand" => false,
+                _ => collapsed.unwrap_or(!g.collapsed),
+            };
+            Ok(format!("subcircuit '{}' collapsed={}", g.id, g.collapsed))
+        }
+        "ungroup" | "delete" | "remove" => {
+            let gid = group_id.ok_or("missing group_id")?;
+            let before = ir.groups.len();
+            ir.groups.retain(|g| g.id != gid);
+            ir.layout.remove(gid);
+            if ir.groups.len() == before {
+                return Err(format!("subcircuit group '{gid}' not found"));
+            }
+            Ok(format!("ungrouped subcircuit '{gid}'"))
+        }
+        _ => Err(format!("unknown subcircuit action: {action} (expected group|collapse|expand|toggle|ungroup)")),
+    }
 }

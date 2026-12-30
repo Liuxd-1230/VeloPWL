@@ -1032,6 +1032,55 @@ async fn api_canvas_tool(
                 let res = velopwl_core::step::run_step_response(&ir, &req)?;
                 Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
             }
+            "transform_element" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("missing argument: id")?;
+                let x = args.get("x").and_then(|v| v.as_f64());
+                let y = args.get("y").and_then(|v| v.as_f64());
+                let rot = args.get("rot").or_else(|| args.get("rotation")).and_then(|v| v.as_i64()).map(|v| v as i32);
+                let flip_x = args.get("flip_x").or_else(|| args.get("flipX")).and_then(|v| v.as_bool());
+                let flip_y = args.get("flip_y").or_else(|| args.get("flipY")).and_then(|v| v.as_bool());
+                let layout = velopwl_ir::edit::transform_element(&mut ir, id, x, y, rot, flip_x, flip_y)?;
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "transform_element", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)
+                }))
+            }
+            "manage_subcircuit" => {
+                let mut ir = ensure_canvas_circuit(&state);
+                let action = args
+                    .get("action")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("group");
+                let gid = args.get("group_id").or_else(|| args.get("id")).and_then(|x| x.as_str());
+                let gname = args.get("name").and_then(|x| x.as_str());
+                let members: Option<Vec<String>> = args
+                    .get("members")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+                let collapsed = args.get("collapsed").and_then(|x| x.as_bool());
+                let detail = velopwl_ir::edit::manage_subcircuit(
+                    &mut ir,
+                    action,
+                    gid,
+                    gname,
+                    members.as_deref(),
+                    collapsed,
+                )?;
+                *state.canvas.write().unwrap() = Some(ir.clone());
+                broadcast_canvas(&state, "manage_subcircuit", &ir, None);
+                Ok(json!({
+                    "ok": true,
+                    "detail": detail,
+                    "groups": serde_json::to_value(&ir.groups).unwrap_or(Value::Null)
+                }))
+            }
             _ => Err(format!("unknown canvas tool: {name}")),
         }
     })

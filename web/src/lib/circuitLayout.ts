@@ -1,8 +1,9 @@
 import type { Edge, Node } from "@xyflow/react";
 import { MarkerType } from "@xyflow/react";
-import type { CircuitElement, CircuitIR, ProbeChannel, SimMetrics } from "../types";
+import type { CircuitElement, CircuitIR, ProbeChannel, SimMetrics, SubcircuitGroup } from "../types";
 import { isShuntToGround, LOGIC_KINDS } from "./circuitEdit";
 import { effectiveParams, formatSI, resolveNumExpr } from "./format";
+import { computeSubcircuitBoundaryPorts } from "./subcircuits";
 
 export interface CircuitNodeData extends Record<string, unknown> {
   element: CircuitElement;
@@ -13,6 +14,9 @@ export interface CircuitNodeData extends Record<string, unknown> {
   isLogic: boolean;
   isGrounded: boolean;
   isVerticalGnd: boolean;
+  rot?: number;
+  flipX?: boolean;
+  flipY?: boolean;
   hasOverride: boolean;
   cleanSchematic: boolean;
   showProbeBadges: boolean;
@@ -31,7 +35,14 @@ export interface JunctionNodeData extends Record<string, unknown> {
   isProbed: boolean;
 }
 
-export type AnySchematicNode = Node<CircuitNodeData | JunctionNodeData>;
+export interface SubcircuitNodeData extends Record<string, unknown> {
+  groupId: string;
+  name: string;
+  memberCount: number;
+  ports: Array<{ net: string; role: "elec" | "signal"; direction: "in" | "out" | "bi" }>;
+}
+
+export type AnySchematicNode = Node<CircuitNodeData | JunctionNodeData | SubcircuitNodeData>;
 
 export interface AcVisualSpec {
   mode: string; // gvd | gvr | loop_gain
@@ -42,6 +53,8 @@ export interface AcVisualSpec {
 export interface CircuitEdgeData extends Record<string, unknown> {
   edgeKind: "net" | "signal";
   netName: string;
+  wireOffset?: number;
+  onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
 }
 
 const CONTROL_KINDS = new Set([
@@ -192,6 +205,9 @@ export function getElementPins(el: CircuitElement, ground: string): {
       }
       if (el.out_lo) signalOutputs.push(el.out_lo);
       break;
+    case "net_label":
+      if (el.net) pushNode(el.net);
+      break;
   }
 
   const isGrounded = elecNodes.includes(ground);
@@ -322,6 +338,8 @@ export function describeElement(
       return { primary: "SR-FF", secondary: `S:${el.set} R:${el.reset} → ${el.out}` };
     case "deadtime":
       return { primary: `DT ${formatSI(r(el.t_dead), "s", 2)}`, secondary: `${el.in} → H/L` };
+    case "net_label":
+      return { primary: String(el.net ?? "NET"), secondary: String(el.role ?? "label").toUpperCase() };
     default:
       return { primary: el.kind, secondary: "" };
   }
@@ -365,7 +383,9 @@ export function buildCircuitGraph(
   showProbeBadges: boolean,
   showAcMarkers: boolean,
   acVisual: AcVisualSpec | null,
-  customPositions?: Record<string, { x: number; y: number }>
+  customPositions?: Record<string, { x: number; y: number }>,
+  onWireOffsetChange?: (edgeId: string, nextOffset: number) => void,
+  selectedIds?: Set<string>
 ): { nodes: AnySchematicNode[]; edges: Edge<CircuitEdgeData>[] } {
   if (!circuit) return { nodes: [], edges: [] };
 
@@ -533,14 +553,39 @@ export function buildCircuitGraph(
     });
   }
 
-  // Build Circuit Nodes
-  const nodes: AnySchematicNode[] = circuit.elements.map((el) => {
+  // Helper to get current placed position of an element (transient drag > persisted layout > auto-layout)
+  const posOf = (id: string): { x: number; y: number } => {
+    if (customPositions?.[id]) return customPositions[id];
+    const lay = circuit.layout?.[id];
+    if (lay && typeof lay.x === "number" && typeof lay.y === "number") {
+      return { x: lay.x, y: lay.y };
+    }
+    return positions.get(id) ?? { x: 60, y: 60 };
+  };
+
+  // Collapsed Subcircuit Groups: members are hidden behind a single hierarchical SubcircuitNode
+  const collapsedGroups = (circuit.groups ?? []).filter(
+    (g) => g.collapsed && Array.isArray(g.members) && g.members.length >= 2
+  );
+  const collapsedGroupByMember = new Map<string, SubcircuitGroup>();
+  for (const g of collapsedGroups) {
+    for (const m of g.members) collapsedGroupByMember.set(m, g);
+  }
+
+  const isNodeSelected = (id: string) =>
+    selectedIds ? selectedIds.has(id) : selectedId === id;
+
+  // Build Circuit Nodes (skip elements folded into a collapsed subcircuit)
+  const nodes: AnySchematicNode[] = [];
+  for (const el of circuit.elements) {
+    if (collapsedGroupByMember.has(el.id)) continue;
     const pins = getElementPins(el, gnd);
     const desc = describeElement(el, params, overrides);
     const refParams = getElementReferencedParams(el);
     const hasOverride = refParams.some((p) => p in overrides);
     const probeMeta = getProbeMeta(el, metrics);
-    const pos = customPositions?.[el.id] ?? positions.get(el.id) ?? { x: 60, y: 60 };
+    const pos = posOf(el.id);
+    const lay = circuit.layout?.[el.id];
     const isVerticalGnd = isShuntToGround(el, gnd);
     const isProbed =
       probedExprs.has(`i(${el.id})`) ||
@@ -581,11 +626,11 @@ export function buildCircuitGraph(
       }
     }
 
-    return {
+    nodes.push({
       id: el.id,
       type: "circuit",
       position: pos,
-      selected: selectedId === el.id,
+      selected: isNodeSelected(el.id),
       data: {
         element: el,
         groundName: gnd,
@@ -595,6 +640,9 @@ export function buildCircuitGraph(
         isLogic: LOGIC_KINDS.has(el.kind),
         isGrounded: pins.isGrounded,
         isVerticalGnd,
+        rot: lay?.rot ?? 0,
+        flipX: !!lay?.flipX,
+        flipY: !!lay?.flipY,
         hasOverride,
         cleanSchematic,
         showProbeBadges,
@@ -605,11 +653,48 @@ export function buildCircuitGraph(
         isProbed,
         ...probeMeta,
       },
-    };
-  });
+    });
+  }
 
-  // Helper to get current placed position of an element
-  const posOf = (id: string) => customPositions?.[id] ?? positions.get(id) ?? { x: 60, y: 60 };
+  // Emit collapsed Subcircuit Macro Nodes positioned at persisted layout or member centroid
+  const groupPositions = new Map<string, { x: number; y: number }>();
+  for (const g of collapsedGroups) {
+    const ports = computeSubcircuitBoundaryPorts(circuit, g.members);
+    let gPos = customPositions?.[g.id];
+    if (!gPos) {
+      const lay = circuit.layout?.[g.id];
+      if (lay && typeof lay.x === "number" && typeof lay.y === "number") {
+        gPos = { x: lay.x, y: lay.y };
+      } else {
+        let sx = 0;
+        let sy = 0;
+        for (const m of g.members) {
+          const p = posOf(m);
+          sx += p.x;
+          sy += p.y;
+        }
+        gPos = {
+          x: Math.round(sx / Math.max(1, g.members.length) / 16) * 16,
+          y: Math.round(sy / Math.max(1, g.members.length) / 16) * 16,
+        };
+      }
+    }
+    groupPositions.set(g.id, gPos);
+    nodes.push({
+      id: g.id,
+      type: "subcircuit",
+      position: gPos,
+      selected: isNodeSelected(g.id),
+      data: {
+        groupId: g.id,
+        name: g.name,
+        memberCount: g.members.length,
+        ports,
+      },
+    });
+  }
+
+  const wireOffsetOf = (eid: string) => circuit.wireOffsets?.[eid] ?? 0;
 
   const edges: Edge<CircuitEdgeData>[] = [];
   const edgeKeys = new Set<string>();
@@ -620,10 +705,19 @@ export function buildCircuitGraph(
     edges.push(edge);
   };
 
-  // Group electrical elements by non-ground net
-  const netMembers = new Map<string, Array<{ el: CircuitElement; pin: string; isVert: boolean }>>();
+  // Group electrical elements by non-ground net (skipping wireless net_label nodes & folding collapsed subcircuit members)
+  type NetMember = {
+    nodeId: string;
+    el: CircuitElement;
+    pinHandle: string;
+    isVert: boolean;
+    isGroup: boolean;
+  };
+  const netMembers = new Map<string, NetMember[]>();
   for (const el of circuit.elements) {
-    const isVert = isShuntToGround(el, gnd);
+    if (el.kind === "net_label") continue;
+    const grp = collapsedGroupByMember.get(el.id);
+    const isVert = !grp && isShuntToGround(el, gnd);
     const pairs: Array<[string, string | undefined]> =
       el.kind === "diode"
         ? [
@@ -650,12 +744,16 @@ export function buildCircuitGraph(
               ];
     for (const [pin, netName] of pairs) {
       if (!netName || netName === gnd) continue;
+      const nodeId = grp ? grp.id : el.id;
+      const pinHandle = grp ? `port:${netName}` : `pin:${pin}`;
       if (!netMembers.has(netName)) netMembers.set(netName, []);
-      if (!netMembers.get(netName)!.some((x) => x.el.id === el.id && x.pin === pin)) {
-        netMembers.get(netName)!.push({ el, pin, isVert });
+      if (!netMembers.get(netName)!.some((x) => x.nodeId === nodeId && x.pinHandle === pinHandle)) {
+        netMembers.get(netName)!.push({ nodeId, el, pinHandle, isVert, isGroup: !!grp });
       }
     }
   }
+
+  const nodePosOf = (id: string) => groupPositions.get(id) ?? posOf(id);
 
   // Track primary junction node per net so control feedback wires tap cleanly off the rail dot!
   const netTapNode = new Map<string, { id: string; handle: string }>();
@@ -682,7 +780,7 @@ export function buildCircuitGraph(
     if (members.length < 2) continue;
 
     // Sort left-to-right by X coordinate
-    const sorted = [...members].sort((a, b) => posOf(a.el.id).x - posOf(b.el.id).x);
+    const sorted = [...members].sort((a, b) => nodePosOf(a.nodeId).x - nodePosOf(b.nodeId).x);
     const hasVert = sorted.some((m) => m.isVert);
 
     if (!hasVert) {
@@ -690,20 +788,25 @@ export function buildCircuitGraph(
       for (let i = 0; i < sorted.length - 1; i++) {
         const a = sorted[i];
         const b = sorted[i + 1];
-        const eid = `net-${netName}-${a.el.id}-${b.el.id}`;
+        const eid = `net-${netName}-${a.nodeId}-${b.nodeId}`;
         const isSel = selectedEdgeId === eid;
         const st = makeNetEdgeStyle(netName, isSel);
         addEdge({
           id: eid,
-          source: a.el.id,
-          sourceHandle: `pin:${a.pin}`,
-          target: b.el.id,
-          targetHandle: `pin:${b.pin}`,
-          type: "smoothstep",
+          source: a.nodeId,
+          sourceHandle: a.pinHandle,
+          target: b.nodeId,
+          targetHandle: b.pinHandle,
+          type: "orthogonal",
           selected: isSel,
           className: isSel ? "edge-selected" : undefined,
           label: i === 0 ? (st.isBodeNode ? `${netName} [BODE]` : netName) : undefined,
-          data: { edgeKind: "net", netName },
+          data: {
+            edgeKind: "net",
+            netName,
+            wireOffset: wireOffsetOf(eid),
+            onWireOffsetChange,
+          },
           interactionWidth: 22,
           labelStyle: { fontSize: 10, fontWeight: 700, fill: st.stroke },
           labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
@@ -712,24 +815,22 @@ export function buildCircuitGraph(
           style: { stroke: st.stroke, strokeWidth: st.strokeWidth },
         });
       }
-      netTapNode.set(netName, { id: sorted[0].el.id, handle: `pin:${sorted[0].pin}` });
+      netTapNode.set(netName, { id: sorted[0].nodeId, handle: sorted[0].pinHandle });
       continue;
     }
 
     // Rail + Vertical-Shunt Bus Topology with exact T-Junction dots!
-    // When a 2-member net connects a Transformer primary lower pin (n1) directly to a low-side switch below it,
-    // connect straight without forcing a top-rail junction dot onto the secondary bus!
     const isTxPrimaryDrop =
       sorted.length === 2 &&
-      sorted.some((m) => m.el.kind === "transformer" && m.pin === "n1") &&
+      sorted.some((m) => !m.isGroup && m.el.kind === "transformer" && m.pinHandle === "pin:n1") &&
       sorted.some((m) => m.isVert);
     if (isTxPrimaryDrop) {
-      const txM = sorted.find((m) => m.el.kind === "transformer")!;
+      const txM = sorted.find((m) => !m.isGroup && m.el.kind === "transformer")!;
       const swM = sorted.find((m) => m.isVert)!;
-      const swPos = posOf(swM.el.id);
-      const txPos = posOf(txM.el.id);
+      const swPos = nodePosOf(swM.nodeId);
+      const txPos = nodePosOf(txM.nodeId);
       const cornerX = swPos.x + VERT_CENTER_X;
-      const cornerY = txPos.y + HORIZ_CENTER_OFFSET + 8; // exact y of TX1's lower-left pin (n1)
+      const cornerY = txPos.y + HORIZ_CENTER_OFFSET + 8;
       const jId = `__junc_${netName}_tx`;
       const stBase = makeNetEdgeStyle(netName, false);
       nodes.push({
@@ -740,20 +841,20 @@ export function buildCircuitGraph(
         selectable: false,
         data: { netName, isBode: stBase.isBodeNode, isProbed: stBase.isNetProbed },
       });
-      const eid1 = `net-${netName}-${jId}-${txM.el.id}`;
+      const eid1 = `net-${netName}-${jId}-${txM.nodeId}`;
       const isSel1 = selectedEdgeId === eid1;
       const st1 = makeNetEdgeStyle(netName, isSel1);
       addEdge({
         id: eid1,
         source: jId,
         sourceHandle: "right",
-        target: txM.el.id,
-        targetHandle: `pin:${txM.pin}`,
-        type: "straight",
+        target: txM.nodeId,
+        targetHandle: txM.pinHandle,
+        type: "orthogonal",
         selected: isSel1,
         className: isSel1 ? "edge-selected" : undefined,
         label: netName,
-        data: { edgeKind: "net", netName },
+        data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(eid1), onWireOffsetChange },
         interactionWidth: 22,
         labelStyle: { fontSize: 10, fontWeight: 700, fill: st1.stroke },
         labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
@@ -761,19 +862,19 @@ export function buildCircuitGraph(
         labelBgBorderRadius: 4,
         style: { stroke: st1.stroke, strokeWidth: st1.strokeWidth },
       });
-      const eid2 = `net-${netName}-${jId}-${swM.el.id}`;
+      const eid2 = `net-${netName}-${jId}-${swM.nodeId}`;
       const isSel2 = selectedEdgeId === eid2;
       const st2 = makeNetEdgeStyle(netName, isSel2);
       addEdge({
         id: eid2,
         source: jId,
         sourceHandle: "bottom",
-        target: swM.el.id,
-        targetHandle: `pin:${swM.pin}`,
-        type: "straight",
+        target: swM.nodeId,
+        targetHandle: swM.pinHandle,
+        type: "orthogonal",
         selected: isSel2,
         className: isSel2 ? "edge-selected" : undefined,
-        data: { edgeKind: "net", netName },
+        data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(eid2), onWireOffsetChange },
         interactionWidth: 22,
         style: { stroke: st2.stroke, strokeWidth: st2.strokeWidth },
       });
@@ -790,7 +891,7 @@ export function buildCircuitGraph(
     let jIdx = 0;
 
     for (const m of sorted) {
-      const p = posOf(m.el.id);
+      const p = nodePosOf(m.nodeId);
       if (m.isVert) {
         const cx = p.x + VERT_CENTER_X;
         const jId = `__junc_${netName}_${jIdx++}`;
@@ -803,20 +904,19 @@ export function buildCircuitGraph(
           selectable: false,
           data: { netName, isBode: isBodeNode, isProbed: isNetProbed },
         });
-        // Vertical drop wire: junction bottom -> shunt element top pin (0px skew!)
-        const dropEid = `net-${netName}-${jId}-${m.el.id}`;
+        const dropEid = `net-${netName}-${jId}-${m.nodeId}`;
         const isSel = selectedEdgeId === dropEid;
         const st = makeNetEdgeStyle(netName, isSel);
         addEdge({
           id: dropEid,
           source: jId,
           sourceHandle: "bottom",
-          target: m.el.id,
-          targetHandle: `pin:${m.pin}`,
-          type: "straight",
+          target: m.nodeId,
+          targetHandle: m.pinHandle,
+          type: "orthogonal",
           selected: isSel,
           className: isSel ? "edge-selected" : undefined,
-          data: { edgeKind: "net", netName },
+          data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(dropEid), onWireOffsetChange },
           interactionWidth: 20,
           style: { stroke: st.stroke, strokeWidth: st.strokeWidth },
         });
@@ -826,9 +926,9 @@ export function buildCircuitGraph(
         }
       } else {
         busAnchors.push({
-          nodeId: m.el.id,
-          leftHandle: `pin:${m.pin}`,
-          rightHandle: `pin:${m.pin}`,
+          nodeId: m.nodeId,
+          leftHandle: m.pinHandle,
+          rightHandle: m.pinHandle,
           x: p.x + 40,
         });
       }
@@ -848,11 +948,11 @@ export function buildCircuitGraph(
         sourceHandle: a.rightHandle,
         target: b.nodeId,
         targetHandle: b.leftHandle,
-        type: "smoothstep",
+        type: "orthogonal",
         selected: isSel,
         className: isSel ? "edge-selected" : undefined,
         label: i === 0 ? (st.isBodeNode ? `${netName} [BODE]` : netName) : undefined,
-        data: { edgeKind: "net", netName },
+        data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(eid), onWireOffsetChange },
         interactionWidth: 22,
         labelStyle: { fontSize: 10, fontWeight: 700, fill: st.stroke },
         labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
@@ -868,7 +968,7 @@ export function buildCircuitGraph(
     if (!netTapNode.has(netName) && members[0]) {
       const m = members[0];
       if (m.isVert) {
-        const p = posOf(m.el.id);
+        const p = nodePosOf(m.nodeId);
         const cx = p.x + VERT_CENTER_X;
         const railY = isControlElement(m.el) ? CTRL_Y : RAIL_Y;
         const jId = `__junc_${netName}_0`;
@@ -880,46 +980,56 @@ export function buildCircuitGraph(
           selectable: false,
           data: { netName, isBode: false, isProbed: probedExprs.has(`v(${netName})`) },
         });
+        const eid = `net-${netName}-${jId}-${m.nodeId}`;
         addEdge({
-          id: `net-${netName}-${jId}-${m.el.id}`,
+          id: eid,
           source: jId,
           sourceHandle: "bottom",
-          target: m.el.id,
-          targetHandle: `pin:${m.pin}`,
-          type: "straight",
-          data: { edgeKind: "net", netName },
+          target: m.nodeId,
+          targetHandle: m.pinHandle,
+          type: "orthogonal",
+          data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(eid), onWireOffsetChange },
           style: { stroke: "var(--wire)", strokeWidth: 1.8 },
         });
         netTapNode.set(netName, { id: jId, handle: "right" });
       } else {
-        netTapNode.set(netName, { id: m.el.id, handle: `pin:${m.pin}` });
+        netTapNode.set(netName, { id: m.nodeId, handle: m.pinHandle });
       }
     }
   }
 
-  // Control & Logic Signal Edges
+  // Control & Logic Signal Edges (with collapsed subcircuit boundary redirection)
   for (const el of circuit.elements) {
     const pins = getElementPins(el, gnd);
+    const dstGrp = collapsedGroupByMember.get(el.id);
     pins.signalInputs.forEach((sig, sIdx) => {
       const currMatch = sig.match(/^i\((.+)\)$/);
       const isCurrSense = !!currMatch;
       const isElecFeedback = netMembers.has(sig);
-      const src = isCurrSense
+      const rawSrc = isCurrSense
         ? { id: currMatch![1].trim(), handle: "pin:n" }
         : isElecFeedback
           ? netTapNode.get(sig)
           : producerOf.get(sig);
-      if (!src || src.id === el.id) return;
+      if (!rawSrc || rawSrc.id === el.id) return;
+
+      const srcGrp = collapsedGroupByMember.get(rawSrc.id);
+      if (srcGrp && dstGrp && srcGrp.id === dstGrp.id) return; // internal to collapsed subcircuit
+
+      const effSrcId = srcGrp ? srcGrp.id : rawSrc.id;
+      const effSrcHandle = srcGrp ? `port:${sig}` : rawSrc.handle;
+      const effDstId = dstGrp ? dstGrp.id : el.id;
 
       const isGateDrive = el.kind === "pwl_switch";
       const isSigProbed = isCurrSense
         ? probedExprs.has(sig)
         : probedExprs.has(isElecFeedback ? `v(${sig})` : `s(${sig})`);
-      const eid = `sig-${sig}-${src.id}-${el.id}-${sIdx}`;
+      const eid = `sig-${sig}-${effSrcId}-${effDstId}-${sIdx}`;
       const isSelected = selectedEdgeId === eid;
 
       let targetHandle: string | undefined;
-      if (el.kind === "pwl_switch") targetHandle = "pin:control.signal";
+      if (dstGrp) targetHandle = `port:${sig}`;
+      else if (el.kind === "pwl_switch") targetHandle = "pin:control.signal";
       else if (el.kind === "comparator") targetHandle = sig === el.inn ? "pin:inn" : "pin:inp";
       else if (el.kind === "compensator") targetHandle = sig === el.vfb ? "pin:vfb" : "pin:vref";
       else if (el.kind === "sr_latch") targetHandle = sig === el.reset ? "pin:reset" : "pin:set";
@@ -938,17 +1048,22 @@ export function buildCircuitGraph(
 
       addEdge({
         id: eid,
-        source: src.id,
-        sourceHandle: src.handle,
-        target: el.id,
+        source: effSrcId,
+        sourceHandle: effSrcHandle,
+        target: effDstId,
         targetHandle,
-        type: "smoothstep",
+        type: "orthogonal",
         selected: isSelected,
         className: isSelected ? "edge-selected" : undefined,
         animated: isGateDrive || isSelected,
         label: sig,
         interactionWidth: 20,
-        data: { edgeKind: isElecFeedback ? "net" : "signal", netName: sig },
+        data: {
+          edgeKind: isElecFeedback ? "net" : "signal",
+          netName: sig,
+          wireOffset: wireOffsetOf(eid),
+          onWireOffsetChange,
+        },
         markerEnd: { type: MarkerType.ArrowClosed, width: 12, height: 12, color },
         labelStyle: { fontSize: 10, fontWeight: 700, fill: color },
         labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },

@@ -24,11 +24,17 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
   - Parameter sweeps (`sweep_params`), **Monte Carlo** tolerance & worst-case yield analysis (`run_monte_carlo`), Hann-windowed **Radix-2 FFT** (DC, $f_1$, THD%, $f_1/2$ subharmonic spur), waveform A/B measurement, and multi-parameter **design optimization** (`optimize_design`).
 
 ### 2. Modern Web EDA Workbench (`web/` + `velopwl-server`)
-- **Interactive Schematic Editor**: Crisp orthogonal bus routing with vertical-GND shunt symbols, T-junction solder dots, 24+ power/control/logic symbols, pin-to-pin wiring, net/label renaming, Undo/Redo, SVG vector export, and local project library.
+- **CAD-Grade Free-Drawing Schematic Editor**:
+  - Rotate (`R` 90°), Horizontal/Vertical Mirror (`X`/`Y`), 16px Snap-to-Grid, Marquee Box-Select (`Shift+drag` or Box-Select toggle), Batch Move, Copy/Paste (`Ctrl+C`/`Ctrl+V`, `Ctrl+D`), and Batch Delete (`Delete`).
+  - **Wireless Net Labels & Global Power Ports (`Element::NetLabel`)**: Place `Flag`, `VCC`, `GND`, `IN`, `OUT` ports to connect distant nodes cleanly without cross-canvas wires.
+  - **Manual Orthogonal Wire Routing (`OrthogonalEdge`)**: Selected wires show a draggable midpoint handle (8px grid snap, double-click resets) persisted in `CircuitIR.wireOffsets`.
+  - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation 100% flat and lossless.
+  - Crisp vertical-GND shunt symbols, T-junction solder dots, 28+ power/port/control/logic symbols, Undo/Redo, SVG vector export, and local project library.
 - **Multi-Pane Oscilloscope, Bode & Stability Dock**:
   - Split/merge synchronized `uPlot` panes, voltage/current/signal probe tool (`P`), waveform math calculator (`ƒx`), A/B dual cursors, FFT spectrum view, and CSV export.
   - **Interactive Bode Pole-Zero Designer & Live Op-Amp RC Preview**: Secondary menu in the Bode tab supporting Type I/II/III switching, clicking directly on the Bode plot to place `f_ugf / fz1 / fp1 / fz2 / fp2`, live green dashed overlay of predicted compensated loop gain $T_{\text{new}}(s)$, live SVG Op-Amp RC circuit & component value preview, and one-click Apply to the schematic's single `COMP` module.
-- **Live AI Agent & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent panel + live WebSocket sync so both the built-in Agent and external MCP clients (Claude / Cursor / Codex / Antigravity) share **100% tool parity (23 tools)** and draw, wire, compensate, run load/line step tests, optimize, and simulate directly on the live canvas.
+  - **Zero-Startup Dynamic Step Verifier**: POP-seeded Load Step & Line Step transient test with automated undershoot, overshoot, settling time, recovery excursion, and peak inductor current metrics.
+- **Live AI Agent & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent panel + live WebSocket sync so both the built-in Agent and external MCP clients (Claude / Cursor / Codex / Antigravity) share **100% tool parity (25 tools)** and draw, transform, package subcircuits, wire, compensate, run load/line step tests, optimize, and simulate directly on the live canvas.
 
 ---
 
@@ -37,7 +43,7 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
 - `crates/velopwl-ir` — CircuitIR 0.1.0 data model, JSON Schema snapshot, topology validation, and live IR editing operations.
 - `crates/velopwl-core` — MNA, BE/TR PWL transient solver, POP shooting, Floquet AC sweep, stability analyzer, Monte Carlo engine, Type I/II/III compensator synthesis, FFT, and parallel optimizer.
 - `crates/velopwl-importer` — Plain-text SPICE/SIMPLIS netlist importer + Datasheet-to-PWL fitting.
-- `crates/velopwl-mcp` — MCP stdio server (`JSON-RPC 2.0`) + headless CLI (**22 tools** with automatic live canvas forwarding to `velopwl-server`).
+- `crates/velopwl-mcp` — MCP stdio server (`JSON-RPC 2.0`) + headless CLI (**25 tools** with automatic live canvas forwarding to `velopwl-server`).
 - `crates/velopwl-server` — Axum REST + WebSocket backend (`/api/*`, `/ws/sim`, live canvas bridge `/api/canvas/tool`).
 - `web` — Vite + React 19 + TypeScript + `@xyflow/react` + `uPlot` EDA workbench.
 - `xtask` — Automated verification gates (`m0` through `m9`) and schema generator.
@@ -73,7 +79,9 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
 | `m5` | Generic probes, Pulse/PWL/Sin/VCVS/VCCS, efficiency & loss breakdown, closed-loop $T(s)$, Boost RHPZ & load step | PASS |
 | `m7` | 4-port coupled Transformer (Flyback), branch current sense `i(dev)`, PCMC slope compensation, A/B cursors & CSV export | PASS |
 | `m8` | Complementary Deadtime driver (Sync Buck), parallel Monte Carlo yield engine, Radix-2 FFT & vector SVG export | PASS |
-| `m9` | Unified Type I/II/III Compensator + interactive Bode pole-zero RC designer, saturating inductor, switching/$C_{\text{oss}}$ loss, 22 unified Human/AI tools (`design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`) | PASS |
+| `m9` | Unified Type I/II/III Compensator + interactive Bode pole-zero RC designer, saturating inductor, switching/$C_{\text{oss}}$ loss, unified Human/AI tools (`design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`) | PASS |
+| `m10` | Zero-startup POP-seeded Load Step & Line Step transient verifier (`run_step_response`) + 4-tab Analysis Dialog | PASS |
+| `m11` | CAD-grade schematic editor (rotate/mirror, marquee multi-select, copy/paste, NetLabel/Power ports, orthogonal wire waypoint drag, collapsible hierarchical Subcircuit macros + local library, 25 unified MCP/Agent tools) | PASS |
 
 Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
 
@@ -92,7 +100,7 @@ cd web; npm install; npm run build; cd ..
 Open `http://127.0.0.1:3001` once `velopwl-server` prints `VELOPWL_SERVER_LISTENING`.  
 For frontend hot-reload development: run `npm run dev` inside `web/` (Vite proxies `/api` and `/ws` to `127.0.0.1:3001`).
 
-### 2. MCP Configuration (`mcpServers` — 23 Tools)
+### 2. MCP Configuration (`mcpServers` — 25 Tools)
 
 Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so MCP commands draw and simulate live on the open web canvas):
 
@@ -110,8 +118,8 @@ Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so 
 }
 ```
 
-**Exposed 23 MCP & Live Agent Tools**:
-- **Live Canvas & Schematic (10)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
+**Exposed 25 MCP & Live Agent Tools**:
+- **Live Canvas & Schematic (12)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
 - **Simulation, Analysis & Design (13)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `run_step_response`, `import_model`
 
 ---

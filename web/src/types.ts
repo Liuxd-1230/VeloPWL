@@ -29,6 +29,21 @@ export interface CircuitElement {
   [key: string]: any;
 }
 
+export interface ElementLayout {
+  x?: number;
+  y?: number;
+  rot?: number;
+  flipX?: boolean;
+  flipY?: boolean;
+}
+
+export interface SubcircuitGroup {
+  id: string;
+  name: string;
+  members: string[];
+  collapsed: boolean;
+}
+
 export interface CircuitIR {
   schemaVersion: string;
   meta?: CircuitMeta;
@@ -38,6 +53,9 @@ export interface CircuitIR {
   signals?: string[];
   elements: CircuitElement[];
   analyses: Record<string, any>[];
+  layout?: Record<string, ElementLayout>;
+  wireOffsets?: Record<string, number>;
+  groups?: SubcircuitGroup[];
 }
 
 export interface ExampleEntry {

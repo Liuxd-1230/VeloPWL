@@ -93,6 +93,7 @@ fn signal_terms(e: &Element) -> Vec<&str> {
         Element::Compensator { out, vref, vfb, .. } => {
             vec![out.as_str(), vref.as_str(), vfb.as_str()]
         }
+        Element::NetLabel { net, .. } => vec![net.as_str()],
         Element::PwlSwitch {
             control: crate::model::SwitchControl::Signal { signal, .. },
             ..

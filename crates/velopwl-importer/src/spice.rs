@@ -438,6 +438,9 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
             metrics_window_cycles: 4,
             probes: vec!["v(vout)".into()],
         })],
+        layout: Default::default(),
+        wire_offsets: Default::default(),
+        groups: vec![],
     };
     let ne = elements.len();
     let nwarn = diagnostics.iter().filter(|d| d.code == "IMP-W001").count();

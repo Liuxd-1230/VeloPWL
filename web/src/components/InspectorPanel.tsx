@@ -1,5 +1,17 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Plus, RotateCcw, Sliders, Trash2, Wrench, X } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FlipHorizontal2,
+  FlipVertical2,
+  Plus,
+  RotateCcw,
+  RotateCw,
+  Sliders,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
 import type { CircuitElement, CircuitIR, Diagnostic } from "../types";
 import {
   formatSI,
@@ -26,6 +38,8 @@ interface InspectorPanelProps {
   onUpdateElementPin: (elId: string, field: string, value: string) => void;
   onRenameElement: (oldId: string, newId: string) => void;
   onDeleteElement: (elId: string) => void;
+  onRotateElement?: (elId: string) => void;
+  onFlipElement?: (elId: string, axis: "x" | "y") => void;
   onValidate: () => void;
   onSelectElement: (id: string | null) => void;
   onOpenCompDesigner?: () => void;
@@ -143,6 +157,8 @@ export function InspectorPanel({
   onUpdateElementPin,
   onRenameElement,
   onDeleteElement,
+  onRotateElement,
+  onFlipElement,
   onValidate,
   onSelectElement,
   onOpenCompDesigner,
@@ -573,6 +589,39 @@ export function InspectorPanel({
                 <span className="badge-soft">{selectedEl.kind}</span>
               </div>
               <div className="btn-group">
+                {onRotateElement && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onRotateElement(selectedEl.id)}
+                    title="顺时针旋转 90° (R)"
+                    aria-label="旋转90度"
+                  >
+                    <RotateCw size={13} />
+                  </button>
+                )}
+                {onFlipElement && (
+                  <>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onFlipElement(selectedEl.id, "x")}
+                      title="水平镜像 (X)"
+                      aria-label="水平镜像"
+                    >
+                      <FlipHorizontal2 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onFlipElement(selectedEl.id, "y")}
+                      title="垂直镜像 (Y)"
+                      aria-label="垂直镜像"
+                    >
+                      <FlipVertical2 size={13} />
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   className="icon-btn danger"
@@ -592,6 +641,30 @@ export function InspectorPanel({
                 </button>
               </div>
             </div>
+
+            {/* Net Label / Global Power Port role selector */}
+            {selectedEl.kind === "net_label" && (
+              <div className="el-section">
+                <div className="row">
+                  <span className="section-label" style={{ marginBottom: 0 }}>端口样式</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 112 }}
+                    value={String(selectedEl.role ?? "label")}
+                    onChange={(e) => {
+                      const role = e.target.value;
+                      onUpdateElementField(selectedEl.id, (el) => ({ ...el, role }));
+                    }}
+                  >
+                    <option value="label">网络标号 Flag</option>
+                    <option value="vcc">电源端口 VCC</option>
+                    <option value="gnd">参考地 GND</option>
+                    <option value="in">输入端口 IN</option>
+                    <option value="out">输出端口 OUT</option>
+                  </select>
+                </div>
+              </div>
+            )}
 
             {/* Waveform type selector for Vsource / Isource */}
             {(selectedEl.kind === "vsource" || selectedEl.kind === "isource") && (
