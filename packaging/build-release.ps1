@@ -32,8 +32,8 @@ if (-not $SkipBuild) {
     & npm.cmd --prefix (Join-Path $Root "web") run build
     if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
 
-    Write-Host "==> Building Rust release binaries (velopwl-server, velopwl-mcp)..." -ForegroundColor Cyan
-    & cargo build --release -p velopwl-server -p velopwl-mcp
+    Write-Host "==> Building Rust release binaries (VeloPWL desktop, velopwl-server, velopwl-mcp)..." -ForegroundColor Cyan
+    & cargo build --release -p velopwl-desktop -p velopwl-server -p velopwl-mcp
     if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
 }
 
@@ -43,6 +43,7 @@ $StageRoot = Join-Path $OutDir "stage\VeloPWL"
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
 
+Copy-Item (Join-Path $Root "target\release\VeloPWL.exe") $StageRoot
 Copy-Item (Join-Path $Root "target\release\velopwl-server.exe") $StageRoot
 Copy-Item (Join-Path $Root "target\release\velopwl-mcp.exe") $StageRoot
 Copy-Item (Join-Path $Root "packaging\windows\VeloPWL.vbs") $StageRoot
@@ -104,7 +105,7 @@ $Manifest = [ordered]@{
     tag = $Tag
     published_at = $PublishedAt
     release_url = "https://github.com/$Repo/releases/tag/$Tag"
-    notes = "VeloPWL $Tag — Community Plugin System (Plugin SDK v1 + COT Toolkit & Snubber/Thermal plugins), folder-based schematic manager with delete & collapsed Defaults folder, sculpted precision-instrument UI with visual color-coded model & thinking-level pills."
+    notes = "VeloPWL $Tag — Native Windows WebView2 Desktop App (VeloPWL.exe) with simultaneous browser debugging, full-page & popout Scope/Bode view (1/2/3), Keyboard Shortcuts cheatsheet (?), 8px/16px dual-grid snap, and Community Plugin System."
     windows_x86_64 = [ordered]@{
         name = $ZipName
         url = "$BaseDl/$ZipName"

@@ -1373,6 +1373,39 @@ async fn api_export_netlist(
     Ok(Json(res))
 }
 
+/// Locate bundled static `web/` or dev `web/dist/` directory relative to the running executable or CWD.
+pub fn discover_static_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("VELOPWL_STATIC_DIR") {
+        let p = PathBuf::from(d);
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join("web"), dir.join("web").join("dist")] {
+                if cand.join("index.html").is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
+                let dev_dist = repo_root.join("web").join("dist");
+                if dev_dist.join("index.html").is_file() {
+                    return Some(dev_dist);
+                }
+            }
+        }
+    }
+    let cwd_dist = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("web")
+        .join("dist");
+    if cwd_dist.join("index.html").is_file() {
+        return Some(cwd_dist);
+    }
+    None
+}
+
 pub fn build_router(static_dir: Option<PathBuf>) -> Router {
     let state = AppState::new();
     let api = Router::new()

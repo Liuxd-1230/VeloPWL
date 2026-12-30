@@ -627,7 +627,7 @@ fn spawn_windows_swap_script(
     use std::os::windows::process::CommandExt;
 
     let pid = std::process::id();
-    let exe_path = install_dir.join("velopwl-server.exe");
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| install_dir.join("VeloPWL.exe"));
     let orig_args: Vec<String> = std::env::args().skip(1).collect();
     let ps_args_literal = orig_args
         .iter()
@@ -657,7 +657,7 @@ $bakDir = Join-Path $installDir '.update-backup'
 if (Test-Path $bakDir) {{ Remove-Item -Recurse -Force $bakDir }}
 New-Item -ItemType Directory -Force -Path $bakDir | Out-Null
 
-$items = @('velopwl-server.exe', 'velopwl-mcp.exe', 'web', 'examples', 'plugins', 'LICENSE', 'README.md')
+$items = @('VeloPWL.exe', 'velopwl-server.exe', 'velopwl-mcp.exe', 'web', 'examples', 'plugins', 'LICENSE', 'README.md')
 try {{
     foreach ($item in $items) {{
         $src = Join-Path $payloadDir $item

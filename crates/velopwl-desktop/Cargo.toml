@@ -1,0 +1,16 @@
+[package]
+name = "velopwl-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "VeloPWL"
+path = "src/main.rs"
+
+[dependencies]
+velopwl-server = { path = "../velopwl-server" }
+axum = { version = "0.8" }
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+tao = "0.30"
+wry = "0.47"

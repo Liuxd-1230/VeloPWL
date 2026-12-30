@@ -13,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   ImageDown,
+  Keyboard,
   Moon,
   MoreHorizontal,
   MousePointer2,
@@ -20,14 +21,17 @@ import {
   Play,
   Puzzle,
   Redo2,
+  Rows2,
   Save,
   Settings2,
   SlidersHorizontal,
+  Square,
   Sun,
   SunMoon,
   Trash2,
   Undo2,
   Wand2,
+  Waves,
 } from "lucide-react";
 import {
   apiAc,
@@ -50,6 +54,7 @@ import { JsonEditorDialog } from "./components/JsonEditorDialog";
 import { ModalDialog } from "./components/ModalDialog";
 import { PluginManagerDialog } from "./components/PluginManagerDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
+import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WaveformDock } from "./components/WaveformDock";
@@ -202,6 +207,17 @@ export default function App() {
   const [tool, setTool] = useState<"select" | "probe">("select");
   const [probeSubMode, setProbeSubMode] = useState<ProbeSubMode>("auto");
 
+  const [viewLayout, setViewLayout] = useState<"schematic" | "split" | "scope">(() => {
+    try {
+      const p = new URLSearchParams(window.location.search).get("view");
+      if (p === "scope") return "scope";
+      if (p === "schematic") return "schematic";
+    } catch {
+      // ignore
+    }
+    return "split";
+  });
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
   const [dockH, setDockH] = useState(310);
   const [dockTab, setDockTab] = useState<"scope" | "bode" | "stability">("scope");
@@ -537,6 +553,66 @@ export default function App() {
     [circuit, selectedId, commitCircuitEdit]
   );
 
+  // Broadcast live waveform/circuit state across windows (for popped-out independent Scope window)
+  const isPopoutScope = useMemo(() => {
+    try {
+      return new URLSearchParams(window.location.search).get("view") === "scope";
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const ch = new BroadcastChannel("velopwl-scope-sync");
+    if (isPopoutScope) {
+      ch.postMessage({ type: "request_snapshot" });
+      ch.onmessage = (ev) => {
+        const d = ev.data;
+        if (!d || d.type !== "snapshot") return;
+        if (d.circuit) setCircuit(d.circuit);
+        if (d.pop !== undefined) setPop(d.pop);
+        if (d.transient !== undefined) setTransient(d.transient);
+        if (d.ac !== undefined) setAc(d.ac);
+        if (d.stability !== undefined) setStability(d.stability);
+        if (Array.isArray(d.traces)) setTraces(d.traces);
+        if (typeof d.paneCount === "number") setPaneCount(d.paneCount);
+      };
+    } else {
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === "request_snapshot") {
+          ch.postMessage({
+            type: "snapshot",
+            circuit,
+            pop,
+            transient,
+            ac,
+            stability,
+            traces,
+            paneCount,
+          });
+        }
+      };
+    }
+    return () => ch.close();
+  }, [isPopoutScope, circuit, pop, transient, ac, stability, traces, paneCount]);
+
+  useEffect(() => {
+    if (isPopoutScope || typeof BroadcastChannel === "undefined") return;
+    const ch = new BroadcastChannel("velopwl-scope-sync");
+    ch.postMessage({
+      type: "snapshot",
+      circuit,
+      pop,
+      transient,
+      ac,
+      stability,
+      traces,
+      paneCount,
+    });
+    ch.close();
+  }, [isPopoutScope, circuit, pop, transient, ac, stability, traces, paneCount]);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -556,10 +632,33 @@ export default function App() {
         return;
       }
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === "?" || (ev.key === "/" && ev.shiftKey)) {
+        ev.preventDefault();
+        setShowShortcuts((v) => !v);
+        return;
+      }
+      if (ev.key === "1") {
+        setViewLayout("schematic");
+        setDockOpen(false);
+        return;
+      }
+      if (ev.key === "2") {
+        setViewLayout("split");
+        setDockOpen(true);
+        return;
+      }
+      if (ev.key === "3") {
+        setViewLayout("scope");
+        setDockOpen(true);
+        return;
+      }
       if (ev.key === "v" || ev.key === "V") setTool("select");
       if (ev.key === "p" || ev.key === "P") setTool("probe");
       if ((ev.key === "r" || ev.key === "R") && !selectedId) run();
-      if (ev.key === "Escape") setSelectedId(null);
+      if (ev.key === "Escape") {
+        setSelectedId(null);
+        setShowShortcuts(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1427,6 +1526,45 @@ export default function App() {
           </button>
         </div>
 
+        <div className="view-seg" role="tablist" aria-label="工作区视图分页">
+          <button
+            type="button"
+            className={viewLayout === "schematic" ? "active" : ""}
+            onClick={() => {
+              setViewLayout("schematic");
+              setDockOpen(false);
+            }}
+            title="原理图整页 (1)"
+            aria-label="原理图整页"
+          >
+            <Square size={12} /> 图纸
+          </button>
+          <button
+            type="button"
+            className={viewLayout === "split" ? "active" : ""}
+            onClick={() => {
+              setViewLayout("split");
+              setDockOpen(true);
+            }}
+            title="上下分屏 (2)"
+            aria-label="分屏视图"
+          >
+            <Rows2 size={12} /> 分屏
+          </button>
+          <button
+            type="button"
+            className={viewLayout === "scope" ? "active" : ""}
+            onClick={() => {
+              setViewLayout("scope");
+              setDockOpen(true);
+            }}
+            title="波形 / 波特图独立整页 (3)"
+            aria-label="波形整页"
+          >
+            <Waves size={12} /> 波形
+          </button>
+        </div>
+
         <div className="spacer" />
 
         <div className="status-strip">
@@ -1498,6 +1636,16 @@ export default function App() {
             aria-label="Agent"
           >
             <Bot size={15} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setShowShortcuts(true)}
+            title="快捷键速查 (?)"
+            aria-label="快捷键"
+          >
+            <Keyboard size={15} />
           </button>
 
           <button
@@ -1649,7 +1797,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.3.0"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.0"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -1663,10 +1811,14 @@ export default function App() {
       </header>
 
       <main className="workspace">
-        <div
-          className="stage-area"
-          style={{ paddingBottom: dockOpen ? dockH : 38 }}
-        >
+        {viewLayout !== "scope" && (
+          <div
+            className="stage-area"
+            style={{
+              paddingBottom:
+                viewLayout === "schematic" ? 0 : dockOpen ? dockH : 38,
+            }}
+          >
           {viewSettings.showPalette && (
             <ComponentPalette
               selectedId={selectedId}
@@ -1758,10 +1910,23 @@ export default function App() {
             />
           )}
         </div>
+        )}
 
-        <WaveformDock
-          open={dockOpen}
-          height={dockH}
+        {viewLayout !== "schematic" && (
+          <WaveformDock
+            open={viewLayout === "scope" ? true : dockOpen}
+            fullPage={viewLayout === "scope"}
+            onToggleFullPage={() =>
+              setViewLayout((v) => (v === "scope" ? "split" : "scope"))
+            }
+            onPopoutWindow={() => {
+              window.open(
+                `${window.location.origin}/?view=scope`,
+                "velopwl-scope-window",
+                "width=1280,height=780"
+              );
+            }}
+            height={dockH}
           tab={dockTab}
           scopeSource={scopeSource}
           pop={pop}
@@ -1815,6 +1980,7 @@ export default function App() {
           onAcOptsChange={setAcOpts}
           onRunAc={(opts) => void runAcOnly(opts)}
         />
+        )}
       </main>
 
       <DesignWizardDialog
@@ -2078,6 +2244,11 @@ export default function App() {
           }
         }}
         onPluginCountChange={setPluginCount}
+      />
+
+      <ShortcutsDialog
+        open={showShortcuts}
+        onClose={() => setShowShortcuts(false)}
       />
 
       <UpdateDialog

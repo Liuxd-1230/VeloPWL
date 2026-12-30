@@ -7,7 +7,10 @@ import {
   ChevronUp,
   Columns2,
   Download,
+  ExternalLink,
   Layers,
+  Maximize2,
+  Minimize2,
   Plus,
   RefreshCw,
   Rows2,
@@ -76,6 +79,9 @@ interface WaveformDockProps {
   onCompDesignerOpenChange: (open: boolean) => void;
   onApplyCompensator: (state: CompDesignState) => void;
   onOpenStepTest?: () => void;
+  fullPage?: boolean;
+  onToggleFullPage?: () => void;
+  onPopoutWindow?: () => void;
   onToggleOpen: () => void;
   onResize: (h: number) => void;
   onTabChange: (t: "scope" | "bode" | "stability") => void;
@@ -199,6 +205,9 @@ export function WaveformDock({
   onCompDesignerOpenChange,
   onApplyCompensator,
   onOpenStepTest,
+  fullPage = false,
+  onToggleFullPage,
+  onPopoutWindow,
   onToggleOpen,
   onResize,
   onTabChange,
@@ -672,29 +681,36 @@ export function WaveformDock({
     URL.revokeObjectURL(url);
   }
 
+  const effectiveOpen = fullPage || open;
+
   return (
-    <section className="dock" style={{ height: open ? height : 38 }}>
-      <div
-        className="dock-handle"
-        role="separator"
-        aria-orientation="horizontal"
-        aria-label="调整底部示波器高度"
-        onMouseDown={(e) => {
-          e.preventDefault();
-          const y0 = e.clientY;
-          const h0 = height;
-          const onMove = (ev: MouseEvent) => {
-            const next = Math.max(190, Math.min(window.innerHeight - 140, h0 + y0 - ev.clientY));
-            onResize(next);
-          };
-          const onUp = () => {
-            window.removeEventListener("mousemove", onMove);
-            window.removeEventListener("mouseup", onUp);
-          };
-          window.addEventListener("mousemove", onMove);
-          window.addEventListener("mouseup", onUp);
-        }}
-      />
+    <section
+      className={`dock ${fullPage ? "dock-fullpage" : ""}`}
+      style={fullPage ? undefined : { height: open ? height : 38 }}
+    >
+      {!fullPage && (
+        <div
+          className="dock-handle"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="调整底部示波器高度"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            const y0 = e.clientY;
+            const h0 = height;
+            const onMove = (ev: MouseEvent) => {
+              const next = Math.max(190, Math.min(window.innerHeight - 140, h0 + y0 - ev.clientY));
+              onResize(next);
+            };
+            const onUp = () => {
+              window.removeEventListener("mousemove", onMove);
+              window.removeEventListener("mouseup", onUp);
+            };
+            window.addEventListener("mousemove", onMove);
+            window.addEventListener("mouseup", onUp);
+          }}
+        />
+      )}
 
       {/* Row 1: Mode switcher + Trace controls / AC controls */}
       <div className="dock-head">
@@ -1013,19 +1029,45 @@ export function WaveformDock({
           </span>
         ) : null}
 
-        <button
-          type="button"
-          className="btn btn-xs"
-          onClick={onToggleOpen}
-          aria-expanded={open}
-        >
-          {open ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
-          {open ? "折叠" : "展开"}
-        </button>
+        {onToggleFullPage && (
+          <button
+            type="button"
+            className={`btn btn-xs ${fullPage ? "primary" : ""}`}
+            onClick={onToggleFullPage}
+            title={fullPage ? "返回上下分屏 (2)" : "单独分成整页查看波形与波特图 (3)"}
+          >
+            {fullPage ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            {fullPage ? "分屏" : "整页"}
+          </button>
+        )}
+
+        {onPopoutWindow && !fullPage && (
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={onPopoutWindow}
+            title="在独立新窗口打开实时同步波形页（适合双屏）"
+            aria-label="独立窗口打开波形"
+          >
+            <ExternalLink size={12} />
+          </button>
+        )}
+
+        {!fullPage && (
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={onToggleOpen}
+            aria-expanded={open}
+          >
+            {open ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            {open ? "折叠" : "展开"}
+          </button>
+        )}
       </div>
 
       {/* Sub-bar: Traces + Transient settings + Math Calculator */}
-      {open && tab === "scope" && (
+      {effectiveOpen && tab === "scope" && (
         <div className="dock-subbar">
           <div className="trace-list">
             {resolvedTraces.map(({ trace, color }) => (
@@ -1145,7 +1187,7 @@ export function WaveformDock({
         </div>
       )}
 
-      {open && tab === "scope" && showRuler && activeWave && (
+      {effectiveOpen && tab === "scope" && showRuler && activeWave && (
         <div className="calc-bar numeric">
           <span className="muted">A/B 标尺</span>
           <button
@@ -1209,7 +1251,7 @@ export function WaveformDock({
         </div>
       )}
 
-      {open && tab === "scope" && showCalc && (
+      {effectiveOpen && tab === "scope" && showCalc && (
         <div className="calc-bar">
           <span className="muted">ƒx</span>
           <input
@@ -1252,7 +1294,7 @@ export function WaveformDock({
         </div>
       )}
 
-      {open && (
+      {effectiveOpen && (
         <div className="dock-body">
           {tab === "scope" ? (
             <>

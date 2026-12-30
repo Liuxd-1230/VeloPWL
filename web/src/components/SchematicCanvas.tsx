@@ -26,6 +26,7 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   FolderArchive,
+  Grid3x3,
   Layers,
   Maximize2,
   RotateCcw,
@@ -136,6 +137,24 @@ export function SchematicCanvas({
 }: SchematicCanvasProps) {
   const [customPos, setCustomPos] = useState<Record<string, { x: number; y: number }>>({});
   const [boxSelect, setBoxSelect] = useState(false);
+  const [gridSize, setGridSize] = useState<8 | 16>(() => {
+    try {
+      return localStorage.getItem("velopwl.gridSize") === "8" ? 8 : 16;
+    } catch {
+      return 16;
+    }
+  });
+  const toggleGridSize = () => {
+    setGridSize((g) => {
+      const next: 8 | 16 = g === 16 ? 8 : 16;
+      try {
+        localStorage.setItem("velopwl.gridSize", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectedEdge, setSelectedEdge] = useState<{
     id: string;
@@ -488,7 +507,7 @@ export function SchematicCanvas({
         edgeTypes={edgeTypes}
         connectionMode={ConnectionMode.Loose}
         snapToGrid
-        snapGrid={[16, 16]}
+        snapGrid={[gridSize, gridSize]}
         selectionOnDrag={boxSelect}
         panOnDrag={boxSelect ? [1, 2] : true}
         selectionMode={SelectionMode.Partial}
@@ -521,7 +540,7 @@ export function SchematicCanvas({
         maxZoom={2.2}
         proOptions={{ hideAttribution: true }}
       >
-        <Background gap={16} size={1} color="var(--dot)" />
+        <Background gap={gridSize} size={1} color="var(--dot)" />
         <AutoFitOnCircuitChange signature={circuitNameSig} />
         <Controls position="bottom-left" showInteractive={false} />
         {viewSettings.showMinimap && (
@@ -565,9 +584,17 @@ export function SchematicCanvas({
               setCustomPos({});
               onResetLayout();
             }}
-            title="执行 Sugiyama 分层智能自动排布与正交通道避障布线（清除凌乱坐标与手工拐点）"
+            title="智能自动排布与通道避障布线"
           >
-            <RotateCcw size={12} /> 智能重排
+            <RotateCcw size={12} /> 重排
+          </button>
+          <button
+            type="button"
+            className={`btn btn-xs numeric ${gridSize === 8 ? "primary" : ""}`}
+            onClick={toggleGridSize}
+            title={`切换网格吸附粒度：当前 ${gridSize}px（${gridSize === 16 ? "12pt 主网格" : "6pt 精细半网格"}）`}
+          >
+            <Grid3x3 size={11} /> {gridSize}px
           </button>
 
           {selectedElementIds.length > 0 && (
