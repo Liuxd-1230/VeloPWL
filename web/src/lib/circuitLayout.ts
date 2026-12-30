@@ -58,19 +58,21 @@ const CONTROL_KINDS = new Set([
   "xor",
   "not",
   "sr_latch",
+  "deadtime",
 ]);
 
 export function isControlElement(el: CircuitElement): boolean {
   if (CONTROL_KINDS.has(el.kind)) return true;
+  const uid = el.id.toUpperCase();
   if (
     el.kind === "vsource" &&
-    (el.id.toUpperCase().includes("REF") || el.id.toUpperCase().includes("CLK"))
+    (uid.includes("REF") || uid.includes("CLK") || uid.includes("PWM"))
   ) {
     return true;
   }
   if (
     el.kind === "resistor" &&
-    (el.id.toUpperCase().includes("REF") || el.id.toUpperCase().includes("CLK"))
+    (uid.includes("REF") || uid.includes("CLK") || uid.includes("PWM"))
   ) {
     return true;
   }
@@ -172,6 +174,14 @@ export function getElementPins(el: CircuitElement, ground: string): {
         signalOutputs.push(el.out);
       }
       if (el.out_bar) signalOutputs.push(el.out_bar);
+      break;
+    case "deadtime":
+      if (el.in) signalInputs.push(el.in);
+      if (el.out_hi) {
+        signalOutput = el.out_hi;
+        signalOutputs.push(el.out_hi);
+      }
+      if (el.out_lo) signalOutputs.push(el.out_lo);
       break;
   }
 
@@ -288,6 +298,8 @@ export function describeElement(
       return { primary: "NOT", secondary: `¬${el.in} → ${el.out}` };
     case "sr_latch":
       return { primary: "SR-FF", secondary: `S:${el.set} R:${el.reset} → ${el.out}` };
+    case "deadtime":
+      return { primary: `DT ${formatSI(r(el.t_dead), "s", 2)}`, secondary: `${el.in} → H/L` };
     default:
       return { primary: el.kind, secondary: "" };
   }
@@ -346,9 +358,14 @@ export function buildCircuitGraph(
   }
 
   const positions = new Map<string, { x: number; y: number }>();
-  const isBoostLike = powerEls.some(
-    (e) => e.kind === "pwl_switch" && (e.p === gnd || e.n === gnd)
+  // Sync-Buck half-bridge has BOTH a high-side switch (vin->sw) AND a low-side switch (sw->gnd),
+  // whereas Boost only has a low-side switch (sw->gnd) without a high-side switch.
+  const hasHighSideSwitch = powerEls.some(
+    (e) => e.kind === "pwl_switch" && e.p !== gnd && e.n !== gnd
   );
+  const isBoostLike =
+    !hasHighSideSwitch &&
+    powerEls.some((e) => e.kind === "pwl_switch" && (e.p === gnd || e.n === gnd));
 
   // Classify power elements into clean left-to-right textbook rail stations:
   // x=90: input shunt (V1)
@@ -398,6 +415,7 @@ export function buildCircuitGraph(
 
   // Position power stage elements with mathematically aligned rail Y & shunt X
   const hasTransformer = powerEls.some((e) => e.kind === "transformer");
+  const extraMidSpread = Math.max(0, midShunts.length - 1) * 115;
   inputShunts.forEach((el, i) => {
     const cx = 84 + i * 110;
     positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
@@ -412,15 +430,21 @@ export function buildCircuitGraph(
       const cx = 175 + i * 100;
       positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y + 30 });
     } else {
-      const cx = 335 + i * 110;
+      const cx = 335 + i * 115;
       positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
     }
   });
   seriesStage2.forEach((el, i) => {
-    const xPos = hasTransformer ? 395 : midShunts.length > 0 ? 415 : 325;
+    const xPos = hasTransformer ? 395 : midShunts.length > 0 ? 415 + extraMidSpread : 325;
     positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
   });
-  const outStartX = hasTransformer ? 560 : midShunts.length > 0 ? 585 : seriesStage2.length > 0 ? 495 : 350;
+  const outStartX = hasTransformer
+    ? 560
+    : midShunts.length > 0
+      ? 585 + extraMidSpread
+      : seriesStage2.length > 0
+        ? 495
+        : 350;
   outShunts.forEach((el, i) => {
     const cx = outStartX + i * 145;
     positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
@@ -436,6 +460,10 @@ export function buildCircuitGraph(
     if (pins.signalOutput) producerOf.set(pins.signalOutput, { id: el.id, handle: "pin:out" });
     if (el.kind === "sr_latch" && el.out_bar) {
       producerOf.set(el.out_bar, { id: el.id, handle: "pin:out_bar" });
+    }
+    if (el.kind === "deadtime") {
+      if (el.out_hi) producerOf.set(el.out_hi, { id: el.id, handle: "pin:out_hi" });
+      if (el.out_lo) producerOf.set(el.out_lo, { id: el.id, handle: "pin:out_lo" });
     }
     if (el.kind === "vsource" && el.p && el.p !== gnd) {
       producerOf.set(el.p, { id: el.id, handle: "pin:p" });

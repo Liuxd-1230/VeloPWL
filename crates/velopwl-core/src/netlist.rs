@@ -358,6 +358,16 @@ pub enum ControlBlock {
         vol: f64,
         init_high: bool,
     },
+    Deadtime {
+        id: String,
+        inp: SignalRef,
+        out_hi: usize,
+        out_lo: usize,
+        t_dead: f64,
+        vth: f64,
+        voh: f64,
+        vol: f64,
+    },
 }
 
 impl ControlBlock {
@@ -370,7 +380,8 @@ impl ControlBlock {
             | ControlBlock::Integrator { id, .. }
             | ControlBlock::Comparator { id, .. }
             | ControlBlock::Logic { id, .. }
-            | ControlBlock::SrLatch { id, .. } => id,
+            | ControlBlock::SrLatch { id, .. }
+            | ControlBlock::Deadtime { id, .. } => id,
         }
     }
 }
@@ -1199,6 +1210,27 @@ impl Netlist {
                         init_high: *init_high,
                     });
                 }
+                Element::Deadtime {
+                    id,
+                    input,
+                    out_hi,
+                    out_lo,
+                    t_dead,
+                    vth,
+                    voh,
+                    vol,
+                } => {
+                    controls.push(ControlBlock::Deadtime {
+                        id: id.clone(),
+                        inp: sref(input)?,
+                        out_hi: sout(out_hi)?,
+                        out_lo: sout(out_lo)?,
+                        t_dead: eval(t_dead, &ir.parameters)?,
+                        vth: *vth,
+                        voh: *voh,
+                        vol: *vol,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1322,6 +1354,18 @@ impl Netlist {
     }
 
     pub fn eval_signals(&self, x: &[f64], t: f64, integrator_y: &[f64], comp_high: &[bool]) -> Vec<f64> {
+        self.eval_signals_full(x, t, integrator_y, comp_high, &[], &[])
+    }
+
+    pub fn eval_signals_full(
+        &self,
+        x: &[f64],
+        t: f64,
+        integrator_y: &[f64],
+        comp_high: &[bool],
+        dt_in_high: &[bool],
+        dt_edge_time: &[f64],
+    ) -> Vec<f64> {
         let mut y = vec![f64::NAN; self.signals.len()];
         for (bi, b) in self.controls.iter().enumerate() {
             match b {
@@ -1360,6 +1404,20 @@ impl Netlist {
                     if let Some(qb) = out_bar {
                         y[*qb] = if q { *vol } else { *voh };
                     }
+                }
+                ControlBlock::Deadtime {
+                    out_hi,
+                    out_lo,
+                    t_dead,
+                    voh,
+                    vol,
+                    ..
+                } => {
+                    let in_hi = dt_in_high.get(bi).copied().unwrap_or(false);
+                    let edge_t = dt_edge_time.get(bi).copied().unwrap_or(f64::NEG_INFINITY);
+                    let ready = t >= edge_t + *t_dead - 1e-13;
+                    y[*out_hi] = if in_hi && ready { *voh } else { *vol };
+                    y[*out_lo] = if !in_hi && ready { *voh } else { *vol };
                 }
                 _ => {}
             }
@@ -1564,12 +1622,21 @@ impl Netlist {
         }) {
             return Some(p);
         }
-        self.controls.iter().find_map(|c| {
+        if let Some(p) = self.controls.iter().find_map(|c| {
             if let ControlBlock::Sawtooth { freq, .. } = c {
                 Some(1.0 / *freq)
             } else {
                 None
             }
+        }) {
+            return Some(p);
+        }
+        self.devices.iter().find_map(|d| match d {
+            Device::Vsource {
+                waveform: WaveformSpec::Pulse { period, .. },
+                ..
+            } if *period > 0.0 => Some(*period),
+            _ => None,
         })
     }
 

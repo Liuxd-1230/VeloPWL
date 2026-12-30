@@ -84,6 +84,12 @@ fn signal_terms(e: &Element) -> Vec<&str> {
             }
             v
         }
+        Element::Deadtime {
+            input,
+            out_hi,
+            out_lo,
+            ..
+        } => vec![input.as_str(), out_hi.as_str(), out_lo.as_str()],
         Element::PwlSwitch {
             control: crate::model::SwitchControl::Signal { signal, .. },
             ..
@@ -170,6 +176,7 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
         Element::Gain { k, .. } => vec![k],
         Element::Limiter { lo, hi, .. } => vec![lo, hi],
         Element::Integrator { k, .. } => vec![k],
+        Element::Deadtime { t_dead, .. } => vec![t_dead],
         _ => Vec::new(),
     }
 }
@@ -466,6 +473,13 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                         if v < 0.0 {
                             out.push(Diagnostic::error("IR-E009", format!("{id}: dcr must be >= 0")));
                         }
+                    }
+                }
+            }
+            Element::Deadtime { id, t_dead, .. } => {
+                if let Ok(v) = t_dead.eval(&ir.parameters) {
+                    if v < 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: t_dead must be >= 0")));
                     }
                 }
             }

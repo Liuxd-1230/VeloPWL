@@ -311,6 +311,20 @@ pub enum Element {
         #[serde(default)]
         init_high: bool,
     },
+    Deadtime {
+        id: String,
+        #[serde(rename = "in")]
+        input: String,
+        out_hi: String,
+        out_lo: String,
+        t_dead: NumExpr,
+        #[serde(default = "default_logic_vth")]
+        vth: f64,
+        #[serde(default = "default_logic_voh")]
+        voh: f64,
+        #[serde(default)]
+        vol: f64,
+    },
 }
 
 pub fn default_logic_vth() -> f64 {
@@ -409,7 +423,8 @@ impl Element {
             | Element::Nor { id, .. }
             | Element::Xor { id, .. }
             | Element::Not { id, .. }
-            | Element::SrLatch { id, .. } => id,
+            | Element::SrLatch { id, .. }
+            | Element::Deadtime { id, .. } => id,
         }
     }
 }

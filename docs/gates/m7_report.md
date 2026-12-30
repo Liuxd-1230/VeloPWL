@@ -2,7 +2,7 @@
 
 - status: **PASS**
 - generated_by: `cargo xtask gate m7`
-- epoch_secs: 1798595272
+- epoch_secs: 1798596775
 
 ## G1 Isolated Flyback 48V->12V CCM (native Transformer)
 - Vout=11.4232 V, mode=CCM, eff=95.06%, RHPZ detected=true

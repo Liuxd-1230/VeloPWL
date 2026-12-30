@@ -191,13 +191,40 @@ const LIVE_TOOLS = [
       parameters: { type: "object", properties: {} },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "run_monte_carlo",
+      description: "Run parallel Monte Carlo tolerance & worst-case corner yield analysis across parameter tolerances.",
+      parameters: {
+        type: "object",
+        properties: {
+          tolerances: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                param: { type: "string" },
+                tolerancePct: { type: "number" },
+                distribution: { type: "string", enum: ["gaussian", "uniform"] },
+              },
+              required: ["param", "tolerancePct"],
+            },
+          },
+          samples: { type: "integer" },
+          includeStability: { type: "boolean" },
+        },
+        required: ["tolerances"],
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the live EDA Agent inside VeloPWL (a PWL power electronics simulator).
-You can directly read, draw, wire, add ports, edit parameters, run simulations, and audit stability on the user's live schematic canvas via function tools.
+You can directly read, draw, wire, add ports, edit parameters, run simulations, audit stability, and run Monte Carlo tolerance analysis on the user's live schematic canvas via function tools.
 Always respond concisely in Chinese.
 When asked to build or modify a circuit, call the live canvas tools (new_schematic / add_element / update_element / connect_pins / add_port / set_parameter / run_simulation) step by step so the user watches the schematic and waveforms update in real time.
-Supported element kinds: resistor, capacitor (supports esr, esl), inductor (supports dcr), diode, pwl_switch, vsource, isource, vcvs, vccs, sawtooth, summer, gain, integrator, limiter, comparator, and, or, nand, nor, xor, not, sr_latch.`;
+Supported element kinds: resistor, capacitor (supports esr, esl), inductor (supports dcr), transformer (p1/n1/p2/n2, n_ratio, lm, lk, dcr), diode, pwl_switch, vsource, isource, vcvs, vccs, sawtooth, summer, gain, integrator, limiter, comparator, and, or, nand, nor, xor, not, sr_latch, deadtime (in, out_hi, out_lo, t_dead).`;
 
 export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const [tab, setTab] = useState<"chat" | "config">("chat");
@@ -516,7 +543,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           <div className="el-section">
             <div className="row" style={{ marginBottom: 6 }}>
               <span className="section-label" style={{ marginBottom: 0 }}>
-                MCP 实时画布接入（17 个工具）
+                MCP 实时画布接入（18 个工具）
               </span>
               <button type="button" className="btn btn-xs" onClick={handleCopyMcp}>
                 {copiedMcp ? <Check size={11} /> : <Copy size={11} />}
@@ -530,7 +557,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
             <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
               <strong>画布绘图：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · connect_pins · add_port · set_parameter · run_simulation
               <br />
-              <strong>分析仿真：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · import_model
+              <strong>分析仿真：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · import_model
             </div>
           </div>
         </div>

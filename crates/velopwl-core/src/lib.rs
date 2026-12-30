@@ -4,6 +4,7 @@ pub mod ac;
 pub mod integrate;
 pub mod metrics;
 pub mod mna;
+pub mod montecarlo;
 pub mod netlist;
 pub mod pop;
 pub mod stability;

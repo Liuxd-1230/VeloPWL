@@ -5,16 +5,20 @@ import {
   Crosshair,
   Download,
   FilePlus2,
+  FolderOpen,
+  ImageDown,
   Moon,
   MoreHorizontal,
   MousePointer2,
   PanelLeft,
   Play,
   Redo2,
+  Save,
   Settings2,
   SlidersHorizontal,
   Sun,
   SunMoon,
+  Trash2,
   Undo2,
 } from "lucide-react";
 import { apiAc, apiCanvasSync, apiPop, apiStability, apiTransient, apiValidate, getExamples } from "./api";
@@ -27,6 +31,8 @@ import { ModalDialog } from "./components/ModalDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
 import { SweepDialog } from "./components/SweepDialog";
 import { WaveformDock } from "./components/WaveformDock";
+import { exportSchematicSvg } from "./lib/exportSvg";
+import { deleteLocalProject, listLocalProjects, saveLocalProject, type SavedProject } from "./lib/projects";
 import {
   connectElementPins,
   createElementInCircuit,
@@ -199,6 +205,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [savedProjects, setSavedProjects] = useState<SavedProject[]>(() => listLocalProjects());
   const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
   const [newName, setNewName] = useState("my-converter");
   const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
@@ -622,6 +629,12 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleSaveToLocalProjects = () => {
+    if (!circuit) return;
+    const projName = circuit.meta?.name || exId || `project-${Date.now()}`;
+    setSavedProjects(saveLocalProject(projName, circuit));
+  };
+
   const activateCircuit = (id: string, cir: CircuitIR) => {
     const trDef = defaultTracesFor(cir);
     const tcDef = defaultTransientCfgFor(cir);
@@ -1001,7 +1014,16 @@ export default function App() {
                     setShowSweep(true);
                   }}
                 >
-                  <SlidersHorizontal size={13} /> 参数扫描
+                  <SlidersHorizontal size={13} /> 扫描 / 蒙特卡洛
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    handleSaveToLocalProjects();
+                  }}
+                >
+                  <Save size={13} /> 存至本地工程库
                 </button>
                 <button
                   type="button"
@@ -1010,7 +1032,16 @@ export default function App() {
                     handleSaveSchematic();
                   }}
                 >
-                  <Download size={13} /> 保存原理图 (.json)
+                  <Download size={13} /> 下载原理图 (.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    exportSchematicSvg(circuit?.meta?.name || exId || "schematic");
+                  }}
+                >
+                  <ImageDown size={13} /> 导出原理图 (.svg)
                 </button>
                 <button
                   type="button"
@@ -1194,8 +1225,8 @@ export default function App() {
       <ModalDialog
         open={showNewModal}
         onClose={() => setShowNewModal(false)}
-        title="新建原理图"
-        subtitle="从空白电路或常见功率拓扑起步，也可随时打开 Agent 用自然语言实时搭建"
+        title="新建 / 打开工程"
+        subtitle="从模板起步、加载本地工程库，或打开 Agent 用自然语言实时搭建"
       >
         <div className="param-list">
           <label className="field">
@@ -1211,7 +1242,7 @@ export default function App() {
           <div className="tpl-grid">
             {[
               { id: "blank", title: "空白电路", desc: "最简电源+分压骨架，适合从零搭建" },
-              { id: "buck_ol", title: "Buck 模板 (12V→5V)", desc: "含电感 DCR 与电容 ESR 的同步/异步骨架" },
+              { id: "buck_ol", title: "Buck 模板 (12V→5V)", desc: "含电感 DCR 与电容 ESR 的骨架" },
               { id: "boost_ol", title: "Boost 模板 (12V→24V)", desc: "升压拓扑，含电感/二极管/输出电容" },
             ].map((t) => (
               <button
@@ -1225,7 +1256,7 @@ export default function App() {
               </button>
             ))}
           </div>
-          <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
+          <div className="row" style={{ justifyContent: "flex-end", marginTop: 6 }}>
             <button type="button" className="btn" onClick={() => setShowNewModal(false)}>
               取消
             </button>
@@ -1233,6 +1264,46 @@ export default function App() {
               创建并打开
             </button>
           </div>
+
+          {savedProjects.length > 0 && (
+            <div className="el-section">
+              <div className="section-label">本地工程库 ({savedProjects.length})</div>
+              <div className="param-list">
+                {savedProjects.map((p) => (
+                  <div key={p.id} className="param-card row" style={{ padding: "6px 9px" }}>
+                    <div>
+                      <strong style={{ fontSize: 12 }}>{p.name}</strong>
+                      <div className="muted">
+                        {p.circuit.elements.length} 元件 ·{" "}
+                        {new Date(p.updatedAt).toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="btn-group">
+                      <button
+                        type="button"
+                        className="btn btn-xs primary"
+                        onClick={() => {
+                          if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
+                          activateCircuit("__custom__", p.circuit);
+                          setShowNewModal(false);
+                        }}
+                      >
+                        <FolderOpen size={11} /> 打开
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn danger"
+                        onClick={() => setSavedProjects(deleteLocalProject(p.id))}
+                        aria-label={`删除工程 ${p.name}`}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </ModalDialog>
 

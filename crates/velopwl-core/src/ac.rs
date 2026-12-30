@@ -122,7 +122,7 @@ fn csolve(mut a: Vec<Vec<C64>>, mut b: Vec<C64>) -> Option<Vec<C64>> {
 }
 
 fn duty_of(net: &Netlist) -> Option<f64> {
-    net.devices.iter().find_map(|d| {
+    if let Some(d) = net.devices.iter().find_map(|d| {
         if let Device::PwlSwitch {
             control: SwitchControlSpec::Clock(clock),
             ..
@@ -132,11 +132,29 @@ fn duty_of(net: &Netlist) -> Option<f64> {
         } else {
             None
         }
+    }) {
+        return Some(d);
+    }
+    net.devices.iter().find_map(|d| {
+        if let Device::Vsource {
+            waveform: crate::netlist::WaveformSpec::Pulse { width, period, .. },
+            ..
+        } = d
+        {
+            if *period > 0.0 {
+                Some(*width / *period)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     })
 }
 
 fn net_with_duty(net: &Netlist, duty: f64) -> Netlist {
     let mut n = net.clone();
+    let mut matched = false;
     for d in &mut n.devices {
         if let Device::PwlSwitch {
             control: SwitchControlSpec::Clock(clock),
@@ -144,6 +162,20 @@ fn net_with_duty(net: &Netlist, duty: f64) -> Netlist {
         } = d
         {
             clock.duty = duty;
+            matched = true;
+        }
+    }
+    if !matched {
+        for d in &mut n.devices {
+            if let Device::Vsource {
+                waveform: crate::netlist::WaveformSpec::Pulse { width, period, .. },
+                ..
+            } = d
+            {
+                if *period > 0.0 {
+                    *width = duty * *period;
+                }
+            }
         }
     }
     n

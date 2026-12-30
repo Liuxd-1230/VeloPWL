@@ -262,3 +262,59 @@ export interface AgentChatResponse {
   stability: StabilityReport | null;
   proposedCircuit: CircuitIR | null;
 }
+
+export interface ParamTolerance {
+  param: string;
+  tolerancePct: number;
+  distribution: "gaussian" | "uniform";
+}
+
+export interface MonteCarloSpecs {
+  voutMin?: number;
+  voutMax?: number;
+  maxRipplePp?: number;
+  minEfficiencyPct?: number;
+  minPhaseMarginDeg?: number;
+  requireStable?: boolean;
+}
+
+export interface StatSummary {
+  count: number;
+  mean: number;
+  std: number;
+  min: number;
+  p05: number;
+  p50: number;
+  p95: number;
+  max: number;
+}
+
+export interface MonteCarloSample {
+  index: number;
+  params: Record<string, number>;
+  converged: boolean;
+  passed: boolean;
+  mode: string;
+  voutAvg: number;
+  voutRipplePp: number;
+  efficiencyPct: number;
+  floquetStable: boolean | null;
+  subharmonicRisk: boolean | null;
+  worstPhaseMarginDeg: number | null;
+  failReasons: string[];
+}
+
+export interface MonteCarloResponse {
+  totalSamples: number;
+  convergedCount: number;
+  passCount: number;
+  yieldPct: number;
+  elapsedMs: number;
+  voutStats: StatSummary | null;
+  rippleStats: StatSummary | null;
+  efficiencyStats: StatSummary | null;
+  phaseMarginStats: StatSummary | null;
+  worstVoutSample: MonteCarloSample | null;
+  worstRippleSample: MonteCarloSample | null;
+  samples: MonteCarloSample[];
+}

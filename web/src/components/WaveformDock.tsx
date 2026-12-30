@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   Activity,
+  BarChart3,
   Calculator,
   ChevronDown,
   ChevronUp,
@@ -25,6 +26,7 @@ import type {
   TransientConfig,
   TransientResponse,
 } from "../types";
+import { computeFftSpectrum } from "../lib/fft";
 import { formatFreq, formatSI, formatTime, parseSIInput } from "../lib/format";
 import { evalMathExpression, inferExprUnit } from "../lib/mathExpr";
 import { UplotChart, type ChartAxisSpec, type ChartSeriesSpec } from "./UplotChart";
@@ -196,6 +198,9 @@ export function WaveformDock({
   const [lastScopeIdx, setLastScopeIdx] = useState<number | null>(null);
   const [bodeIdx, setBodeIdx] = useState<number | null>(null);
   const [showRuler, setShowRuler] = useState(false);
+  const [showFft, setShowFft] = useState(false);
+  const [fftTraceId, setFftTraceId] = useState<string>("");
+  const [fftIdx, setFftIdx] = useState<number | null>(null);
   const [cursorA, setCursorA] = useState<number | null>(null);
   const [cursorB, setCursorB] = useState<number | null>(null);
   const [nextCursorSlot, setNextCursorSlot] = useState<"A" | "B">("A");
@@ -438,6 +443,51 @@ export function WaveformDock({
     []
   );
 
+  const activeFftTrace = useMemo(() => {
+    const ready = resolvedTraces.filter((r) => r.trace.enabled && r.values && r.values.length >= 8);
+    if (ready.length === 0) return null;
+    return ready.find((r) => r.trace.id === fftTraceId) ?? ready[0];
+  }, [resolvedTraces, fftTraceId]);
+
+  const fftResult = useMemo(() => {
+    if (!showFft || !activeWave?.t?.length || !activeFftTrace?.values) return null;
+    return computeFftSpectrum(activeWave.t, activeFftTrace.values, 2048);
+  }, [showFft, activeWave, activeFftTrace]);
+
+  const fftData = useMemo<uPlot.AlignedData | null>(() => {
+    if (!fftResult) return null;
+    // Focus up to 12x fundamental (or full Nyquist if no fundamental) for crystal-clear harmonic reading
+    const fMax = fftResult.fundamentalHz ? Math.min(fftResult.fsHz / 2, fftResult.fundamentalHz * 10) : fftResult.fsHz / 2;
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < fftResult.freqHz.length; i++) {
+      if (fftResult.freqHz[i] > fMax) break;
+      xs.push(fftResult.freqHz[i]);
+      ys.push(fftResult.magDb[i]);
+    }
+    return xs.length >= 2 ? [xs, ys] : null;
+  }, [fftResult]);
+
+  const fftSeries = useMemo<ChartSeriesSpec[]>(
+    () => [
+      {
+        label: activeFftTrace ? `|FFT(${activeFftTrace.trace.label})| (dB)` : "FFT (dB)",
+        colorVar: activeFftTrace?.color.css ?? "--ch2",
+        fallbackColor: activeFftTrace?.color.fb ?? "#22d3ee",
+        scale: "dB",
+      },
+    ],
+    [activeFftTrace]
+  );
+
+  const fftAxes = useMemo<ChartAxisSpec[]>(
+    () => [
+      { scale: "x", side: 2, size: 26, values: (_u, s) => s.map((v) => formatFreq(v)) },
+      { scale: "dB", side: 3, size: 58, values: (_u, s) => s.map((v) => `${v.toFixed(0)} dB`) },
+    ],
+    []
+  );
+
   const bodeCursorPoint =
     ac?.points && bodeIdx !== null && bodeIdx < ac.points.length ? ac.points[bodeIdx] : null;
 
@@ -626,6 +676,14 @@ export function WaveformDock({
                 title="打开 A/B 双游标测量（Δt / 频率 / ΔY）"
               >
                 <Ruler size={12} /> 标尺
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs ${showFft ? "primary" : ""}`}
+                onClick={() => setShowFft((v) => !v)}
+                title="切换 FFT 谐波与次谐波频谱分析"
+              >
+                <BarChart3 size={12} /> FFT
               </button>
               <button
                 type="button"
@@ -1055,6 +1113,53 @@ export function WaveformDock({
         <div className="dock-body">
           {tab === "scope" ? (
             <>
+              {showFft ? (
+                <div className="multi-pane-stack">
+                  <div className="dock-pane">
+                    <div className="pane-bar">
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="pane-id">FFT 频谱</span>
+                        <select
+                          className="input-xs numeric"
+                          style={{ width: 112, height: 20 }}
+                          aria-label="选择 FFT 通道"
+                          value={activeFftTrace?.trace.id ?? ""}
+                          onChange={(e) => setFftTraceId(e.target.value)}
+                        >
+                          {resolvedTraces
+                            .filter((r) => r.trace.enabled && r.values)
+                            .map((r) => (
+                              <option key={r.trace.id} value={r.trace.id}>
+                                {r.trace.label}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      {fftResult && (
+                        <div className="pane-traces numeric">
+                          DC={formatSI(fftResult.dcValue, activeFftTrace ? unitOfTrace(activeFftTrace.trace) : "", 3)}
+                          {fftResult.fundamentalHz ? ` · f1=${formatFreq(fftResult.fundamentalHz)}` : ""}
+                          {fftResult.thdPct !== null ? ` · THD=${fftResult.thdPct.toFixed(1)}%` : ""}
+                          {fftResult.subharmonicRelDb !== null
+                            ? ` · f1/2=${fftResult.subharmonicRelDb.toFixed(1)} dBc`
+                            : ""}
+                          {fftIdx !== null && fftData && fftIdx < (fftData[0] as number[]).length
+                            ? ` · 光标 ${formatFreq((fftData[0] as number[])[fftIdx])}: ${(fftData[1] as number[])[fftIdx].toFixed(1)} dB`
+                            : ""}
+                        </div>
+                      )}
+                    </div>
+                    <UplotChart
+                      data={fftData}
+                      series={fftSeries}
+                      axes={fftAxes}
+                      themeKey={themeKey}
+                      onCursorIndex={setFftIdx}
+                      emptyText="需要至少 8 个波形采样点计算 FFT 频谱"
+                    />
+                  </div>
+                </div>
+              ) : (
               <div className="multi-pane-stack" onClick={handlePlotClickForRuler}>
                 {panes.map((pane) => (
                   <div key={pane.paneIdx} className="dock-pane">
@@ -1085,6 +1190,7 @@ export function WaveformDock({
                   </div>
                 ))}
               </div>
+              )}
 
               {showMetricsSidebar && (
                 <aside className="metrics-strip">

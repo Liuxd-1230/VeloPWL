@@ -382,6 +382,10 @@ export function InspectorPanel({
       out.push({ key: "voh", label: "Voh", unit: "V", value: el.voh ?? 1, setter: (v) => ({ ...el, voh: v }) });
       out.push({ key: "vol", label: "Vol", unit: "V", value: el.vol ?? 0, setter: (v) => ({ ...el, vol: v }) });
       out.push({ key: "hyst", label: "迟滞 Hyst", unit: "V", value: el.hyst ?? 0, setter: (v) => ({ ...el, hyst: v }) });
+    } else if (el.kind === "deadtime") {
+      if (typeof el.t_dead === "number")
+        out.push({ key: "t_dead", label: "死区时间 Tdead", unit: "s", value: el.t_dead, setter: (v) => ({ ...el, t_dead: v }) });
+      out.push({ key: "vth", label: "阈值 Vth", unit: "V", value: el.vth ?? 0.5, setter: (v) => ({ ...el, vth: v }) });
     } else if (LOGIC_KINDS.has(el.kind)) {
       out.push({ key: "vth", label: "阈值 Vth", unit: "V", value: el.vth ?? 0.5, setter: (v) => ({ ...el, vth: v }) });
       out.push({ key: "voh", label: "高电平 Voh", unit: "V", value: el.voh ?? 1, setter: (v) => ({ ...el, voh: v }) });

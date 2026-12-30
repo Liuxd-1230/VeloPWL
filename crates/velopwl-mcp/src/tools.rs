@@ -13,7 +13,7 @@ use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 17] = [
+pub const TOOL_NAMES: [&str; 18] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
@@ -21,6 +21,7 @@ pub const TOOL_NAMES: [&str; 17] = [
     "sweep_params",
     "import_model",
     "analyze_stability",
+    "run_monte_carlo",
     "get_schematic",
     "new_schematic",
     "set_schematic",
@@ -600,6 +601,21 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
     }
 }
 
+pub fn run_monte_carlo_tool(args: &Value) -> Result<Value, String> {
+    let ir = if args.get("circuit").is_some() || args.get("path").is_some() {
+        get_circuit(args)?
+    } else {
+        if let Some(res) = try_forward_to_live_server("run_monte_carlo", args) {
+            return res;
+        }
+        ensure_local_canvas()
+    };
+    let req: velopwl_core::montecarlo::MonteCarloRequest =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid montecarlo args: {e}"))?;
+    let res = velopwl_core::montecarlo::run_monte_carlo(&ir, &req)?;
+    Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
+}
+
 pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "validate_circuit" => validate_circuit(args),
@@ -609,6 +625,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "sweep_params" => sweep_params_tool(args),
         "import_model" => import_model_tool(args),
         "analyze_stability" => analyze_stability_tool(args),
+        "run_monte_carlo" => run_monte_carlo_tool(args),
         "get_schematic"
         | "new_schematic"
         | "set_schematic"

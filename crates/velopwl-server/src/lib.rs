@@ -214,6 +214,7 @@ async fn examples() -> Result<Json<Value>, ApiErr> {
         "m5_buck_load_step",
         "m7_flyback_48v12v_ccm",
         "m7_buck_pcmc_slope",
+        "m8_sync_buck_12v3v3_deadtime",
     ];
     let mut arr = Vec::new();
     for id in ids {
@@ -536,6 +537,17 @@ async fn api_stability(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> 
     })))
 }
 
+async fn api_montecarlo(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
+    let ir = circuit_from_body(&body).map_err(bad)?;
+    let req: velopwl_core::montecarlo::MonteCarloRequest =
+        serde_json::from_value(body.0.clone()).map_err(|e| bad(format!("invalid montecarlo request: {e}")))?;
+    let res = tokio::task::spawn_blocking(move || velopwl_core::montecarlo::run_monte_carlo(&ir, &req))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&res).unwrap_or(Value::Null)))
+}
+
 // ── Live Canvas Workspace API (shared by Web LLM Agent & velopwl-mcp) ────────
 
 async fn api_canvas_get(State(state): State<AppState>) -> Json<Value> {
@@ -849,6 +861,17 @@ async fn api_canvas_tool(
                     "stability": serde_json::to_value(&st).unwrap_or(Value::Null)
                 }))
             }
+            "run_monte_carlo" => {
+                let ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let req: velopwl_core::montecarlo::MonteCarloRequest =
+                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid montecarlo args: {e}"))?;
+                let res = velopwl_core::montecarlo::run_monte_carlo(&ir, &req)?;
+                Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
+            }
             _ => Err(format!("unknown canvas tool: {name}")),
         }
     })
@@ -1006,6 +1029,7 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/transient", post(api_transient))
         .route("/api/ac", post(api_ac))
         .route("/api/sweep", post(api_sweep))
+        .route("/api/montecarlo", post(api_montecarlo))
         .route("/api/import", post(api_import))
         .route("/api/stability", post(api_stability))
         .route("/api/canvas", get(api_canvas_get))

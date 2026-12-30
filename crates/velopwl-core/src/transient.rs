@@ -16,6 +16,8 @@ pub struct State {
     pub ind_v: Vec<f64>,
     pub integrator_y: Vec<f64>,
     pub comp_high: Vec<bool>,
+    pub dt_in_high: Vec<bool>,
+    pub dt_edge_time: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,6 +96,8 @@ pub fn initial_state(net: &Netlist) -> State {
         ind_v: vec![0.0; net.devices.len()],
         integrator_y,
         comp_high,
+        dt_in_high: vec![false; net.controls.len()],
+        dt_edge_time: vec![f64::NEG_INFINITY; net.controls.len()],
     };
     initialize_control_state(net, &mut st);
     st
@@ -112,7 +116,7 @@ pub fn initialize_control_state(net: &Netlist, st: &mut State) {
         }
     }
     for _ in 0..2 {
-        let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+        let y = net.eval_signals_full(&st.x, st.t, &st.integrator_y, &st.comp_high, &st.dt_in_high, &st.dt_edge_time);
         for bi in net.comparator_indices() {
             if let ControlBlock::Comparator { inp, inn, hyst, .. } = &net.controls[bi] {
                 let diff = net.signal_ref_value(*inp, &st.x, &y) - net.signal_ref_value(*inn, &st.x, &y);
@@ -120,39 +124,88 @@ pub fn initialize_control_state(net: &Netlist, st: &mut State) {
             }
         }
     }
+    // Initialize deadtime input state at st.t (treat t=t_start as rising/falling deadtime edge when active)
+    let y0 = net.eval_signals_full(&st.x, st.t, &st.integrator_y, &st.comp_high, &st.dt_in_high, &st.dt_edge_time);
+    for (bi, b) in net.controls.iter().enumerate() {
+        if let ControlBlock::Deadtime { inp, vth, t_dead, .. } = b {
+            let v = net.signal_ref_value(*inp, &st.x, &y0);
+            st.dt_in_high[bi] = v > *vth;
+            st.dt_edge_time[bi] = if *t_dead > 0.0 { st.t } else { f64::NEG_INFINITY };
+        }
+    }
     sync_signal_switches(net, st);
 }
 
+pub fn next_deadtime_edge_after(net: &Netlist, st: &State, t: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for (bi, b) in net.controls.iter().enumerate() {
+        if let ControlBlock::Deadtime { t_dead, .. } = b {
+            let et = st.dt_edge_time.get(bi).copied().unwrap_or(f64::NEG_INFINITY);
+            if et.is_finite() && *t_dead > 0.0 {
+                let ready_t = et + *t_dead;
+                if ready_t > t + 1e-13 {
+                    best = Some(best.map_or(ready_t, |cur| cur.min(ready_t)));
+                }
+            }
+        }
+    }
+    best
+}
+
 pub fn sync_signal_switches(net: &Netlist, st: &mut State) {
-    // Update SR latches first (reset-dominant standard PWM latch), then evaluate combinational logic
-    for _ in 0..2 {
-        let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+    // Update SR latches & Deadtime input edge detectors, then evaluate combinational logic
+    for _ in 0..3 {
+        let y = net.eval_signals_full(
+            &st.x,
+            st.t,
+            &st.integrator_y,
+            &st.comp_high,
+            &st.dt_in_high,
+            &st.dt_edge_time,
+        );
         let mut changed = false;
         for (bi, b) in net.controls.iter().enumerate() {
-            if let ControlBlock::SrLatch {
-                set, reset, vth, ..
-            } = b
-            {
-                let s_hi = net.signal_ref_value(*set, &st.x, &y) > *vth;
-                let r_hi = net.signal_ref_value(*reset, &st.x, &y) > *vth;
-                let next = if r_hi {
-                    false
-                } else if s_hi {
-                    true
-                } else {
-                    st.comp_high[bi]
-                };
-                if next != st.comp_high[bi] {
-                    st.comp_high[bi] = next;
-                    changed = true;
+            match b {
+                ControlBlock::SrLatch {
+                    set, reset, vth, ..
+                } => {
+                    let s_hi = net.signal_ref_value(*set, &st.x, &y) > *vth;
+                    let r_hi = net.signal_ref_value(*reset, &st.x, &y) > *vth;
+                    let next = if r_hi {
+                        false
+                    } else if s_hi {
+                        true
+                    } else {
+                        st.comp_high[bi]
+                    };
+                    if next != st.comp_high[bi] {
+                        st.comp_high[bi] = next;
+                        changed = true;
+                    }
                 }
+                ControlBlock::Deadtime { inp, vth, .. } => {
+                    let in_hi = net.signal_ref_value(*inp, &st.x, &y) > *vth;
+                    if in_hi != st.dt_in_high[bi] {
+                        st.dt_in_high[bi] = in_hi;
+                        st.dt_edge_time[bi] = st.t;
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
         }
         if !changed {
             break;
         }
     }
-    let y = net.eval_signals(&st.x, st.t, &st.integrator_y, &st.comp_high);
+    let y = net.eval_signals_full(
+        &st.x,
+        st.t,
+        &st.integrator_y,
+        &st.comp_high,
+        &st.dt_in_high,
+        &st.dt_edge_time,
+    );
     for (i, d) in net.devices.iter().enumerate() {
         if let Device::PwlSwitch {
             control: SwitchControlSpec::Signal { signal, vth },
@@ -419,7 +472,7 @@ fn commit_step(net: &Netlist, st: &mut State, xnew: &[f64], t_new: f64, h: f64, 
     if net
         .controls
         .iter()
-        .any(|c| matches!(c, ControlBlock::SrLatch { .. }))
+        .any(|c| matches!(c, ControlBlock::SrLatch { .. } | ControlBlock::Deadtime { .. }))
     {
         sync_signal_switches(net, st);
     }
@@ -677,7 +730,14 @@ fn record_point(
 
     if !net.probes.is_empty() {
         let sig_vals = if net.probes.iter().any(|p| matches!(p.target, ProbeTarget::SignalValue(_))) {
-            Some(net.eval_signals(x, t, &st.integrator_y, &st.comp_high))
+            Some(net.eval_signals_full(
+                x,
+                t,
+                &st.integrator_y,
+                &st.comp_high,
+                &st.dt_in_high,
+                &st.dt_edge_time,
+            ))
         } else {
             None
         };
@@ -820,7 +880,10 @@ pub fn run_transient_from(
             );
         }
         let rem_end = t_end - st.t;
-        let edge = net.next_clock_edge_after(st.t).filter(|&te| te <= t_end + 1e-15);
+        let mut edge = net.next_clock_edge_after(st.t).filter(|&te| te <= t_end + 1e-15);
+        if let Some(dte) = next_deadtime_edge_after(net, &st, st.t).filter(|&te| te <= t_end + 1e-15) {
+            edge = Some(edge.map_or(dte, |b| b.min(dte)));
+        }
         let mut hstep = h.min(opt.h_max).min(rem_end);
         let mut reaches_edge = false;
         if let Some(te) = edge {

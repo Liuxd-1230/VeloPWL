@@ -16,7 +16,7 @@ export interface DeviceSchemaEntry {
   description: string;
 }
 
-export const LOGIC_KINDS = new Set(["and", "or", "nand", "nor", "xor", "not", "sr_latch"]);
+export const LOGIC_KINDS = new Set(["and", "or", "nand", "nor", "xor", "not", "sr_latch", "deadtime"]);
 export const MULTI_INPUT_LOGIC_KINDS = new Set(["and", "or", "nand", "nor", "xor"]);
 
 /**
@@ -46,6 +46,7 @@ export const DEVICE_REGISTRY: DeviceSchemaEntry[] = [
   { kind: "nor", label: "NOR 或非", prefix: "UNOR", group: "logic", description: "多输入逻辑或非门" },
   { kind: "xor", label: "XOR 异或", prefix: "UXOR", group: "logic", description: "多输入逻辑异或门" },
   { kind: "sr_latch", label: "SR 锁存", prefix: "USR", group: "logic", description: "复位优先 PWM SR 触发器 (S/R → Q/Q̄)" },
+  { kind: "deadtime", label: "死区驱动 DT", prefix: "DT", group: "logic", description: "非交叠互补死区发生器 (in → H / L)" },
 ];
 
 export const PALETTE_ITEMS = DEVICE_REGISTRY;
@@ -175,6 +176,12 @@ export function getDevicePorts(el: CircuitElement, ground = "gnd"): PortDef[] {
       }
       return ports;
     }
+    case "deadtime":
+      return [
+        { id: "in", label: "PWM", side: "left", role: "signal", polarity: "in" },
+        { id: "out_hi", label: "H", side: "right", role: "signal", polarity: "out" },
+        { id: "out_lo", label: "L", side: "right", role: "signal", polarity: "out" },
+      ];
     case "sawtooth":
       return [{ id: "out", label: "", side: "right", role: "signal", polarity: "out" }];
     case "gain":
@@ -221,7 +228,7 @@ export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
     for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2"]) {
       if (typeof e[k] === "string" && e[k]) usedNodes.add(e[k]);
     }
-    for (const k of ["out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
+    for (const k of ["out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "set", "reset"]) {
       if (typeof e[k] === "string" && e[k]) usedSignals.add(e[k]);
     }
     if (Array.isArray(e.ins)) {
@@ -496,6 +503,16 @@ export function createElementInCircuit(
       el = { id, kind: "sr_latch", out: q, out_bar: qb, set: s, reset: r, vth: 0.5, voh: 1.0, vol: 0.0, init_high: false };
       break;
     }
+    case "deadtime": {
+      const inp = nextUniqueNet(circuit, `${id.toLowerCase()}_in`);
+      const hi = nextUniqueNet({ ...circuit, signals: [...signals, inp] }, `${id.toLowerCase()}_hi`);
+      const lo = nextUniqueNet({ ...circuit, signals: [...signals, inp, hi] }, `${id.toLowerCase()}_lo`);
+      signals.add(inp);
+      signals.add(hi);
+      signals.add(lo);
+      el = { id, kind: "deadtime", in: inp, out_hi: hi, out_lo: lo, t_dead: 80e-9, vth: 0.5, voh: 1.0, vol: 0.0 };
+      break;
+    }
     default:
       nodes.add(pFree);
       nodes.add(nFree);
@@ -535,7 +552,7 @@ export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: st
   if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
   const elements = circuit.elements.map((el) => {
     const next = { ...el };
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "set", "reset"]) {
       if (next[k] === oldNet) next[k] = newNet;
     }
     if (Array.isArray(next.ins)) {
@@ -740,6 +757,10 @@ export function getEditablePinFields(el: CircuitElement): Array<{ field: string;
     out.push({ field: "reset", label: "复位 (R)", value: String(el.reset ?? "") });
     out.push({ field: "out", label: "输出 (Q)", value: String(el.out ?? "") });
     if (el.out_bar) out.push({ field: "out_bar", label: "反相输出 (Q̄)", value: String(el.out_bar ?? "") });
+  } else if (el.kind === "deadtime") {
+    out.push({ field: "in", label: "输入 PWM (in)", value: String(el.in ?? "") });
+    out.push({ field: "out_hi", label: "上管驱动 (out_hi)", value: String(el.out_hi ?? "") });
+    out.push({ field: "out_lo", label: "下管驱动 (out_lo)", value: String(el.out_lo ?? "") });
   } else if (el.kind === "summer" || MULTI_INPUT_LOGIC_KINDS.has(el.kind)) {
     if ("out" in el) out.push({ field: "out", label: "输出信号 (out)", value: String(el.out ?? "") });
   } else {

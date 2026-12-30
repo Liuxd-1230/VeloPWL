@@ -322,6 +322,14 @@ function HorizontalSymbolSvg({ kind }: { kind: string }) {
           <text x="31" y="29" fill={stroke} fontSize="8" fontWeight="700">Q̄</text>
         </svg>
       );
+    case "deadtime":
+      return (
+        <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">
+          <path d="M0 18h12M40 10h12M40 26h12" stroke={stroke} strokeWidth="1.6" />
+          <rect x="12" y="4" width="28" height="28" rx="4" stroke="var(--ch4)" strokeWidth="1.8" />
+          <path d="M16 14h4v-5h6v5h3M16 22h8v5h5" stroke="var(--ch1)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
     default:
       return (
         <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">

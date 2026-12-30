@@ -4,6 +4,9 @@ import type {
   CircuitIR,
   ExampleEntry,
   ImportResponse,
+  MonteCarloResponse,
+  MonteCarloSpecs,
+  ParamTolerance,
   PopResponse,
   StabilityReport,
   SweepResponse,
@@ -121,3 +124,20 @@ export const apiCanvasSync = (circuit: CircuitIR) =>
 
 export const apiCanvasTool = (name: string, args: AnyObj = {}) =>
   post<AnyObj>("/api/canvas/tool", { name, arguments: args });
+
+export const apiMonteCarlo = (
+  circuit: CircuitIR,
+  tolerances: ParamTolerance[],
+  samples = 40,
+  seed = 20260101,
+  includeStability = false,
+  specs?: MonteCarloSpecs
+) =>
+  post<MonteCarloResponse>("/api/montecarlo", {
+    circuit,
+    tolerances,
+    samples,
+    seed,
+    includeStability,
+    specs: specs ?? {},
+  });

@@ -1,0 +1,128 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "m8-sync-buck-12v3v3-deadtime",
+    "description": "12V -> 3.3V / 5A Synchronous Buck with complementary Deadtime driver ($Tdead=80ns) and low-side MOSFET body diode",
+    "tags": ["m8", "sync-buck", "half-bridge", "deadtime", "ccm"]
+  },
+  "parameters": {
+    "Vin": 12.0,
+    "Tsw": 5e-6,
+    "Tdead": 80e-9,
+    "L": 10e-6,
+    "Rdcr": 0.01,
+    "C": 220e-6,
+    "Resr": 0.015,
+    "Rload": 0.66
+  },
+  "nodes": ["gnd", "vin", "sw", "vout", "pwm"],
+  "ground": "gnd",
+  "signals": ["gate_hi", "gate_lo"],
+  "elements": [
+    {
+      "id": "V1",
+      "kind": "vsource",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": { "type": "dc", "value": "$Vin" }
+    },
+    {
+      "id": "S_HI",
+      "kind": "pwl_switch",
+      "p": "vin",
+      "n": "sw",
+      "on": { "r": 0.018 },
+      "off": { "r": 1e7 },
+      "control": { "type": "signal", "signal": "gate_hi", "vth": 0.5 }
+    },
+    {
+      "id": "S_LO",
+      "kind": "pwl_switch",
+      "p": "sw",
+      "n": "gnd",
+      "on": { "r": 0.012 },
+      "off": { "r": 1e7 },
+      "control": { "type": "signal", "signal": "gate_lo", "vth": 0.5 }
+    },
+    {
+      "id": "D_BODY",
+      "kind": "diode",
+      "anode": "gnd",
+      "cathode": "sw",
+      "vf": 0.7,
+      "ron": 0.05,
+      "roff": 1e8
+    },
+    {
+      "id": "L1",
+      "kind": "inductor",
+      "p": "sw",
+      "n": "vout",
+      "l": "$L",
+      "ic": 5.0,
+      "dcr": "$Rdcr"
+    },
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "ic": 3.3,
+      "esr": "$Resr"
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    },
+    {
+      "id": "VPWM",
+      "kind": "vsource",
+      "p": "pwm",
+      "n": "gnd",
+      "waveform": {
+        "type": "pulse",
+        "v1": 0.0,
+        "v2": 1.0,
+        "delay": 0.0,
+        "rise": 1e-9,
+        "fall": 1e-9,
+        "width": 1.50e-6,
+        "period": "$Tsw"
+      }
+    },
+    {
+      "id": "RPWM",
+      "kind": "resistor",
+      "p": "pwm",
+      "n": "gnd",
+      "r": 10000.0
+    },
+    {
+      "id": "DT1",
+      "kind": "deadtime",
+      "in": "pwm",
+      "out_hi": "gate_hi",
+      "out_lo": "gate_lo",
+      "t_dead": "$Tdead",
+      "vth": 0.5,
+      "voh": 1.0,
+      "vol": 0.0
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tEnd": 0.008,
+      "hInit": 1e-9,
+      "hMin": 1e-12,
+      "hMax": 5e-8,
+      "metricsWindowCycles": 4,
+      "probes": ["v(vout)", "i(L1)", "v(sw)", "s(gate_hi)", "s(gate_lo)"]
+    }
+  ]
+}

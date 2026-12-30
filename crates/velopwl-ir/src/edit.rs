@@ -154,6 +154,16 @@ pub fn sync_nets(ir: &mut CircuitIR) {
                     sigs.insert(qb.clone());
                 }
             }
+            Element::Deadtime {
+                input,
+                out_hi,
+                out_lo,
+                ..
+            } => {
+                sigs.insert(input.clone());
+                sigs.insert(out_hi.clone());
+                sigs.insert(out_lo.clone());
+            }
         }
     }
 

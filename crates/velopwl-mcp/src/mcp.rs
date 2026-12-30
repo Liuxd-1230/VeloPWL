@@ -91,6 +91,34 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": with(json!({}))
         }),
         json!({
+            "name": "run_monte_carlo",
+            "description": "Run parallel (rayon) Monte Carlo tolerance and worst-case corner analysis across component parameter tolerances (Gaussian/Uniform), computing yield %, statistical distributions (mean/std/p05/p95/min/max), and optional Floquet/AC stability across corners.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "circuit": {"type": "object", "description": "Optional CircuitIR (omit to run on live canvas)"},
+                    "path": {"type": "string", "description": "Optional path to .circuit.json"},
+                    "tolerances": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "param": {"type": "string"},
+                                "tolerancePct": {"type": "number"},
+                                "distribution": {"type": "string", "enum": ["gaussian", "uniform"], "default": "gaussian"}
+                            },
+                            "required": ["param", "tolerancePct"]
+                        }
+                    },
+                    "samples": {"type": "integer", "default": 40, "minimum": 2, "maximum": 500},
+                    "seed": {"type": "integer", "default": 20260101},
+                    "includeStability": {"type": "boolean", "default": false},
+                    "specs": {"type": "object"}
+                },
+                "required": ["tolerances"]
+            }
+        }),
+        json!({
             "name": "get_schematic",
             "description": "Read the current live workbench schematic CircuitIR JSON and topology diagnostics (syncs with running velopwl-server if available).",
             "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}}

@@ -129,6 +129,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-weight: 700;
   letter-spacing: 0.04em;
@@ -2053,6 +2054,30 @@ dialog.modal-dialog::backdrop {
 .tpl-card.active {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+}
+
+.mc-tol-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.mc-tol-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  opacity: 0.6;
+}
+
+.mc-tol-item.on {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 
 .canvas-relayout-btn {

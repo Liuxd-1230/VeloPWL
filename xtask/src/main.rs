@@ -5,6 +5,7 @@ mod m3b;
 mod m4;
 mod m5;
 mod m7;
+mod m8;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -133,9 +134,10 @@ fn main() {
         ["gate", "m4"] => m4::gate_m4(),
         ["gate", "m5"] => m5::gate_m5(),
         ["gate", "m7"] => m7::gate_m7(),
+        ["gate", "m8"] => m8::gate_m8(),
         ["schema"] => gen_schema(),
         _ => Err(
-            "usage: cargo xtask gate m0 | gate m1 | gate m2 | gate m3a | gate m3b | gate m4 | gate m5 | gate m7 | schema"
+            "usage: cargo xtask gate m0 | gate m1 | gate m2 | gate m3a | gate m3b | gate m4 | gate m5 | gate m7 | gate m8 | schema"
                 .to_string(),
         ),
     };

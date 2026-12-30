@@ -1072,6 +1072,55 @@
             "set"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "in": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "deadtime"
+              ],
+              "type": "string"
+            },
+            "out_hi": {
+              "type": "string"
+            },
+            "out_lo": {
+              "type": "string"
+            },
+            "t_dead": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "voh": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vol": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vth": {
+              "default": 0.5,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "in",
+            "kind",
+            "out_hi",
+            "out_lo",
+            "t_dead"
+          ],
+          "type": "object"
         }
       ]
     },
