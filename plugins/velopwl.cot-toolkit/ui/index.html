@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>COT 交互式设计面板</title>
+  <script src="/api/plugins/sdk.js"></script>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 12px; color: #0f172a; background: #f8fafc; font-size: 13px; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: #475569; }
+    input { padding: 6px 8px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 13px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    button { padding: 7px 12px; border-radius: 7px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-weight: 600; font-size: 12px; }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .kpi { font-family: ui-monospace, monospace; font-size: 13px; background: #eff6ff; color: #1d4ed8; padding: 8px 10px; border-radius: 8px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h3 style="margin:0 0 8px">COT 恒定导通时间交互设计器</h3>
+    <div class="grid">
+      <label>输入电压 Vin (V)<input id="vin" type="number" value="12" step="0.5" /></label>
+      <label>输出电压 Vout (V)<input id="vout" type="number" value="1.2" step="0.1" /></label>
+      <label>目标开关频率 fsw (kHz)<input id="fsw" type="number" value="500" step="50" /></label>
+      <label>输出电容 Cout (uF)<input id="cout" type="number" value="47" step="10" /></label>
+    </div>
+    <div id="kpi" class="kpi">计算中…</div>
+    <div class="row">
+      <button id="insertBtn" class="primary">一键向当前画布插入 COT 定时模块</button>
+      <button id="simBtn">运行瞬态仿真验证</button>
+    </div>
+  </div>
+  <div id="status" style="font-size:12px;color:#059669"></div>
+  <script>
+    const el = (id) => document.getElementById(id);
+    function calc() {
+      const vin = Math.max(0.5, Number(el("vin").value) || 12);
+      const vout = Math.max(0.1, Number(el("vout").value) || 1.2);
+      const fsw = Math.max(10, Number(el("fsw").value) || 500) * 1e3;
+      const cout = Math.max(1, Number(el("cout").value) || 47) * 1e-6;
+      const tonS = Math.min(0.95, vout / vin) / fsw;
+      const esrMin = (tonS / (2 * cout)) * 1e3;
+      const ctonPf = tonS * 1e-3 * 1e12;
+      el("kpi").textContent = `Ton = ${(tonS * 1e9).toFixed(1)} ns · Cton = ${ctonPf.toFixed(1)} pF (Ichg=1mA, Vth=1V) · 最小稳定 ESR > ${esrMin.toFixed(2)} mΩ`;
+      return { tonS, ctonF: tonS * 1e-3 };
+    }
+    ["vin", "vout", "fsw", "cout"].forEach((k) => el(k).addEventListener("input", calc));
+    calc();
+
+    el("insertBtn").onclick = async () => {
+      const { tonS, ctonF } = calc();
+      const suffix = Math.floor(Math.random() * 90 + 10);
+      await window.VeloPWL.addElements([
+        { kind: "comparator", id: `CMP_COT_FB_${suffix}`, inp: "vref", inn: "vout", out: "cot_trig", voh: 1.0, vol: 0.0, hyst: 0.002 },
+        { kind: "sr_latch", id: `SR_COT_${suffix}`, set: "cot_trig", reset: "cot_timeout", out: "cot_gate", out_bar: "cot_gate_n", vth: 0.5, voh: 1.0, vol: 0.0 },
+        { kind: "isource", id: `I_TON_${suffix}`, p: "gnd", n: "v_cot_ton", waveform: { type: "dc", value: 1e-3 } },
+        { kind: "capacitor", id: `C_TON_${suffix}`, p: "v_cot_ton", n: "gnd", c: ctonF, ic: 0 },
+        { kind: "pwl_switch", id: `S_RST_${suffix}`, p: "v_cot_ton", n: "gnd", on: { r: 1.0 }, off: { r: 1e7 }, control: { type: "signal", signal: "cot_gate_n", vth: 0.5 } },
+        { kind: "vsource", id: `V_TH_${suffix}`, p: "v_cot_th", n: "gnd", waveform: { type: "dc", value: 1.0 } },
+        { kind: "comparator", id: `CMP_TON_${suffix}`, inp: "v_cot_ton", inn: "v_cot_th", out: "cot_timeout", voh: 1.0, vol: 0.0, hyst: 0.0 }
+      ]);
+      el("status").textContent = `已向画布插入 Ton = ${(tonS * 1e9).toFixed(1)} ns 的物理 COT 定时器模块（7 个元件）。`;
+      await window.VeloPWL.notify(`已插入 ${(tonS * 1e9).toFixed(1)} ns COT 模块`);
+    };
+
+    el("simBtn").onclick = async () => {
+      await window.VeloPWL.runSimulation("transient");
+      el("status").textContent = "已触发瞬态仿真，请在底部示波器查看门极脉宽与输出波形。";
+    };
+  </script>
+</body>
+</html>

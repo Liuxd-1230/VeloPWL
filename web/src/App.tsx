@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Braces,
+  ChevronDown,
+  ChevronRight,
   CloudDownload,
   Crosshair,
   Download,
   FileCode2,
   FilePlus2,
   FileText,
+  Folder,
   FolderOpen,
   ImageDown,
   Moon,
@@ -15,6 +18,7 @@ import {
   MousePointer2,
   PanelLeft,
   Play,
+  Puzzle,
   Redo2,
   Save,
   Settings2,
@@ -44,6 +48,7 @@ import { ImportDialog } from "./components/ImportDialog";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { JsonEditorDialog } from "./components/JsonEditorDialog";
 import { ModalDialog } from "./components/ModalDialog";
+import { PluginManagerDialog } from "./components/PluginManagerDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
 import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
@@ -242,10 +247,15 @@ export default function App() {
   const [showImport, setShowImport] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showPlugins, setShowPlugins] = useState(false);
+  const [pluginCount, setPluginCount] = useState<number>(0);
   const [showUpdate, setShowUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<RemoteUpdateInfo | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [showDocMenu, setShowDocMenu] = useState(false);
+  const [defaultFolderOpen, setDefaultFolderOpen] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [compDesignerOpen, setCompDesignerOpen] = useState(false);
   const [savedProjects, setSavedProjects] = useState<SavedProject[]>(() => listLocalProjects());
   const [savedMacros, setSavedMacros] = useState<SavedSubcircuitMacro[]>(() =>
@@ -816,8 +826,13 @@ export default function App() {
   );
 
   const handleCreateNewSchematic = () => {
-    const cir = createTemplateSchematic(newTpl, newName.trim() || "new-schematic");
+    const clean = newName.trim() || "new-schematic";
+    const cir = createTemplateSchematic(newTpl, clean);
     if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
+    const list = saveLocalProject(clean, cir);
+    setSavedProjects(list);
+    const created = list.find((p) => p.name === clean);
+    setActiveProjectId(created?.id ?? null);
     activateCircuit("__custom__", cir);
     setShowNewModal(false);
   };
@@ -1166,40 +1181,181 @@ export default function App() {
           <span className="brand-dot" /> VeloPWL
         </span>
 
-        <select
-          className="btn select-example"
-          aria-label="选择示例电路"
-          value={exId}
-          onChange={(e) => handleSelectExample(e.target.value)}
-        >
-          {examples.map((e) => (
-            <option key={e.id} value={e.id}>
-              {e.name || e.id}
-            </option>
-          ))}
-          {exId === "__custom__" && (
-            <option value="__custom__">{circuit?.meta?.name || "自定义电路"}</option>
+        {/* Sculpted Document Switcher: My Projects first + Built-in Defaults tucked inside collapsible "默认" folder */}
+        <div className="doc-menu-wrap">
+          <button
+            type="button"
+            className={`doc-pill ${showDocMenu ? "active" : ""}`}
+            onClick={() => setShowDocMenu((v) => !v)}
+            title="切换、管理或删除原理图（内置样例收纳于「默认」文件夹）"
+            aria-label="切换原理图"
+          >
+            <FileText size={13} className="muted" />
+            <span className="doc-pill-name">
+              {circuit?.meta?.name || exId || "未命名原理图"}
+            </span>
+            {activeProjectId && <span className="doc-dot" title="已保存至我的工程" />}
+            <ChevronDown size={12} className="muted" />
+          </button>
+
+          {showDocMenu && (
+            <div className="doc-popover" onMouseLeave={() => setShowDocMenu(false)}>
+              <div className="doc-pop-head">
+                <span className="doc-pop-title">原理图</span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      if (circuit) {
+                        const cleanName = circuit.meta?.name?.trim() || exId || "未命名工程";
+                        const list = saveLocalProject(cleanName, circuit);
+                        setSavedProjects(list);
+                        const saved = list.find((p) => p.name === cleanName);
+                        setActiveProjectId(saved?.id ?? null);
+                        setExId("__custom__");
+                      }
+                    }}
+                    title="保存当前原理图到我的工程"
+                  >
+                    <Save size={11} /> 保存
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs primary"
+                    onClick={() => {
+                      setShowDocMenu(false);
+                      setShowNewModal(true);
+                    }}
+                    title="新建原理图"
+                  >
+                    <FilePlus2 size={11} /> 新建
+                  </button>
+                </div>
+              </div>
+
+              <div className="doc-section-label">我的工程 ({savedProjects.length})</div>
+              {savedProjects.length === 0 ? (
+                <div className="doc-empty muted">点击右上角「保存」或「新建」创建个人原理图</div>
+              ) : (
+                <div className="doc-list">
+                  {savedProjects.map((proj) => {
+                    const isCur = activeProjectId === proj.id;
+                    return (
+                      <div key={proj.id} className={`doc-row ${isCur ? "active" : ""}`}>
+                        <button
+                          type="button"
+                          className="doc-row-main"
+                          onClick={() => {
+                            setActiveProjectId(proj.id);
+                            setShowDocMenu(false);
+                            activateCircuit("__custom__", proj.circuit);
+                          }}
+                        >
+                          <FileText size={12} />
+                          <span className="doc-row-name">{proj.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="doc-row-del"
+                          title={`删除原理图「${proj.name}」`}
+                          aria-label={`删除 ${proj.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const remaining = deleteLocalProject(proj.id);
+                            setSavedProjects(remaining);
+                            if (activeProjectId === proj.id) {
+                              if (remaining[0]) {
+                                setActiveProjectId(remaining[0].id);
+                                activateCircuit("__custom__", remaining[0].circuit);
+                              } else {
+                                const blank = createTemplateSchematic("blank", "untitled");
+                                setActiveProjectId(null);
+                                activateCircuit("__custom__", blank);
+                              }
+                            }
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="doc-divider" />
+
+              {/* Built-in default examples tucked quietly inside a collapsible "默认" folder */}
+              <button
+                type="button"
+                className="doc-folder-toggle"
+                onClick={() => setDefaultFolderOpen((o) => !o)}
+                aria-expanded={defaultFolderOpen}
+              >
+                {defaultFolderOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                {defaultFolderOpen ? <FolderOpen size={13} /> : <Folder size={13} />}
+                <span>默认</span>
+                <span className="doc-folder-count numeric">{examples.length}</span>
+              </button>
+
+              {defaultFolderOpen && (
+                <div className="doc-list doc-folder-items">
+                  {examples.map((ex) => {
+                    const isCur = !activeProjectId && exId === ex.id;
+                    return (
+                      <div key={ex.id} className={`doc-row ${isCur ? "active" : ""}`}>
+                        <button
+                          type="button"
+                          className="doc-row-main"
+                          onClick={() => {
+                            setActiveProjectId(null);
+                            handleSelectExample(ex.id);
+                            setShowDocMenu(false);
+                          }}
+                        >
+                          <FileText size={12} />
+                          <span className="doc-row-name">{ex.name || ex.id}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="doc-divider" />
+              <button
+                type="button"
+                className="doc-clear-btn"
+                onClick={() => {
+                  const blank = createTemplateSchematic("blank", "untitled");
+                  setActiveProjectId(null);
+                  setExId("__custom__");
+                  setCircuit(blank);
+                  setOverrides({});
+                  setPop(null);
+                  setAc(null);
+                  setStability(null);
+                  setShowDocMenu(false);
+                  void apiCanvasSync(blank);
+                }}
+              >
+                <Trash2 size={12} /> 清空当前画布
+              </button>
+            </div>
           )}
-        </select>
+        </div>
 
         <button
           type="button"
-          className="btn"
-          onClick={() => setShowNewModal(true)}
-          title="新建空白或模板原理图"
-        >
-          <FilePlus2 size={13} /> 新建
-        </button>
-
-        <button
-          type="button"
-          className={`btn ${viewSettings.showPalette ? "primary" : ""}`}
+          className={`icon-btn ${viewSettings.showPalette ? "active" : ""}`}
           onClick={() =>
             setViewSettings((s) => ({ ...s, showPalette: !s.showPalette }))
           }
-          title="展开/收起左侧元件库（放置新器件）"
+          title="元件库（展开/收起）"
+          aria-label="元件库"
         >
-          <PanelLeft size={13} /> 器件库
+          <PanelLeft size={15} />
         </button>
 
         <div className="seg" role="tablist" aria-label="画布工具模式">
@@ -1207,17 +1363,19 @@ export default function App() {
             type="button"
             className={tool === "select" ? "active" : ""}
             onClick={() => setTool("select")}
-            title="选择、拖拽与编辑元件 (V)"
+            title="选择与编辑 (V)"
+            aria-label="选择模式"
           >
-            <MousePointer2 size={13} /> 选择 V
+            <MousePointer2 size={13} />
           </button>
           <button
             type="button"
             className={tool === "probe" ? "active" : ""}
             onClick={() => setTool("probe")}
-            title="探针模式：点连线测电压、点器件测电流、点控制块测信号 (P)"
+            title="探针测波形 (P)"
+            aria-label="探针模式"
           >
-            <Crosshair size={13} /> 探针 P
+            <Crosshair size={13} />
           </button>
         </div>
 
@@ -1229,20 +1387,21 @@ export default function App() {
             value={probeSubMode}
             onChange={(e) => setProbeSubMode(e.target.value as ProbeSubMode)}
           >
-            <option value="auto">自动 (线V/件I)</option>
-            <option value="voltage">仅电压 V</option>
-            <option value="current">仅电流 I</option>
+            <option value="auto">自动</option>
+            <option value="voltage">V</option>
+            <option value="current">I</option>
           </select>
         )}
 
         <button
           type="button"
-          className="btn primary"
+          className="btn primary run-pill"
           onClick={run}
           disabled={busy || !circuit}
-          title="执行 POP 周期稳态 + AC 直接扫频 (R)"
+          title="运行 POP + AC 仿真 (R)"
+          aria-label="运行仿真"
         >
-          <Play size={13} /> {busy ? "仿真中…" : "运行 R"}
+          <Play size={13} /> {busy ? "…" : "运行"}
         </button>
 
         <div className="btn-group">
@@ -1272,27 +1431,25 @@ export default function App() {
 
         <div className="status-strip">
           {pop?.metrics && (
-            <span className="numeric status-readout">
-              <span className={pop.metrics.mode === "CCM" ? "c4" : "c1"}>{pop.metrics.mode}</span>
-              {" · "}
-              <b>{pop.metrics.vout_avg.toFixed(3)} V</b>
-            </span>
-          )}
-          {stability && (
             <button
               type="button"
-              className={`stab-inline-pill ${stability.overall_health}`}
+              className="telemetry-pill numeric"
               onClick={() => {
                 setDockTab("stability");
                 if (!dockOpen) setDockOpen(true);
               }}
-              title="点击查看完整稳定性分析（Floquet / 阻尼 / 次谐波 / 多跳 / AC 裕度）"
+              title={
+                stability
+                  ? `稳定性：${stability.overall_health} · |λ|max=${stability.max_floquet_mag.toFixed(4)}（点击查看详情）`
+                  : "实时稳态读数"
+              }
             >
-              {stability.overall_health === "HEALTHY"
-                ? "稳定"
-                : stability.overall_health === "MARGINAL"
-                  ? "裕度偏低"
-                  : "失稳风险"}
+              <span
+                className={`health-dot ${stability?.overall_health ?? "NEUTRAL"}`}
+                aria-hidden="true"
+              />
+              <span className="muted">{pop.metrics.mode}</span>
+              <b>{pop.metrics.vout_avg.toFixed(3)} V</b>
             </button>
           )}
         </div>
@@ -1303,31 +1460,44 @@ export default function App() {
               type="button"
               className="btn primary"
               onClick={() => setShowUpdate(true)}
-              title={`发现远端新版本 v${updateInfo.latestVersion}，点击查看更新日志并一键升级`}
+              title={`发现远端新版本 v${updateInfo.latestVersion}，点击一键升级`}
             >
-              <CloudDownload size={13} /> 升级 v{updateInfo.latestVersion}
+              <CloudDownload size={13} /> v{updateInfo.latestVersion}
             </button>
           )}
 
           <button
             type="button"
-            className="btn"
+            className="icon-btn"
             onClick={() => {
               setDesignInitTab("wizard");
               setShowDesignWizard(true);
             }}
-            title="一键电源设计向导（输规格自动综合闭环电路 + 签核）与工程评审报告导出"
+            title="电源设计向导 & 工程评审报告"
+            aria-label="设计向导"
           >
-            <Wand2 size={13} /> 设计向导
+            <Wand2 size={15} />
           </button>
 
           <button
             type="button"
-            className={`btn ${rightPane === "agent" ? "primary" : ""}`}
-            onClick={() => setRightPane((p) => (p === "agent" ? "inspector" : "agent"))}
-            title="切换右侧面板到实时 AI Agent（支持直接绘电路、加端口与运行仿真）"
+            className="icon-btn plugin-entry-btn"
+            onClick={() => setShowPlugins(true)}
+            title={`社区插件中心（已启用 ${pluginCount} 个插件）`}
+            aria-label="插件中心"
           >
-            <Bot size={13} /> Agent
+            <Puzzle size={15} />
+            {pluginCount > 0 && <span className="micro-badge numeric">{pluginCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            className={`icon-btn ${rightPane === "agent" ? "active" : ""}`}
+            onClick={() => setRightPane((p) => (p === "agent" ? "inspector" : "agent"))}
+            title="AI Agent 协同面板"
+            aria-label="Agent"
+          >
+            <Bot size={15} />
           </button>
 
           <button
@@ -1479,7 +1649,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.2.3"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.3.0"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -1883,6 +2053,32 @@ export default function App() {
           </label>
         </div>
       </ModalDialog>
+
+      <PluginManagerDialog
+        open={showPlugins}
+        onClose={() => setShowPlugins(false)}
+        circuit={circuit}
+        metrics={pop?.metrics}
+        stability={stability}
+        onLoadCircuit={(ir) => {
+          setActiveProjectId(null);
+          activateCircuit("__custom__", ir);
+        }}
+        onCircuitMutated={() => {
+          void run();
+        }}
+        onTriggerRun={(mode) => {
+          if (!circuit) return;
+          if (mode === "transient") {
+            setScopeSource("transient");
+            setDockTab("scope");
+            void runTransientNow(transientCfg, collectExtraProbes(traces));
+          } else {
+            void run();
+          }
+        }}
+        onPluginCountChange={setPluginCount}
+      />
 
       <UpdateDialog
         open={showUpdate}

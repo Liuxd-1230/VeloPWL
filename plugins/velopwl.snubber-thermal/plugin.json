@@ -1,0 +1,35 @@
+{
+  "id": "velopwl.snubber-thermal",
+  "name": "RC 吸收网络与热阻估算工具",
+  "version": "1.0.0",
+  "author": "VeloPWL Community",
+  "description": "根据寄生电感与开关结电容自动计算 RC Snubber 阻容参数，并读取当前电路 POP 损耗拆解估算 MOSFET / 二极管结温温升。",
+  "category": "power-stage",
+  "homepage": "https://github.com/Liuxd-1230/VeloPWL",
+  "permissions": ["read_circuit", "edit_circuit"],
+  "contributes": {
+    "commands": [
+      {
+        "id": "snubber_thermal_audit",
+        "title": "RC 吸收网络设计与当前结温估算",
+        "description": "结合当前 POP 损耗拆解与寄生参数，生成 Snubber RC 推荐值与结温估算报告",
+        "inputs": [
+          { "key": "l_stray_nh", "label": "回路寄生电感 Lstray (nH)", "type": "number", "default": 15 },
+          { "key": "c_oss_pf", "label": "开关节点等效电容 Coss (pF)", "type": "number", "default": 220 },
+          { "key": "vin", "label": "母线电压 Vin (V)", "type": "number", "default": 12 },
+          { "key": "fsw_khz", "label": "开关频率 fsw (kHz)", "type": "number", "default": 200 },
+          { "key": "rth_ja", "label": "热阻 RthJA (°C/W)", "type": "number", "default": 45 }
+        ],
+        "script": "scripts/snubber_calc.js"
+      }
+    ],
+    "panels": [
+      {
+        "id": "snubber_panel",
+        "title": "RC 吸收与热估算面板",
+        "description": "读取实时 POP 损耗并一键向开关节点 sw 插入 RC Snubber",
+        "entry": "ui/index.html"
+      }
+    ]
+  }
+}

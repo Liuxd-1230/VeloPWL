@@ -403,3 +403,100 @@ export const apiApplyUpdate = () =>
     sha256Verified: boolean;
     message: string;
   }>("/api/update/apply", {});
+
+// ── Community Plugin System v1 API ──────────────────────────────────────────
+
+export interface PluginTemplateContrib {
+  id: string;
+  name: string;
+  description: string;
+  file: string;
+}
+
+export interface PluginMacroContrib {
+  id: string;
+  name: string;
+  description: string;
+  file: string;
+}
+
+export interface PluginCommandInput {
+  key: string;
+  label: string;
+  type: string;
+  default?: unknown;
+}
+
+export interface PluginCommandContrib {
+  id: string;
+  title: string;
+  description: string;
+  inputs: PluginCommandInput[];
+  script: string;
+}
+
+export interface PluginPanelContrib {
+  id: string;
+  title: string;
+  description: string;
+  entry: string;
+}
+
+export interface InstalledPluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  category: string;
+  homepage?: string | null;
+  permissions: string[];
+  contributes: {
+    templates: PluginTemplateContrib[];
+    macros: PluginMacroContrib[];
+    commands: PluginCommandContrib[];
+    panels: PluginPanelContrib[];
+  };
+  enabled: boolean;
+  builtin: boolean;
+  rootDir: string;
+}
+
+export interface PluginsListResponse {
+  sdkVersion: string;
+  pluginsDir: string;
+  builtinDir: string | null;
+  plugins: InstalledPluginInfo[];
+}
+
+export const apiListPlugins = async (): Promise<PluginsListResponse> => {
+  const r = await fetch("/api/plugins");
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+};
+
+export const apiTogglePlugin = (id: string, enabled: boolean) =>
+  post<{ ok: boolean; id: string; enabled: boolean }>("/api/plugins/toggle", { id, enabled });
+
+export const apiInstallPlugin = (payload: {
+  mode: "zip_base64" | "url" | "scaffold";
+  zipBase64?: string;
+  url?: string;
+  id?: string;
+  name?: string;
+  author?: string;
+  description?: string;
+}) => post<{ ok: boolean; plugin: InstalledPluginInfo }>("/api/plugins/install", payload);
+
+export const apiDeletePlugin = async (id: string): Promise<{ ok: boolean; id: string }> => {
+  const r = await fetch(`/api/plugins/${encodeURIComponent(id)}`, { method: "DELETE" });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data?.error || `HTTP ${r.status}`);
+  return data;
+};
+
+export const pluginAssetUrl = (pluginId: string, relPath: string) =>
+  `/api/plugins/${encodeURIComponent(pluginId)}/asset/${relPath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;

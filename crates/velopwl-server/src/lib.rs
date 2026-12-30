@@ -2,6 +2,7 @@
 
 pub mod llm;
 pub mod pi_harness;
+pub mod plugins;
 pub mod stability_svc;
 pub mod updater;
 
@@ -1394,6 +1395,12 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/llm/test", post(llm::api_llm_test))
         .route("/api/llm/chat", post(llm::api_llm_chat))
         .route("/api/agent/pi/stream", post(pi_harness::api_pi_stream))
+        .route("/api/plugins", get(plugins::api_plugins_list))
+        .route("/api/plugins/toggle", post(plugins::api_plugins_toggle))
+        .route("/api/plugins/install", post(plugins::api_plugins_install))
+        .route("/api/plugins/sdk.js", get(plugins::api_plugins_sdk))
+        .route("/api/plugins/{id}", axum::routing::delete(plugins::api_plugins_delete))
+        .route("/api/plugins/{id}/asset/{*path}", get(plugins::api_plugins_asset))
         .route("/api/update/check", get(updater::api_update_check))
         .route("/api/update/apply", post(updater::api_update_apply))
         .route("/api/canvas", get(api_canvas_get))

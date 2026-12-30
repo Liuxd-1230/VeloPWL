@@ -143,6 +143,35 @@ function persistLocalLlmConfig(cfg: LlmConfig) {
   }
 }
 
+function providerBrandColor(model: string, baseUrl: string): string {
+  const s = `${model} ${baseUrl}`.toLowerCase();
+  if (s.includes("deepseek")) return "#6366f1"; // Indigo
+  if (s.includes("gemini") || s.includes("google")) return "#0ea5e9"; // Sky
+  if (s.includes("claude") || s.includes("anthropic")) return "#f59e0b"; // Amber
+  if (s.includes("gpt") || s.includes("o1") || s.includes("o3") || s.includes("openai"))
+    return "#10b981"; // Emerald
+  if (s.includes("qwen") || s.includes("dashscope")) return "#8b5cf6"; // Violet
+  if (s.includes("localhost") || s.includes("127.0.0.1") || s.includes("ollama"))
+    return "#64748b"; // Slate
+  return "#3b82f6";
+}
+
+function nextThinkingLevel(cur: ThinkingLevel): ThinkingLevel {
+  const order: ThinkingLevel[] = ["off", "low", "medium", "high"];
+  return order[(order.indexOf(cur) + 1) % order.length];
+}
+
+function thinkingBarsCount(level: ThinkingLevel): number {
+  return level === "high" ? 3 : level === "medium" ? 2 : level === "low" ? 1 : 0;
+}
+
+const THINKING_LABEL_MAP: Record<ThinkingLevel, string> = {
+  off: "思考关闭",
+  low: "低思考",
+  medium: "中思考",
+  high: "高思考",
+};
+
 function buildMcpSnippet(mcpExePath: string): string {
   const escaped = mcpExePath.replace(/\\/g, "\\\\");
   return `{
@@ -582,20 +611,17 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
         <div className="agent-chat">
           {!isConfigured ? (
             <div className="agent-setup-card">
-              <div className="row" style={{ justifyContent: "flex-start", gap: 6 }}>
-                <Bot size={16} className="c2" />
-                <strong>连接大模型或外部 MCP</strong>
+              <div className="row" style={{ justifyContent: "flex-start", gap: 8 }}>
+                <span className="agent-orb" />
+                <strong>连接模型即可协同绘图与仿真</strong>
               </div>
-              <p className="muted" style={{ margin: "6px 0 10px", lineHeight: 1.5 }}>
-                后端采用 <strong>Pi Agent Harness</strong> 驱动流式推理与工具调用，支持直接操作画布（放器件、连线、补偿器综合与运行仿真）并实时同步到原理图与波形。
-              </p>
-              <div className="btn-group" style={{ flexWrap: "wrap", marginBottom: 8 }}>
+              <div className="btn-group" style={{ marginTop: 12, flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className="btn btn-xs primary"
                   onClick={() => setTab("config")}
                 >
-                  <Settings size={11} /> 配置 URL / API Key 与获取模型
+                  <Settings size={11} /> 配置接口
                 </button>
                 <button
                   type="button"
@@ -605,24 +631,20 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                     setTab("config");
                   }}
                 >
-                  <Plug size={11} /> 复制 MCP 配置
+                  <Plug size={11} /> 复制 MCP
                 </button>
-              </div>
-              <div className="muted" style={{ fontSize: 10.5 }}>
-                外部客户端（Claude Code / Cursor / Codex / Antigravity）连接 MCP 后，同样可直接在此画布实时绘电路与跑仿真。
               </div>
             </div>
           ) : (
             <>
               <div className="agent-msgs">
                 {messages.length === 0 && (
-                  <div className="muted pad-sm" style={{ lineHeight: 1.6 }}>
-                    已就绪（<strong>{cfg.model}</strong> · Pi 流式引擎）。可直接指令绘制、补偿或分析电路：
+                  <div className="agent-empty-stage">
                     <div className="agent-prompts">
                       {[
-                        "分析当前电路的稳定性、相位裕度与次谐波风险",
-                        "新建一个 24V 转 12V Buck，加 ESR 阻尼并运行仿真",
-                        "按 10 kHz 穿越频率与 60° 相位裕度自动综合 Type III 补偿器",
+                        "分析当前电路稳定性与裕度",
+                        "新建 24V→12V Buck 并仿真",
+                        "综合 10 kHz / 60° Type III 补偿",
                       ].map((q) => (
                         <button
                           key={q}
@@ -692,8 +714,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
 
               <div className="agent-composer-wrap">
                 <div className="agent-composer-controls">
-                  <label className="agent-mini-select" title="切换当前对话模型">
-                    <span className="muted">模型</span>
+                  {/* Provider-color-coded compact model pill (no redundant "模型" word!) */}
+                  <label className="model-chip" title={`切换模型（当前：${cfg.model}）`}>
+                    <span
+                      className="provider-dot"
+                      style={{ background: providerBrandColor(cfg.model, cfg.baseUrl) }}
+                      aria-hidden="true"
+                    />
                     <select
                       aria-label="选择对话模型"
                       value={cfg.model}
@@ -708,25 +735,29 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                     </select>
                   </label>
 
-                  <label className="agent-mini-select" title="设置推理思考等级（reasoning_effort）">
-                    <Brain size={11} className="muted" />
-                    <select
-                      aria-label="选择思考等级"
-                      value={cfg.thinkingLevel}
-                      disabled={running}
-                      onChange={(e) =>
-                        handleQuickChatSetting({
-                          thinkingLevel: e.target.value as ThinkingLevel,
-                        })
-                      }
-                    >
-                      {THINKING_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          思考:{opt.label}
-                        </option>
+                  {/* Visual 3-bar color-coded thinking intensity toggle (zero verbose text!) */}
+                  <button
+                    type="button"
+                    className={`thinking-pill level-${cfg.thinkingLevel}`}
+                    disabled={running}
+                    onClick={() =>
+                      handleQuickChatSetting({
+                        thinkingLevel: nextThinkingLevel(cfg.thinkingLevel),
+                      })
+                    }
+                    title={`点击切换思考强度（当前：${THINKING_LABEL_MAP[cfg.thinkingLevel]}）`}
+                    aria-label={`思考等级：${THINKING_LABEL_MAP[cfg.thinkingLevel]}`}
+                  >
+                    <Brain size={11} />
+                    <span className="thinking-bars" aria-hidden="true">
+                      {[1, 2, 3].map((bar) => (
+                        <i
+                          key={bar}
+                          className={bar <= thinkingBarsCount(cfg.thinkingLevel) ? "lit" : ""}
+                        />
                       ))}
-                    </select>
-                  </label>
+                    </span>
+                  </button>
                 </div>
 
                 <form
@@ -742,7 +773,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                     style={{ flex: 1 }}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder="指令 Agent 绘电路、加端口、设计补偿或分析…"
+                    placeholder="输入指令…"
                   />
                   {running ? (
                     <button
@@ -1025,21 +1056,25 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
             </label>
           </div>
 
-          <div className="el-section">
-            <div className="row" style={{ marginBottom: 6 }}>
+          <details className="el-section mcp-collapse">
+            <summary className="row" style={{ cursor: "pointer", userSelect: "none" }}>
               <span className="section-label" style={{ marginBottom: 0 }}>
-                MCP 实时画布接入（28 个工具）
+                MCP 接入 (28 工具)
               </span>
-              <button type="button" className="btn btn-xs" onClick={handleCopyMcp}>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleCopyMcp();
+                }}
+              >
                 {copiedMcp ? <Check size={11} /> : <Copy size={11} />}
                 {copiedMcp ? "已复制" : "复制"}
               </button>
-            </div>
-            <p className="muted" style={{ margin: "0 0 6px" }}>
-              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、一键规格综合、生成评审报告、导出 SPICE/LTspice/SIMPLIS 并同步至本页面：
-            </p>
-            <pre className="json-mini">{mcpSnippet}</pre>
-          </div>
+            </summary>
+            <pre className="json-mini" style={{ marginTop: 8 }}>{mcpSnippet}</pre>
+          </details>
         </div>
       )}
     </aside>

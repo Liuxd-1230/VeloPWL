@@ -51,6 +51,9 @@ Copy-Item (Join-Path $Root "LICENSE") $StageRoot
 Copy-Item (Join-Path $Root "README.md") $StageRoot
 Copy-Item -Recurse (Join-Path $Root "web\dist") (Join-Path $StageRoot "web")
 Copy-Item -Recurse (Join-Path $Root "examples") (Join-Path $StageRoot "examples")
+if (Test-Path (Join-Path $Root "plugins")) {
+    Copy-Item -Recurse (Join-Path $Root "plugins") (Join-Path $StageRoot "plugins")
+}
 
 # 4. Create Portable / Auto-Update Payload ZIP
 $ZipName = "VeloPWL-$Tag-windows-x86_64.zip"
@@ -101,7 +104,7 @@ $Manifest = [ordered]@{
     tag = $Tag
     published_at = $PublishedAt
     release_url = "https://github.com/$Repo/releases/tag/$Tag"
-    notes = "VeloPWL $Tag — Markdown + KaTeX LaTeX rendering in Agent chat, forgiving add_element schema normalization + COT guidance, live Windows Registry & *_API_KEY env var detection, and clean portable MCP paths in README/UI."
+    notes = "VeloPWL $Tag — Community Plugin System (Plugin SDK v1 + COT Toolkit & Snubber/Thermal plugins), folder-based schematic manager with delete & collapsed Defaults folder, sculpted precision-instrument UI with visual color-coded model & thinking-level pills."
     windows_x86_64 = [ordered]@{
         name = $ZipName
         url = "$BaseDl/$ZipName"

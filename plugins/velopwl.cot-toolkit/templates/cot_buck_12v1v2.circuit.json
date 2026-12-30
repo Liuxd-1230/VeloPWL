@@ -1,0 +1,57 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "cot-buck-12v-to-1v2",
+    "description": "12V -> 1.2V Constant On-Time (COT) Buck with physical RC one-shot timer (Ton = 200ns @ 500kHz)",
+    "tags": ["plugin", "cot", "buck"]
+  },
+  "ground": "gnd",
+  "nodes": ["gnd", "vin", "sw", "vout", "vref", "v_ton", "v_th"],
+  "signals": ["cot_trig", "cot_timeout", "gate", "gate_n"],
+  "parameters": {
+    "Vin": 12.0,
+    "Vref": 1.2,
+    "L": 2.2e-6,
+    "C": 47e-6,
+    "Rload": 0.4,
+    "Ichg": 1e-3,
+    "Cton": 200e-12
+  },
+  "elements": [
+    { "kind": "vsource", "id": "V1", "p": "vin", "n": "gnd", "waveform": { "type": "dc", "value": "$Vin" } },
+    {
+      "kind": "pwl_switch", "id": "S1", "p": "vin", "n": "sw",
+      "on": { "r": 0.015 }, "off": { "r": 1e7 },
+      "control": { "type": "signal", "signal": "gate", "vth": 0.5 }
+    },
+    { "kind": "diode", "id": "D1", "anode": "gnd", "cathode": "sw", "vf": 0.3, "ron": 0.015, "roff": 1e7 },
+    { "kind": "inductor", "id": "L1", "p": "sw", "n": "vout", "l": "$L", "dcr": 0.01, "ic": 3.0 },
+    { "kind": "capacitor", "id": "C1", "p": "vout", "n": "gnd", "c": "$C", "esr": 0.015, "ic": 1.2 },
+    { "kind": "resistor", "id": "R1", "p": "vout", "n": "gnd", "r": "$Rload" },
+    { "kind": "vsource", "id": "VREF", "p": "vref", "n": "gnd", "waveform": { "type": "dc", "value": "$Vref" } },
+    { "kind": "comparator", "id": "CMP_FB", "inp": "vref", "inn": "vout", "out": "cot_trig", "voh": 1.0, "vol": 0.0, "hyst": 0.002 },
+    { "kind": "sr_latch", "id": "SR_COT", "set": "cot_trig", "reset": "cot_timeout", "out": "gate", "out_bar": "gate_n", "vth": 0.5, "voh": 1.0, "vol": 0.0 },
+    { "kind": "isource", "id": "I_TON", "p": "gnd", "n": "v_ton", "waveform": { "type": "dc", "value": "$Ichg" } },
+    { "kind": "capacitor", "id": "C_TON", "p": "v_ton", "n": "gnd", "c": "$Cton", "ic": 0.0 },
+    {
+      "kind": "pwl_switch", "id": "S_TON_RST", "p": "v_ton", "n": "gnd",
+      "on": { "r": 1.0 }, "off": { "r": 1e7 },
+      "control": { "type": "signal", "signal": "gate_n", "vth": 0.5 }
+    },
+    { "kind": "vsource", "id": "V_TON_TH", "p": "v_th", "n": "gnd", "waveform": { "type": "dc", "value": 1.0 } },
+    { "kind": "comparator", "id": "CMP_TON", "inp": "v_ton", "inn": "v_th", "out": "cot_timeout", "voh": 1.0, "vol": 0.0, "hyst": 0.0 }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tStart": 0,
+      "tEnd": 200e-6,
+      "hInit": 2e-9,
+      "hMin": 1e-12,
+      "hMax": 20e-9,
+      "metricsWindowCycles": 5,
+      "probes": ["v(vout)", "i(L1)", "v(v_ton)", "s(gate)", "s(cot_timeout)"]
+    }
+  ]
+}

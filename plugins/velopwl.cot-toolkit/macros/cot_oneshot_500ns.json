@@ -1,0 +1,20 @@
+{
+  "name": "COT 500ns One-Shot Module",
+  "parameters": {
+    "Ichg_cot": 1e-3,
+    "Cton_cot": 500e-12
+  },
+  "elements": [
+    { "kind": "comparator", "id": "CMP_COT_FB", "inp": "vref", "inn": "vout", "out": "cot_trig", "voh": 1.0, "vol": 0.0, "hyst": 0.002 },
+    { "kind": "sr_latch", "id": "SR_COT", "set": "cot_trig", "reset": "cot_timeout", "out": "cot_gate", "out_bar": "cot_gate_n", "vth": 0.5, "voh": 1.0, "vol": 0.0 },
+    { "kind": "isource", "id": "I_COT_TON", "p": "gnd", "n": "v_cot_ton", "waveform": { "type": "dc", "value": "$Ichg_cot" } },
+    { "kind": "capacitor", "id": "C_COT_TON", "p": "v_cot_ton", "n": "gnd", "c": "$Cton_cot", "ic": 0.0 },
+    {
+      "kind": "pwl_switch", "id": "S_COT_RST", "p": "v_cot_ton", "n": "gnd",
+      "on": { "r": 1.0 }, "off": { "r": 1e7 },
+      "control": { "type": "signal", "signal": "cot_gate_n", "vth": 0.5 }
+    },
+    { "kind": "vsource", "id": "V_COT_TH", "p": "v_cot_th", "n": "gnd", "waveform": { "type": "dc", "value": 1.0 } },
+    { "kind": "comparator", "id": "CMP_COT_TON", "inp": "v_cot_ton", "inn": "v_cot_th", "out": "cot_timeout", "voh": 1.0, "vol": 0.0, "hyst": 0.0 }
+  ]
+}

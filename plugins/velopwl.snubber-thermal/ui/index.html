@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>RC 吸收与热估算面板</title>
+  <script src="/api/plugins/sdk.js"></script>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 12px; color: #0f172a; background: #f8fafc; font-size: 13px; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: #475569; }
+    input { padding: 6px 8px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 13px; }
+    button { padding: 7px 12px; border-radius: 7px; border: 1px solid #2563eb; background: #2563eb; color: #fff; cursor: pointer; font-weight: 600; font-size: 12px; margin-top: 10px; }
+    .kpi { font-family: ui-monospace, monospace; font-size: 12.5px; background: #f0fdf4; color: #166534; padding: 8px 10px; border-radius: 8px; margin-top: 8px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h3 style="margin:0 0 8px">RC Snubber 快速设计与注入</h3>
+    <div class="grid">
+      <label>寄生电感 Lstray (nH)<input id="ls" type="number" value="15" /></label>
+      <label>开关结电容 Coss (pF)<input id="co" type="number" value="220" /></label>
+    </div>
+    <div id="kpi" class="kpi">计算中…</div>
+    <button id="injectBtn">一键向 sw 节点插入 RC Snubber</button>
+    <div id="msg" style="margin-top:8px;font-size:12px;color:#059669"></div>
+  </div>
+  <script>
+    const el = (id) => document.getElementById(id);
+    function update() {
+      const ls = (Number(el("ls").value) || 15) * 1e-9;
+      const co = (Number(el("co").value) || 220) * 1e-12;
+      const r = Math.sqrt(ls / co);
+      const c = 3 * co;
+      const fMhz = 1 / (2 * Math.PI * Math.sqrt(ls * co)) / 1e6;
+      el("kpi").textContent = `振铃频率 ${fMhz.toFixed(1)} MHz · Rsnub = ${r.toFixed(1)} Ω · Csnub = ${(c * 1e12).toFixed(0)} pF`;
+      return { r, c };
+    }
+    el("ls").oninput = update;
+    el("co").oninput = update;
+    update();
+
+    el("injectBtn").onclick = async () => {
+      const { r, c } = update();
+      const sfx = Math.floor(Math.random() * 90 + 10);
+      await window.VeloPWL.addElements([
+        { kind: "resistor", id: `R_SNUB_${sfx}`, p: "sw", n: `snub_${sfx}`, r: Number(r.toFixed(2)) },
+        { kind: "capacitor", id: `C_SNUB_${sfx}`, p: `snub_${sfx}`, n: "gnd", c, ic: 0 }
+      ]);
+      el("msg").textContent = `已向 sw 节点插入 R_SNUB_${sfx} (${r.toFixed(1)} Ω) 与 C_SNUB_${sfx} (${(c*1e12).toFixed(0)} pF)。`;
+      await window.VeloPWL.notify("已向画布插入 RC Snubber");
+    };
+  </script>
+</body>
+</html>

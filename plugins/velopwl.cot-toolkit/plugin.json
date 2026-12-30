@@ -1,0 +1,50 @@
+{
+  "id": "velopwl.cot-toolkit",
+  "name": "COT 恒定导通时间控制器套件",
+  "version": "1.0.0",
+  "author": "VeloPWL Community",
+  "description": "提供开箱即用的 COT（Constant On-Time）Buck 完整电路模板、500 ns 物理单稳态定时器宏模块、Ton/ESR 稳定性计算命令与交互式 COT 设计面板。",
+  "category": "control",
+  "homepage": "https://github.com/Liuxd-1230/VeloPWL",
+  "permissions": ["read_circuit", "edit_circuit", "run_simulation"],
+  "contributes": {
+    "templates": [
+      {
+        "id": "cot_buck_12v1v2",
+        "name": "12V → 1.2V COT Buck 控制器",
+        "description": "基于物理 RC 单稳态定时器 + SR 锁存器 + 谷值比较器的恒定导通时间 Buck",
+        "file": "templates/cot_buck_12v1v2.circuit.json"
+      }
+    ],
+    "macros": [
+      {
+        "id": "cot_oneshot_500ns",
+        "name": "COT 500ns 单稳态定时模块",
+        "description": "向当前原理图一键插入物理 RC 500ns 单次定时复位模块 + SR 锁存器",
+        "file": "macros/cot_oneshot_500ns.json"
+      }
+    ],
+    "commands": [
+      {
+        "id": "cot_ton_esr_calc",
+        "title": "计算 COT 导通时间与最小稳定 ESR",
+        "description": "根据 Vin / Vout / fsw / Cout 计算目标 Ton、RC 定时参数及 COT 稳定性所需最小 ESR",
+        "inputs": [
+          { "key": "vin", "label": "输入电压 Vin (V)", "type": "number", "default": 12 },
+          { "key": "vout", "label": "输出电压 Vout (V)", "type": "number", "default": 1.2 },
+          { "key": "fsw_khz", "label": "目标开关频率 fsw (kHz)", "type": "number", "default": 500 },
+          { "key": "cout_uf", "label": "输出电容 Cout (uF)", "type": "number", "default": 47 }
+        ],
+        "script": "scripts/cot_calc.js"
+      }
+    ],
+    "panels": [
+      {
+        "id": "cot_designer_panel",
+        "title": "COT 交互式设计面板",
+        "description": "实时调节 Ton、一键插入 COT 定时器并运行仿真",
+        "entry": "ui/index.html"
+      }
+    ]
+  }
+}

@@ -657,7 +657,7 @@ $bakDir = Join-Path $installDir '.update-backup'
 if (Test-Path $bakDir) {{ Remove-Item -Recurse -Force $bakDir }}
 New-Item -ItemType Directory -Force -Path $bakDir | Out-Null
 
-$items = @('velopwl-server.exe', 'velopwl-mcp.exe', 'web', 'examples', 'LICENSE', 'README.md')
+$items = @('velopwl-server.exe', 'velopwl-mcp.exe', 'web', 'examples', 'plugins', 'LICENSE', 'README.md')
 try {{
     foreach ($item in $items) {{
         $src = Join-Path $payloadDir $item
