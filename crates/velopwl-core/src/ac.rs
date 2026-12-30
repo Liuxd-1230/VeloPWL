@@ -121,64 +121,224 @@ fn csolve(mut a: Vec<Vec<C64>>, mut b: Vec<C64>) -> Option<Vec<C64>> {
     Some(x)
 }
 
-fn duty_of(net: &Netlist) -> Option<f64> {
-    if let Some(d) = net.devices.iter().find_map(|d| {
-        if let Device::PwlSwitch {
-            control: SwitchControlSpec::Clock(clock),
-            ..
-        } = d
-        {
-            Some(clock.duty)
-        } else {
-            None
-        }
-    }) {
-        return Some(d);
-    }
-    net.devices.iter().find_map(|d| {
-        if let Device::Vsource {
-            waveform: crate::netlist::WaveformSpec::Pulse { width, period, .. },
-            ..
-        } = d
-        {
-            if *period > 0.0 {
-                Some(*width / *period)
+const DUTY_EPS: f64 = 1e-4;
+const DUTY_MIN: f64 = 1e-4;
+const DUTY_MAX: f64 = 1.0 - 1e-4;
+
+fn clamp_duty(d: f64) -> f64 {
+    d.clamp(DUTY_MIN, DUTY_MAX)
+}
+
+fn duty_close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= DUTY_EPS
+}
+
+fn clock_duties(net: &Netlist) -> Vec<f64> {
+    net.devices
+        .iter()
+        .filter_map(|d| {
+            if let Device::PwlSwitch {
+                control: SwitchControlSpec::Clock(clock),
+                ..
+            } = d
+            {
+                Some(clock.duty)
             } else {
                 None
             }
-        } else {
-            None
-        }
-    })
+        })
+        .collect()
 }
 
-fn net_with_duty(net: &Netlist, duty: f64) -> Netlist {
-    let mut n = net.clone();
-    let mut matched = false;
-    for d in &mut n.devices {
-        if let Device::PwlSwitch {
-            control: SwitchControlSpec::Clock(clock),
-            ..
-        } = d
-        {
-            clock.duty = duty;
-            matched = true;
-        }
-    }
-    if !matched {
-        for d in &mut n.devices {
+fn pulse_duties(net: &Netlist) -> Vec<f64> {
+    net.devices
+        .iter()
+        .filter_map(|d| {
             if let Device::Vsource {
                 waveform: crate::netlist::WaveformSpec::Pulse { width, period, .. },
                 ..
             } = d
             {
                 if *period > 0.0 {
-                    *width = duty * *period;
+                    Some(*width / *period)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Control duty is the first clock/pulse duty (high-side / PWM command). Complementary
+/// switches keep duty ≈ 1-D; multiphase legs that already share D stay locked together.
+fn duty_of(net: &Netlist) -> Option<f64> {
+    clock_duties(net)
+        .into_iter()
+        .next()
+        .or_else(|| pulse_duties(net).into_iter().next())
+}
+
+fn perturb_clock_duty(orig: f64, d0: f64, d_new: f64) -> f64 {
+    if duty_close(orig, d0) {
+        clamp_duty(d_new)
+    } else if duty_close(orig, 1.0 - d0) {
+        clamp_duty(1.0 - d_new)
+    } else {
+        orig
+    }
+}
+
+fn net_with_duty(net: &Netlist, duty: f64) -> Netlist {
+    let mut n = net.clone();
+    let clocks = clock_duties(net);
+    if let Some(&d0) = clocks.first() {
+        for d in &mut n.devices {
+            if let Device::PwlSwitch {
+                control: SwitchControlSpec::Clock(clock),
+                ..
+            } = d
+            {
+                let orig = clock.duty;
+                clock.duty = perturb_clock_duty(orig, d0, duty);
+                // Complementary legs turn on at the control switch turn-off. Sliding D
+                // without sliding that phase would overlap both devices (shoot-through).
+                if duty_close(orig, 1.0 - d0) {
+                    clock.phase = (clock.phase + (duty - d0) * clock.period).rem_euclid(clock.period);
+                }
+            }
+        }
+        return n;
+    }
+    if let Some(d0) = pulse_duties(net).into_iter().next() {
+        for d in &mut n.devices {
+            if let Device::Vsource {
+                waveform:
+                    crate::netlist::WaveformSpec::Pulse {
+                        width, period, delay, ..
+                    },
+                ..
+            } = d
+            {
+                if *period > 0.0 {
+                    let orig = *width / *period;
+                    *width = perturb_clock_duty(orig, d0, duty) * *period;
+                    if duty_close(orig, 1.0 - d0) {
+                        *delay += (duty - d0) * *period;
+                    }
                 }
             }
         }
     }
     n
+}
+
+fn node_has_vsource_not_ground(net: &Netlist, node: usize) -> bool {
+    net.devices.iter().any(|d| match d {
+        Device::Vsource { a, b, .. } => (*a == node || *b == node) && node != net.ground,
+        _ => false,
+    })
+}
+
+/// Convert every PwlSwitch to a clock while preserving complementary half-bridge pairs.
+/// High-side (shares a switching node with a ground-referenced low-side) keeps `d_star`;
+/// the complementary device gets `1-d_star` at phase `d_star * T`.
+fn freeze_switches_open_loop(ol: &mut Netlist, fsw: f64, d_star: f64) -> bool {
+    let period = 1.0 / fsw;
+    let d_star = clamp_duty(d_star);
+    let switches: Vec<(usize, usize, usize, Option<crate::netlist::ClockSpec>)> = ol
+        .devices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            if let Device::PwlSwitch { a, b, control, .. } = d {
+                let clk = match control {
+                    SwitchControlSpec::Clock(c) => Some(*c),
+                    SwitchControlSpec::Signal { .. } => None,
+                };
+                Some((i, *a, *b, clk))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if switches.is_empty() {
+        return false;
+    }
+
+    let d0 = switches
+        .iter()
+        .find_map(|(_, _, _, clk)| clk.map(|c| c.duty))
+        .unwrap_or(d_star);
+
+    let mut assigned = vec![false; ol.devices.len()];
+    for i in 0..switches.len() {
+        let (idx_i, a_i, b_i, clk_i) = switches[i];
+        if assigned[idx_i] {
+            continue;
+        }
+        for j in (i + 1)..switches.len() {
+            let (idx_j, a_j, b_j, clk_j) = switches[j];
+            if assigned[idx_j] {
+                continue;
+            }
+            let shared = [a_i, b_i]
+                .iter()
+                .any(|n| *n != ol.ground && (*n == a_j || *n == b_j));
+            if !shared {
+                continue;
+            }
+            let i_gnd = a_i == ol.ground || b_i == ol.ground;
+            let j_gnd = a_j == ol.ground || b_j == ol.ground;
+            let i_sup = node_has_vsource_not_ground(ol, a_i) || node_has_vsource_not_ground(ol, b_i);
+            let j_sup = node_has_vsource_not_ground(ol, a_j) || node_has_vsource_not_ground(ol, b_j);
+            let (hi_idx, lo_idx, hi_clk) = if i_sup && j_gnd {
+                (idx_i, idx_j, clk_i)
+            } else if j_sup && i_gnd {
+                (idx_j, idx_i, clk_j)
+            } else {
+                continue;
+            };
+            let phase_hi = hi_clk.map(|c| c.phase).unwrap_or(0.0);
+            if let Device::PwlSwitch { control, .. } = &mut ol.devices[hi_idx] {
+                if let Ok(clk) = crate::netlist::ClockSpec::from_freq(fsw, d_star, 0.0) {
+                    let mut clk = clk;
+                    clk.phase = phase_hi;
+                    *control = SwitchControlSpec::Clock(clk);
+                }
+            }
+            if let Device::PwlSwitch { control, .. } = &mut ol.devices[lo_idx] {
+                if let Ok(mut clk) = crate::netlist::ClockSpec::from_freq(fsw, clamp_duty(1.0 - d_star), 0.0)
+                {
+                    clk.phase = phase_hi + d_star * period;
+                    *control = SwitchControlSpec::Clock(clk);
+                }
+            }
+            assigned[hi_idx] = true;
+            assigned[lo_idx] = true;
+            break;
+        }
+    }
+
+    for (idx, _, _, clk) in switches {
+        if assigned[idx] {
+            continue;
+        }
+        let duty = if let Some(c) = clk {
+            perturb_clock_duty(c.duty, d0, d_star)
+        } else {
+            d_star
+        };
+        let phase_deg = clk.map(|c| c.phase / period * 360.0).unwrap_or(0.0);
+        if let Device::PwlSwitch { control, .. } = &mut ol.devices[idx] {
+            if let Ok(clk) = crate::netlist::ClockSpec::from_freq(fsw, duty, phase_deg) {
+                *control = SwitchControlSpec::Clock(clk);
+            }
+        }
+        assigned[idx] = true;
+    }
+    assigned.iter().any(|&a| a)
 }
 
 /// Gamma_d = dP(x*, D)/dD by central difference over one full switching period.
@@ -245,7 +405,14 @@ fn output_observation_for(
         return None;
     }
     let t0 = net.options.t_start;
-    let h_obs = (net.options.h_min * 10.0).clamp(1e-11, 1e-9);
+    let h_obs = {
+        let raw = net.options.h_min * 10.0;
+        if raw.is_finite() {
+            raw.clamp(1e-11, 1e-9)
+        } else {
+            1e-10
+        }
+    };
     // Establish steady-state active diode/switch mode at t0+
     let mut base_st = state_from_vec(net, &pop.steady_state_vec, t0);
     let mut dummy_stats = crate::transient::SolveStats::default();
@@ -629,19 +796,12 @@ fn sweep_compensator_loop_gain(
         d_star = 0.42;
     }
 
-    // Build open-loop power-stage netlist frozen at D* (same parasitics, ESR/ESL/DCR, i_sat/l_sat)
+    // Build open-loop power-stage netlist frozen at D* (same parasitics, ESR/ESL/DCR, i_sat/l_sat).
+    // Complementary / multiphase switches keep their relative duty and phase; they are never
+    // overwritten with one shared clock.
     let mut ol = net.clone();
     ol.controls.clear();
-    let mut has_sw = false;
-    for d in &mut ol.devices {
-        if let Device::PwlSwitch { control, .. } = d {
-            if let Ok(clk) = crate::netlist::ClockSpec::from_freq(fsw, d_star, 0.0) {
-                *control = SwitchControlSpec::Clock(clk);
-                has_sw = true;
-            }
-        }
-    }
-    if !has_sw {
+    if !freeze_switches_open_loop(&mut ol, fsw, d_star) {
         return None;
     }
     let ol_pop = crate::pop::solve_pop_with(&ol, &crate::pop::PopOptions::default());
@@ -1089,4 +1249,88 @@ pub fn sweep_vsource_to_node(
         };
     };
     sweep_from_gamma(net, pop, gamma, opt, output_node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlist::Netlist;
+    use velopwl_ir::CircuitIR;
+
+    fn complementary_net() -> Netlist {
+        let ir: CircuitIR = serde_json::from_str(
+            r#"{
+              "schemaVersion": "0.1.0",
+              "nodes": ["gnd", "vin", "sw", "vout"],
+              "ground": "gnd",
+              "elements": [
+                {"id": "V1", "kind": "vsource", "p": "vin", "n": "gnd",
+                 "waveform": {"type": "dc", "value": 12.0}},
+                {"id": "S_HI", "kind": "pwl_switch", "p": "vin", "n": "sw",
+                 "on": {"r": 0.02}, "off": {"r": 1e7},
+                 "control": {"type": "clock", "freq": 200000.0, "duty": 0.40, "phaseDeg": 0.0}},
+                {"id": "S_LO", "kind": "pwl_switch", "p": "sw", "n": "gnd",
+                 "on": {"r": 0.02}, "off": {"r": 1e7},
+                 "control": {"type": "clock", "freq": 200000.0, "duty": 0.60, "phaseDeg": 144.0}},
+                {"id": "L1", "kind": "inductor", "p": "sw", "n": "vout", "l": 47e-6},
+                {"id": "C1", "kind": "capacitor", "p": "vout", "n": "gnd", "c": 220e-6},
+                {"id": "R1", "kind": "resistor", "p": "vout", "n": "gnd", "r": 5.0}
+              ],
+              "analyses": [{"id": "tran", "kind": "transient", "tEnd": 1e-4}]
+            }"#,
+        )
+        .unwrap();
+        Netlist::from_ir(&ir).unwrap()
+    }
+
+    fn clocks(net: &Netlist) -> Vec<(String, f64, f64)> {
+        net.devices
+            .iter()
+            .filter_map(|d| {
+                if let Device::PwlSwitch {
+                    id,
+                    control: SwitchControlSpec::Clock(clock),
+                    ..
+                } = d
+                {
+                    Some((id.clone(), clock.duty, clock.phase))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn net_with_duty_perturbs_control_switch_and_keeps_complement() {
+        let net = complementary_net();
+        let before = clocks(&net);
+        assert_eq!(before.len(), 2);
+        let perturbed = net_with_duty(&net, 0.41);
+        let after = clocks(&perturbed);
+        let hi = after.iter().find(|c| c.0 == "S_HI").unwrap();
+        let lo = after.iter().find(|c| c.0 == "S_LO").unwrap();
+        assert!((hi.1 - 0.41).abs() < 1e-12, "high-side duty {}", hi.1);
+        assert!((lo.1 - 0.59).abs() < 1e-12, "low-side duty {}", lo.1);
+        assert!((hi.2 - before[0].2).abs() < 1e-18);
+        let period = 1.0 / 200_000.0;
+        assert!(
+            (lo.2 - (before[1].2 + 0.01 * period)).abs() < 1e-15,
+            "complementary phase must track the control turn-off, got {}",
+            lo.2
+        );
+        assert!((hi.1 + lo.1 - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn freeze_open_loop_keeps_half_bridge_complementary() {
+        let mut net = complementary_net();
+        assert!(freeze_switches_open_loop(&mut net, 200_000.0, 0.42));
+        let after = clocks(&net);
+        let hi = after.iter().find(|c| c.0 == "S_HI").unwrap();
+        let lo = after.iter().find(|c| c.0 == "S_LO").unwrap();
+        assert!((hi.1 - 0.42).abs() < 1e-9, "HS duty {}", hi.1);
+        assert!((lo.1 - 0.58).abs() < 1e-9, "LS duty {}", lo.1);
+        assert!((lo.2 - hi.2 - 0.42 / 200_000.0).abs() < 1e-12);
+    }
 }

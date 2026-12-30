@@ -893,9 +893,9 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             specs: MonteCarloSpecs {
                 vout_min: Some(spec.vout * 0.98),
                 vout_max: Some(spec.vout * 1.02),
-                max_ripple_pp: Some(dv_target * 1.5),
+                max_ripple_pp: Some(dv_target),
                 min_efficiency_pct: None,
-                min_phase_margin_deg: Some((spec.target_pm_deg - 15.0).max(30.0)),
+                min_phase_margin_deg: Some(spec.target_pm_deg),
                 require_stable: true,
             },
         };
@@ -923,19 +923,19 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             label: "稳态输出纹波".into(),
             target: format!("<= {:.2}% ({})", spec.max_ripple_pct, fmt_si(dv_target, "V")),
             actual: format!("{:.2}% ({})", ripple_pct, fmt_si(pop.metrics.vout_ripple_pp, "V")),
-            passed: pop.metrics.vout_ripple_pp <= dv_target * 1.15,
+            passed: pop.converged && pop.metrics.vout_ripple_pp <= dv_target,
         },
         SignoffCheck {
             id: "pm".into(),
             label: "环路相位裕度 PM".into(),
-            target: format!(">= {:.0}°", (spec.target_pm_deg - 8.0).max(40.0)),
+            target: format!(">= {:.0}°", spec.target_pm_deg),
             actual: match (ac_res.phase_margin_deg, ac_res.fc_hz) {
                 (Some(pm), Some(fc)) => format!("{:.1}° @ {}", pm, fmt_si(fc, "Hz")),
                 _ => "未测得".into(),
             },
             passed: ac_res
                 .phase_margin_deg
-                .map_or(false, |pm| pm >= (spec.target_pm_deg - 8.0).max(40.0)),
+                .map_or(false, |pm| pm >= spec.target_pm_deg),
         },
         SignoffCheck {
             id: "floquet".into(),
@@ -1559,6 +1559,36 @@ mod tests {
         );
         assert!(step_check.passed, "step check failed: {:?}", step_check);
         assert!(rep.step_error.is_none());
+        assert_eq!(rep.all_passed, rep.checks.iter().all(|c| c.passed));
+
+        let dv_target = (spec.vout * (spec.max_ripple_pct / 100.0)).max(2e-3);
+        let ripple = rep.checks.iter().find(|c| c.id == "ripple").expect("ripple check");
+        assert!(
+            ripple.target.contains(&format!("{:.2}%", spec.max_ripple_pct)),
+            "ripple target must quote the user spec, got {}",
+            ripple.target
+        );
+        assert_eq!(
+            ripple.passed,
+            rep.metrics.vout_ripple_pp <= dv_target,
+            "ripple pass must use the original dv_target, not a 1.15x relaxation: actual={} target={}",
+            rep.metrics.vout_ripple_pp,
+            dv_target
+        );
+        let pm = rep.checks.iter().find(|c| c.id == "pm").expect("pm check");
+        assert!(
+            pm.target.contains(&format!("{:.0}", spec.target_pm_deg)),
+            "PM target must quote the user spec, got {}",
+            pm.target
+        );
+        assert_eq!(
+            pm.passed,
+            rep.ac
+                .phase_margin_deg
+                .map_or(false, |v| v >= spec.target_pm_deg),
+            "PM pass must use the original target_pm_deg, not target-8°: {:?}",
+            rep.ac.phase_margin_deg
+        );
         assert_eq!(rep.all_passed, rep.checks.iter().all(|c| c.passed));
     }
 }

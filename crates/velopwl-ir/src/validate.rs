@@ -136,6 +136,15 @@ fn is_dc_conductive(e: &Element) -> bool {
     )
 }
 
+fn waveform_exprs(wf: &crate::model::Waveform) -> Vec<&NumExpr> {
+    match wf {
+        crate::model::Waveform::Dc { value } => vec![value],
+        crate::model::Waveform::Sin { amplitude, freq, .. } => vec![amplitude, freq],
+        crate::model::Waveform::Pulse { period, .. } => vec![period],
+        crate::model::Waveform::Pwl { .. } => Vec::new(),
+    }
+}
+
 fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
     match e {
         Element::Resistor { r, .. } => vec![r],
@@ -149,7 +158,9 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
             }
             v
         }
-        Element::Inductor { l, dcr, i_sat, l_sat, .. } => {
+        Element::Inductor {
+            l, dcr, i_sat, l_sat, ..
+        } => {
             let mut v = vec![l];
             if let Some(d) = dcr {
                 v.push(d);
@@ -163,7 +174,15 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
             v
         }
         Element::Diode { vf, ron, roff, .. } => vec![vf, ron, roff],
-        Element::PwlSwitch { on, off, control, t_rise, t_fall, c_oss, .. } => {
+        Element::PwlSwitch {
+            on,
+            off,
+            control,
+            t_rise,
+            t_fall,
+            c_oss,
+            ..
+        } => {
             let mut v = vec![&on.r, &off.r];
             if let crate::model::SwitchControl::Clock { freq, duty, .. } = control {
                 v.push(freq);
@@ -181,7 +200,9 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
             v
         }
         Element::Vcvs { gain, .. } | Element::Vccs { gain, .. } => vec![gain],
-        Element::Transformer { n_ratio, lm, lk, dcr, .. } => {
+        Element::Transformer {
+            n_ratio, lm, lk, dcr, ..
+        } => {
             let mut v = vec![n_ratio, lm];
             if let Some(x) = lk {
                 v.push(x);
@@ -191,6 +212,7 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
             }
             v
         }
+        Element::Vsource { waveform, .. } | Element::Isource { waveform, .. } => waveform_exprs(waveform),
         Element::Sawtooth { freq, amp, .. } => vec![freq, amp],
         Element::Gain { k, .. } => vec![k],
         Element::Limiter { lo, hi, .. } => vec![lo, hi],
@@ -233,6 +255,15 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
             "IR-E000",
             format!("unsupported schemaVersion: {}", ir.schema_version),
         ));
+    }
+
+    for (name, v) in &ir.parameters {
+        if !v.is_finite() {
+            out.push(Diagnostic::error(
+                "IR-E009",
+                format!("parameter {name} must be finite, got {v}"),
+            ));
+        }
     }
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -288,12 +319,21 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                 ));
             }
         }
-        if let Element::Transformer { id, p1, n1, p2, n2, .. } = e {
+        if let Element::Transformer {
+            id, p1, n1, p2, n2, ..
+        } = e
+        {
             if p1 == n1 {
-                out.push(Diagnostic::error("IR-E002", format!("{id}: primary self loop on '{p1}'")));
+                out.push(Diagnostic::error(
+                    "IR-E002",
+                    format!("{id}: primary self loop on '{p1}'"),
+                ));
             }
             if p2 == n2 {
-                out.push(Diagnostic::error("IR-E002", format!("{id}: secondary self loop on '{p2}'")));
+                out.push(Diagnostic::error(
+                    "IR-E002",
+                    format!("{id}: secondary self loop on '{p2}'"),
+                ));
             }
         }
         if let Some((a, b)) = pair_of(e) {
@@ -472,7 +512,12 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                     }
                 }
             }
-            Element::Capacitor { id, c, esr, esl, .. } => {
+            Element::Capacitor {
+                id, c, esr, esl, ic, ..
+            } => {
+                if !ic.is_finite() {
+                    out.push(Diagnostic::error("IR-E009", format!("{id}: ic must be finite")));
+                }
                 if let Ok(v) = c.eval(&ir.parameters) {
                     if v <= 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: c must be > 0")));
@@ -493,7 +538,10 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                     }
                 }
             }
-            Element::Inductor { id, l, dcr, .. } => {
+            Element::Inductor { id, l, dcr, ic, .. } => {
+                if !ic.is_finite() {
+                    out.push(Diagnostic::error("IR-E009", format!("{id}: ic must be finite")));
+                }
                 if let Ok(v) = l.eval(&ir.parameters) {
                     if v <= 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: l must be > 0")));
@@ -507,7 +555,18 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                     }
                 }
             }
-            Element::Transformer { id, n_ratio, lm, lk, dcr, .. } => {
+            Element::Transformer {
+                id,
+                n_ratio,
+                lm,
+                lk,
+                dcr,
+                ic,
+                ..
+            } => {
+                if !ic.is_finite() {
+                    out.push(Diagnostic::error("IR-E009", format!("{id}: ic must be finite")));
+                }
                 if let Ok(v) = n_ratio.eval(&ir.parameters) {
                     if v <= 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: n_ratio must be > 0")));
@@ -548,6 +607,9 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                 f_p1,
                 f_z2,
                 f_p2,
+                lo,
+                hi,
+                ic,
                 ..
             } => {
                 if !matches!(comp_type.as_str(), "type1" | "type2" | "type3") {
@@ -565,38 +627,126 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                     if let Some(ex) = opt {
                         if let Ok(v) = ex.eval(&ir.parameters) {
                             if v <= 0.0 {
-                                out.push(Diagnostic::error(
-                                    "IR-E009",
-                                    format!("{id}: {name} must be > 0"),
-                                ));
+                                out.push(Diagnostic::error("IR-E009", format!("{id}: {name} must be > 0")));
                             }
                         }
                     }
                 }
+                if let (Ok(lo_v), Ok(hi_v)) = (lo.eval(&ir.parameters), hi.eval(&ir.parameters)) {
+                    if lo_v > hi_v {
+                        out.push(Diagnostic::error(
+                            "IR-E009",
+                            format!("{id}: compensator lo ({lo_v}) must be <= hi ({hi_v})"),
+                        ));
+                    }
+                }
+                if !ic.is_finite() {
+                    out.push(Diagnostic::error("IR-E009", format!("{id}: ic must be finite")));
+                }
             }
             Element::Diode { id, ron, roff, .. } => {
                 if let Ok(v) = ron.eval(&ir.parameters) {
-                    if v < 0.0 {
-                        out.push(Diagnostic::error("IR-E009", format!("{id}: ron must be >= 0")));
+                    if !(v > 0.0) {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: ron must be > 0")));
                     }
                 }
                 if let Ok(v) = roff.eval(&ir.parameters) {
-                    if v <= 0.0 {
+                    if !(v > 0.0) {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: roff must be > 0")));
                     }
                 }
             }
-            Element::PwlSwitch { id, on, off, .. } => {
+            Element::PwlSwitch {
+                id, on, off, control, ..
+            } => {
                 if let Ok(v) = on.r.eval(&ir.parameters) {
-                    if v < 0.0 {
-                        out.push(Diagnostic::error("IR-E009", format!("{id}: on.r must be >= 0")));
+                    if !(v > 0.0) {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: on.r must be > 0")));
                     }
                 }
                 if let Ok(v) = off.r.eval(&ir.parameters) {
-                    if v <= 0.0 {
+                    if !(v > 0.0) {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: off.r must be > 0")));
                     }
                 }
+                if let crate::model::SwitchControl::Clock {
+                    duty,
+                    freq,
+                    phase_deg,
+                } = control
+                {
+                    if let Ok(v) = duty.eval(&ir.parameters) {
+                        if !(v > 0.0 && v < 1.0) {
+                            out.push(Diagnostic::error(
+                                "IR-E009",
+                                format!("{id}: clock duty must be in (0,1)"),
+                            ));
+                        }
+                    }
+                    if let Ok(v) = freq.eval(&ir.parameters) {
+                        if !(v > 0.0) {
+                            out.push(Diagnostic::error(
+                                "IR-E009",
+                                format!("{id}: clock freq must be > 0"),
+                            ));
+                        }
+                    }
+                    if !phase_deg.is_finite() {
+                        out.push(Diagnostic::error(
+                            "IR-E009",
+                            format!("{id}: clock phaseDeg must be finite"),
+                        ));
+                    }
+                }
+                if let crate::model::SwitchControl::Signal { vth, .. } = control {
+                    if !vth.is_finite() {
+                        out.push(Diagnostic::error(
+                            "IR-E009",
+                            format!("{id}: switch vth must be finite"),
+                        ));
+                    }
+                }
+            }
+            Element::Limiter { id, lo, hi, .. } => {
+                if let (Ok(lo_v), Ok(hi_v)) = (lo.eval(&ir.parameters), hi.eval(&ir.parameters)) {
+                    if lo_v > hi_v {
+                        out.push(Diagnostic::error(
+                            "IR-E009",
+                            format!("{id}: limiter lo ({lo_v}) must be <= hi ({hi_v})"),
+                        ));
+                    }
+                }
+            }
+            Element::Integrator { id, ic, .. } => {
+                if !ic.is_finite() {
+                    out.push(Diagnostic::error("IR-E009", format!("{id}: ic must be finite")));
+                }
+            }
+            Element::Comparator {
+                id, voh, vol, hyst, ..
+            } => {
+                if !voh.is_finite() || !vol.is_finite() || !hyst.is_finite() {
+                    out.push(Diagnostic::error(
+                        "IR-E009",
+                        format!("{id}: comparator voh/vol/hyst must be finite"),
+                    ));
+                }
+            }
+            Element::Sawtooth {
+                id,
+                offset,
+                phase_deg,
+                ..
+            } => {
+                if !offset.is_finite() || !phase_deg.is_finite() {
+                    out.push(Diagnostic::error(
+                        "IR-E009",
+                        format!("{id}: sawtooth offset/phaseDeg must be finite"),
+                    ));
+                }
+            }
+            Element::Vsource { id, waveform, .. } | Element::Isource { id, waveform, .. } => {
+                validate_waveform_f64(id, waveform, &mut out);
             }
             _ => {}
         }
@@ -604,6 +754,17 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
 
     for a in &ir.analyses {
         if let Analysis::Transient(t) = a {
+            if !t.t_end.is_finite()
+                || !t.t_start.is_finite()
+                || !t.h_init.is_finite()
+                || !t.h_min.is_finite()
+                || !t.h_max.is_finite()
+            {
+                out.push(Diagnostic::error(
+                    "IR-E010",
+                    "transient tStart/tEnd/hInit/hMin/hMax must be finite",
+                ));
+            }
             if t.t_end <= 0.0 {
                 out.push(Diagnostic::error("IR-E010", "transient.tEnd must be > 0"));
             }
@@ -616,6 +777,9 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
             if t.t_end < t.h_min {
                 out.push(Diagnostic::error("IR-E010", "transient.tEnd < hMin"));
             }
+            if t.h_init <= 0.0 {
+                out.push(Diagnostic::error("IR-E010", "transient.hInit must be > 0"));
+            }
             if t.metrics_window_cycles == 0 {
                 out.push(Diagnostic::error(
                     "IR-E010",
@@ -626,4 +790,47 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
     }
 
     out
+}
+
+fn validate_waveform_f64(id: &str, wf: &crate::model::Waveform, out: &mut Vec<Diagnostic>) {
+    match wf {
+        crate::model::Waveform::Pwl { points, .. } => {
+            for p in points {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    out.push(Diagnostic::error(
+                        "IR-E009",
+                        format!("{id}: PWL point must be finite"),
+                    ));
+                    break;
+                }
+            }
+        }
+        crate::model::Waveform::Sin {
+            offset, phase_deg, ..
+        } => {
+            if !offset.is_finite() || !phase_deg.is_finite() {
+                out.push(Diagnostic::error(
+                    "IR-E009",
+                    format!("{id}: sin offset/phaseDeg must be finite"),
+                ));
+            }
+        }
+        crate::model::Waveform::Pulse {
+            v1,
+            v2,
+            delay,
+            rise,
+            fall,
+            width,
+            ..
+        } => {
+            if ![v1, v2, delay, rise, fall, width].iter().all(|v| v.is_finite()) {
+                out.push(Diagnostic::error(
+                    "IR-E009",
+                    format!("{id}: pulse parameters must be finite"),
+                ));
+            }
+        }
+        crate::model::Waveform::Dc { .. } => {}
+    }
 }

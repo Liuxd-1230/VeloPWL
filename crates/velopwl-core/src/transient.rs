@@ -65,6 +65,54 @@ fn volt(net: &Netlist, x: &[f64], n: usize) -> f64 {
     net.node_voltage(x, n)
 }
 
+/// `f64::clamp` panics when bounds are NaN or `lo > hi`. Keep the solver alive
+/// and let the caller surface a diagnostic instead.
+fn safe_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !x.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return x;
+    }
+    if lo <= hi {
+        x.clamp(lo, hi)
+    } else {
+        x.clamp(hi, lo)
+    }
+}
+
+fn abort_transient(
+    stats: SolveStats,
+    events: Vec<EventRecord>,
+    mut diagnostics: Vec<Diagnostic>,
+    samples: Vec<Sample>,
+    probe_names: Vec<String>,
+    probe_series: Vec<Vec<f64>>,
+    st: State,
+    code: &str,
+    message: String,
+) -> (TransientResult, State, Option<f64>) {
+    diagnostics.push(Diagnostic::error(code, message));
+    (
+        TransientResult {
+            converged: false,
+            metrics: Metrics::default(),
+            stats,
+            events,
+            diagnostics,
+            samples,
+            probe_names,
+            probe_series,
+        },
+        st,
+        None,
+    )
+}
+
+/// Exhaustive complementary-mode search is 2^k. Above this, use mode iteration.
+pub const LCP_ENUM_MAX_DIODES: usize = 16;
+const MAX_CONSECUTIVE_REJECTS: u64 = 24;
+
 pub fn initial_state(net: &Netlist) -> State {
     let mut x = vec![0.0; net.n_x];
     for d in &net.devices {
@@ -194,9 +242,7 @@ pub fn sync_signal_switches(net: &Netlist, st: &mut State) {
         let mut changed = false;
         for (bi, b) in net.controls.iter().enumerate() {
             match b {
-                ControlBlock::SrLatch {
-                    set, reset, vth, ..
-                } => {
+                ControlBlock::SrLatch { set, reset, vth, .. } => {
                     let s_hi = net.signal_ref_value(*set, &st.x, &y) > *vth;
                     let r_hi = net.signal_ref_value(*reset, &st.x, &y) > *vth;
                     let next = if r_hi {
@@ -368,7 +414,7 @@ fn next_comp_x(
                 IntegrationMethod::Trapezoidal => prev[0] + 0.5 * h * *omega_i * (e0 + e1),
             };
             let span = (*hi - *lo).abs().max(1.0);
-            x0 = x0.clamp(*lo - 0.5 * span, *hi + 0.5 * span);
+            x0 = safe_clamp(x0, *lo - 0.5 * span, *hi + 0.5 * span);
             let mut x1 = prev[1];
             let mut x2 = prev[2];
             if *order >= 2 {
@@ -472,7 +518,11 @@ pub fn solve_linear(net: &Netlist, st: &State, h: f64, method: IntegrationMethod
                 m.rhs(*branch, rhs);
             }
             Device::Vsource {
-                a, b, branch, waveform, ..
+                a,
+                b,
+                branch,
+                waveform,
+                ..
             } => {
                 let value = waveform.eval(t_eval);
                 if let Some(i) = net.node_vars[*a] {
@@ -519,12 +569,7 @@ pub fn solve_linear(net: &Netlist, st: &State, h: f64, method: IntegrationMethod
                 }
             }
             Device::Vccs {
-                cp,
-                cn,
-                a,
-                b,
-                gain,
-                ..
+                cp, cn, a, b, gain, ..
             } => {
                 if let Some(ra) = net.node_vars[*a] {
                     if let Some(ccp) = net.node_vars[*cp] {
@@ -637,8 +682,84 @@ fn commit_step(net: &Netlist, st: &mut State, xnew: &[f64], t_new: f64, h: f64, 
     }
 }
 
+fn diode_mode_feasible(net: &Netlist, x: &[f64], dis: &[usize], mode: &[bool]) -> bool {
+    for (j, &i) in dis.iter().enumerate() {
+        let on = mode.get(j).copied().unwrap_or(false);
+        let g = diode_value(net, x, i, on);
+        if !g.is_finite() {
+            return false;
+        }
+        if on {
+            if g < -1e-9 {
+                return false;
+            }
+        } else if g > 1e-9 {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_diode_mode(st: &State, dis: &[usize], mode: &[bool]) -> State {
+    let mut cand = st.clone();
+    for (j, &i) in dis.iter().enumerate() {
+        cand.diode_on[i] = mode.get(j).copied().unwrap_or(false);
+    }
+    cand
+}
+
+/// Complementary pivoting / mode iteration for diode counts too large to enumerate.
+fn solve_lcp_iterative(
+    net: &Netlist,
+    st: &State,
+    h_restart: f64,
+    preferred: &[bool],
+    stats: &mut SolveStats,
+    dis: &[usize],
+) -> Option<Vec<bool>> {
+    let k = dis.len();
+    let mut mode: Vec<bool> = (0..k)
+        .map(|j| preferred.get(j).copied().unwrap_or(false))
+        .collect();
+    let max_iter = (8 * k).clamp(16, 256);
+    let mut seen: Vec<Vec<bool>> = Vec::new();
+    for _ in 0..max_iter {
+        if seen.iter().any(|m| m == &mode) {
+            return None;
+        }
+        seen.push(mode.clone());
+        let cand = apply_diode_mode(st, dis, &mode);
+        stats.total_mode_pivots += 1;
+        stats.max_mode_pivots = stats.max_mode_pivots.max(1);
+        let Some(x) = solve_linear(net, &cand, h_restart, IntegrationMethod::BackwardEuler) else {
+            return None;
+        };
+        if diode_mode_feasible(net, &x, dis, &mode) {
+            return Some(mode);
+        }
+        let mut flipped = false;
+        for (j, &i) in dis.iter().enumerate() {
+            let on = mode[j];
+            let g = diode_value(net, &x, i, on);
+            if on && g < -1e-9 {
+                mode[j] = false;
+                flipped = true;
+            } else if !on && g > 1e-9 {
+                mode[j] = true;
+                flipped = true;
+            }
+        }
+        if !flipped {
+            return None;
+        }
+    }
+    None
+}
+
 /// LCP at a discrete event point: enumerate active sets over the small diode count (k<=16)
 /// on the event-after first-step BE companion network (h_restart); never assemble at h=0.
+/// Larger diode counts use complementary mode iteration instead of `1 << k` (which panics
+/// for k >= 64 and explodes well before that).
 pub fn solve_lcp_modes(
     net: &Netlist,
     st: &State,
@@ -652,35 +773,22 @@ pub fn solve_lcp_modes(
         return Some(Vec::new());
     }
     stats.lcp_calls += 1;
+    if k > LCP_ENUM_MAX_DIODES {
+        return solve_lcp_iterative(net, st, h_restart, preferred, stats, &dis);
+    }
     let total = 1usize << k;
     let mut feasible: Vec<(usize, Vec<bool>)> = Vec::new();
     for mask in 0..total {
-        let mut cand = st.clone();
-        for (j, &i) in dis.iter().enumerate() {
-            cand.diode_on[i] = ((mask >> j) & 1) == 1;
-        }
+        let mode: Vec<bool> = (0..k).map(|j| ((mask >> j) & 1) == 1).collect();
+        let cand = apply_diode_mode(st, &dis, &mode);
         let Some(x) = solve_linear(net, &cand, h_restart, IntegrationMethod::BackwardEuler) else {
             continue;
         };
-        let mut ok = true;
-        for (j, &i) in dis.iter().enumerate() {
-            let on = ((mask >> j) & 1) == 1;
-            let g = diode_value(net, &x, i, on);
-            if on {
-                if g < -1e-9 {
-                    ok = false;
-                }
-            } else {
-                if g > 1e-9 {
-                    ok = false;
-                }
-            }
-        }
-        if ok {
+        if diode_mode_feasible(net, &x, &dis, &mode) {
             let dist = (0..k)
-                .filter(|&j| (((mask >> j) & 1) == 1) != preferred.get(j).copied().unwrap_or(false))
+                .filter(|&j| mode[j] != preferred.get(j).copied().unwrap_or(false))
                 .count();
-            feasible.push((dist, dis.iter().map(|&i| cand.diode_on[i]).collect()));
+            feasible.push((dist, mode));
         }
     }
     stats.total_mode_pivots += total as u64;
@@ -898,7 +1006,11 @@ fn record_point(
     });
 
     if !net.probes.is_empty() {
-        let sig_vals = if net.probes.iter().any(|p| matches!(p.target, ProbeTarget::SignalValue(_))) {
+        let sig_vals = if net
+            .probes
+            .iter()
+            .any(|p| matches!(p.target, ProbeTarget::SignalValue(_)))
+        {
             Some(net.eval_signals_full(
                 x,
                 t,
@@ -958,7 +1070,7 @@ fn run_transient_from_inner(
     let mut triggered_dt: Option<f64> = None;
     let opt = &net.options;
     let mut stats = SolveStats::default();
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let diagnostics: Vec<Diagnostic> = Vec::new();
     let mut events: Vec<EventRecord> = Vec::new();
     let mut samples: Vec<Sample> = Vec::new();
     let mut power_samples: Vec<PowerSample> = Vec::new();
@@ -1031,6 +1143,22 @@ fn run_transient_from_inner(
         for (j, &i) in d.iter().enumerate() {
             st.diode_on[i] = m[j];
         }
+    } else if d.len() > LCP_ENUM_MAX_DIODES {
+        return abort_transient(
+            stats,
+            events,
+            diagnostics,
+            samples,
+            probe_names,
+            probe_series,
+            st,
+            "NUM-LCP-UNSUPPORTED",
+            format!(
+                "diode LCP failed for k={} (enumeration capped at {}; iterative mode search did not converge)",
+                d.len(),
+                LCP_ENUM_MAX_DIODES
+            ),
+        );
     }
     // Fill only unassigned (0.0) algebraic node voltages (e.g. internal __int_* parasitic nodes
     // or nodes behind series ESR/DCR resistors) while keeping explicitly initialized capacitor IC
@@ -1061,6 +1189,29 @@ fn run_transient_from_inner(
         );
     }
 
+    if !opt.h_min.is_finite()
+        || !opt.h_max.is_finite()
+        || !opt.h_init.is_finite()
+        || !(opt.h_min > 0.0)
+        || opt.h_max < opt.h_min
+        || !t_end.is_finite()
+    {
+        return abort_transient(
+            stats,
+            events,
+            diagnostics,
+            samples,
+            probe_names,
+            probe_series,
+            st,
+            "NUM-BAD-STEP",
+            format!(
+                "invalid transient step bounds: h_init={} h_min={} h_max={} t_end={}",
+                opt.h_init, opt.h_min, opt.h_max, t_end
+            ),
+        );
+    }
+
     let mut method = IntegrationMethod::BackwardEuler;
     // Automatically tighten max step when a high-frequency Type II/III Compensator is present
     // to prevent step-size beat aliasing across switching/comparator edges.
@@ -1077,27 +1228,40 @@ fn run_transient_from_inner(
     } else {
         opt.h_max
     };
-    let mut h = opt.h_init.clamp(opt.h_min, h_max_eff);
+    let mut h = safe_clamp(opt.h_init, opt.h_min, h_max_eff);
+    let mut consecutive_rejects = 0u64;
+    let diode_count = d.len();
 
     while st.t < t_end {
         if stats.steps > opt.max_steps {
-            diagnostics.push(Diagnostic::error(
-                "NUM-MAX-STEPS",
-                format!("MAX_STEPS {} exceeded at t={}", opt.max_steps, st.t),
-            ));
-            return (
-                TransientResult {
-                    converged: false,
-                    metrics: Metrics::default(),
-                    stats,
-                    events,
-                    diagnostics,
-                    samples,
-                    probe_names,
-                    probe_series,
-                },
+            let t_now = st.t;
+            return abort_transient(
+                stats,
+                events,
+                diagnostics,
+                samples,
+                probe_names,
+                probe_series,
                 st,
-                None,
+                "NUM-MAX-STEPS",
+                format!("MAX_STEPS {} exceeded at t={}", opt.max_steps, t_now),
+            );
+        }
+        if stats.rejected_steps > opt.max_steps {
+            let t_now = st.t;
+            return abort_transient(
+                stats,
+                events,
+                diagnostics,
+                samples,
+                probe_names,
+                probe_series,
+                st,
+                "NUM-MAX-REJECTS",
+                format!(
+                    "rejected-step limit {} exceeded at t={} (likely a singular MNA matrix)",
+                    opt.max_steps, t_now
+                ),
             );
         }
         let rem_end = t_end - st.t;
@@ -1125,9 +1289,49 @@ fn run_transient_from_inner(
 
         let Some(xnew) = solve_linear(net, &st, hstep, method) else {
             stats.rejected_steps += 1;
+            consecutive_rejects += 1;
+            let at_floor = hstep <= opt.h_min * (1.0 + 1e-12) || h <= opt.h_min * (1.0 + 1e-12);
+            if at_floor || consecutive_rejects >= MAX_CONSECUTIVE_REJECTS {
+                let t_now = st.t;
+                return abort_transient(
+                    stats,
+                    events,
+                    diagnostics,
+                    samples,
+                    probe_names,
+                    probe_series,
+                    st,
+                    "NUM-SINGULAR",
+                    format!(
+                        "linear solve failed at t={:.6e} with h={:.6e} after {} consecutive rejected steps (singular matrix from floating nodes or conflicting ideal sources)",
+                        t_now, hstep, consecutive_rejects
+                    ),
+                );
+            }
             h = (h * 0.25).max(opt.h_min);
             continue;
         };
+        consecutive_rejects = 0;
+        if xnew.iter().any(|v| !v.is_finite()) {
+            stats.rejected_steps += 1;
+            consecutive_rejects += 1;
+            if consecutive_rejects >= MAX_CONSECUTIVE_REJECTS || hstep <= opt.h_min * (1.0 + 1e-12) {
+                let t_now = st.t;
+                return abort_transient(
+                    stats,
+                    events,
+                    diagnostics,
+                    samples,
+                    probe_names,
+                    probe_series,
+                    st,
+                    "NUM-NONFINITE",
+                    format!("non-finite linear solution at t={:.6e} h={:.6e}", t_now, hstep),
+                );
+            }
+            h = (h * 0.25).max(opt.h_min);
+            continue;
+        }
 
         let mut best: Option<(f64, usize, bool, f64)> = None;
         for &i in &d {
@@ -1236,17 +1440,36 @@ fn run_transient_from_inner(
                         &mut probe_series,
                     );
                 }
-                let prev_sw = if has_dyn_sw { Some(st.switch_on.clone()) } else { None };
+                let prev_sw = if has_dyn_sw {
+                    Some(st.switch_on.clone())
+                } else {
+                    None
+                };
                 let prev_x = if has_dyn_sw { Some(st.x.clone()) } else { None };
                 st.comp_high[bi] = new_high;
                 sync_signal_switches(net, &mut st);
-                let h_restart = (h_max_eff / 4.0).clamp(opt.h_min, h_max_eff);
+                let h_restart = safe_clamp(h_max_eff / 4.0, opt.h_min, h_max_eff);
                 let before_diode = st.diode_on.clone();
                 let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
                 if let Some(m) = solve_lcp_modes(net, &st, h_restart, &pref, &mut stats) {
                     for (j, &i) in d.iter().enumerate() {
                         st.diode_on[i] = m[j];
                     }
+                } else if diode_count > LCP_ENUM_MAX_DIODES {
+                    return abort_transient(
+                        stats,
+                        events,
+                        diagnostics,
+                        samples,
+                        probe_names,
+                        probe_series,
+                        st,
+                        "NUM-LCP-UNSUPPORTED",
+                        format!(
+                            "diode LCP failed for k={} (enumeration capped at {}; iterative mode search did not converge)",
+                            diode_count, LCP_ENUM_MAX_DIODES
+                        ),
+                    );
                 }
                 for &i in &d {
                     if before_diode[i] != st.diode_on[i] {
@@ -1325,7 +1548,7 @@ fn run_transient_from_inner(
                 );
             }
 
-            let h_restart = (h_max_eff / 4.0).clamp(opt.h_min, h_max_eff);
+            let h_restart = safe_clamp(h_max_eff / 4.0, opt.h_min, h_max_eff);
             let before_diode = st.diode_on.clone();
             let mut pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
             if let Some(j) = d.iter().position(|&i| i == dev) {
@@ -1335,6 +1558,21 @@ fn run_transient_from_inner(
                 for (j, &i) in d.iter().enumerate() {
                     st.diode_on[i] = m[j];
                 }
+            } else if diode_count > LCP_ENUM_MAX_DIODES {
+                return abort_transient(
+                    stats,
+                    events,
+                    diagnostics,
+                    samples,
+                    probe_names,
+                    probe_series,
+                    st,
+                    "NUM-LCP-UNSUPPORTED",
+                    format!(
+                        "diode LCP failed for k={} (enumeration capped at {}; iterative mode search did not converge)",
+                        diode_count, LCP_ENUM_MAX_DIODES
+                    ),
+                );
             }
             for &i in &d {
                 if before_diode[i] != st.diode_on[i] {
@@ -1381,7 +1619,11 @@ fn run_transient_from_inner(
 
         if reaches_edge {
             let te = t_new;
-            let prev_sw = if has_dyn_sw { Some(st.switch_on.clone()) } else { None };
+            let prev_sw = if has_dyn_sw {
+                Some(st.switch_on.clone())
+            } else {
+                None
+            };
             let prev_x = if has_dyn_sw { Some(st.x.clone()) } else { None };
             for (i, dd) in net.devices.iter().enumerate() {
                 if let Device::PwlSwitch {
@@ -1393,13 +1635,28 @@ fn run_transient_from_inner(
                 }
             }
             refresh_comparators_after_edge(net, &mut st);
-            let h_restart = (h_max_eff / 4.0).clamp(opt.h_min, h_max_eff);
+            let h_restart = safe_clamp(h_max_eff / 4.0, opt.h_min, h_max_eff);
             let before_diode = st.diode_on.clone();
             let pref: Vec<bool> = d.iter().map(|&i| st.diode_on[i]).collect();
             if let Some(m) = solve_lcp_modes(net, &st, h_restart, &pref, &mut stats) {
                 for (j, &i) in d.iter().enumerate() {
                     st.diode_on[i] = m[j];
                 }
+            } else if diode_count > LCP_ENUM_MAX_DIODES {
+                return abort_transient(
+                    stats,
+                    events,
+                    diagnostics,
+                    samples,
+                    probe_names,
+                    probe_series,
+                    st,
+                    "NUM-LCP-UNSUPPORTED",
+                    format!(
+                        "diode LCP failed for k={} (enumeration capped at {}; iterative mode search did not converge)",
+                        diode_count, LCP_ENUM_MAX_DIODES
+                    ),
+                );
             }
             for &i in &d {
                 if before_diode[i] != st.diode_on[i] {
@@ -1649,7 +1906,14 @@ fn record_switch_transitions(
                 // Turn-on: switching overlap + Coss discharge loss
                 let v_off = (volt(net, prev_x, *a) - volt(net, prev_x, *b)).abs();
                 let i_on = net
-                    .eval_device_current(idx, post_x, t, &st_after.diode_on, &st_after.switch_on, &st_after.cap_i)
+                    .eval_device_current(
+                        idx,
+                        post_x,
+                        t,
+                        &st_after.diode_on,
+                        &st_after.switch_on,
+                        &st_after.cap_i,
+                    )
                     .abs();
                 0.5 * v_off * i_on * *t_rise + 0.5 * *c_oss * v_off * v_off
             } else {

@@ -295,11 +295,15 @@ pub fn analyze_stability(
     let raw_eigs = eigenvalues_real_matrix(&pop.monodromy_phi);
     let mut modes: Vec<FloquetMode> = Vec::with_capacity(raw_eigs.len());
     let mut max_mag = 0.0_f64;
+    let mut nonfinite_eigenvalue = pop.monodromy_phi.iter().flatten().any(|v| !v.is_finite());
 
     for (re, im) in raw_eigs {
         let mag = re.hypot(im);
         if mag.is_finite() {
             max_mag = max_mag.max(mag);
+        } else {
+            nonfinite_eigenvalue = true;
+            max_mag = f64::INFINITY;
         }
         let angle_rad = im.atan2(re);
         let angle_deg = angle_rad.to_degrees();
@@ -331,6 +335,9 @@ pub fn analyze_stability(
         });
     }
     modes.sort_by(|a, b| b.mag.partial_cmp(&a.mag).unwrap_or(std::cmp::Ordering::Equal));
+    if nonfinite_eigenvalue {
+        max_mag = f64::INFINITY;
+    }
 
     // Identify dominant oscillatory complex pair (or slowest mode) for damping classification
     let osc_mode = modes
@@ -374,11 +381,13 @@ pub fn analyze_stability(
             max_mag
         ));
     }
+    if nonfinite_eigenvalue {
+        subharmonic_risk = true;
+        subharmonic_reason =
+            Some("Floquet 特征值含 NaN/Inf，不能判定为稳定（通常来自未收敛或非有限 POP 状态）".into());
+    }
     if !subharmonic_risk {
-        if let Some(m) = modes
-            .iter()
-            .find(|m| m.im.abs() > 1e-4 && m.mag >= 0.999)
-        {
+        if let Some(m) = modes.iter().find(|m| m.im.abs() > 1e-4 && m.mag >= 0.999) {
             subharmonic_risk = true;
             subharmonic_reason = Some(format!(
                 "复共轭振荡模态 |λ|={:.4} (∠{:.1}°) 贴近单位圆，存在自激/次谐波振荡风险",
@@ -426,9 +435,7 @@ pub fn analyze_stability(
     }
 
     let ac_summary = ac.map(|(m, a)| analyze_ac_stability(m, a));
-    let is_closed_loop_ac = ac_summary
-        .as_ref()
-        .map_or(false, |a| a.mode == "loop_gain");
+    let is_closed_loop_ac = ac_summary.as_ref().map_or(false, |a| a.mode == "loop_gain");
 
     let mut recommendations = Vec::new();
     if let Some(ref a) = ac_summary {
@@ -460,6 +467,10 @@ pub fn analyze_stability(
     if multi_toggle_detected {
         recommendations.push("检测到单周期多跳，建议给比较器加迟滞 (hyst) 或滤波纹波".to_string());
     }
+    if nonfinite_eigenvalue {
+        recommendations
+            .push("单值矩阵含非有限元素或特征值非有限，请先修复 POP/数值发散后再评估稳定性".to_string());
+    }
     if let Some(z) = dominant_damping_ratio {
         if z < 0.12 {
             recommendations.push(format!(
@@ -470,7 +481,7 @@ pub fn analyze_stability(
         }
     }
 
-    let floquet_stable = pop.converged && max_mag < 1.0;
+    let floquet_stable = pop.converged && max_mag.is_finite() && max_mag < 1.0 && !nonfinite_eigenvalue;
     let overall_health = if !floquet_stable || subharmonic_risk {
         "UNSTABLE_OR_RISK"
     } else if multi_toggle_detected
@@ -479,10 +490,7 @@ pub fn analyze_stability(
                 .as_ref()
                 .and_then(|a| a.worst_phase_margin_deg)
                 .map_or(false, |pm| pm < 45.0))
-        || (is_closed_loop_ac
-            && ac_summary
-                .as_ref()
-                .map_or(false, |a| a.secondary_crossing_risk))
+        || (is_closed_loop_ac && ac_summary.as_ref().map_or(false, |a| a.secondary_crossing_risk))
         || dominant_damping_ratio.map_or(false, |z| z < 0.12)
     {
         "MARGINAL"
@@ -515,5 +523,46 @@ pub fn analyze_stability(
         ac_summary,
         overall_health,
         recommendations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Metrics;
+    use crate::netlist::Netlist;
+    use crate::pop::PopResult;
+    use crate::transient::initial_state;
+    use velopwl_ir::CircuitIR;
+
+    #[test]
+    fn nonfinite_monodromy_is_not_floquet_stable() {
+        let ir: CircuitIR =
+            serde_json::from_str(include_str!("../../../examples/m1_buck_12v5v_ccm.circuit.json")).unwrap();
+        let net = Netlist::from_ir(&ir).unwrap();
+        let pop = PopResult {
+            converged: true,
+            iterations: 1,
+            residual_norm: 0.0,
+            period: Some(5e-6),
+            triggered: false,
+            trigger: None,
+            steady_state_vec: vec![5.0, 0.8],
+            steady_state: initial_state(&net),
+            monodromy_phi: vec![vec![f64::NAN, 0.0], vec![0.0, f64::INFINITY]],
+            one_cycle_samples: vec![],
+            one_cycle_probe_names: vec![],
+            one_cycle_probe_series: vec![],
+            one_cycle_events: vec![],
+            one_cycle_diode_toggles: 0,
+            metrics: Metrics::default(),
+            diagnostics: vec![],
+            warmup_cycles: 0,
+            elapsed_ms: 0.0,
+        };
+        let stab = analyze_stability(&net, &pop, None);
+        assert!(!stab.floquet_stable);
+        assert_eq!(stab.overall_health, "UNSTABLE_OR_RISK");
+        assert!(stab.subharmonic_risk);
     }
 }

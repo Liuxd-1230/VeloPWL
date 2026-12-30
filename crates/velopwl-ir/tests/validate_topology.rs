@@ -165,6 +165,62 @@ fn e010_bad_transient_domain() {
 }
 
 #[test]
+fn e009_nan_resistance_is_rejected() {
+    let mut ir = parse(CCM);
+    for e in &mut ir.elements {
+        if let velopwl_ir::Element::Resistor { id, r, .. } = e {
+            if id == "R1" {
+                *r = velopwl_ir::NumExpr::Number(f64::NAN);
+            }
+        }
+    }
+    let d = validate(&ir);
+    assert!(
+        has(&d, "IR-E011") || has(&d, "IR-E009"),
+        "NaN resistance must be rejected: {:?}",
+        codes(&d)
+    );
+}
+
+#[test]
+fn e009_zero_diode_ron_is_rejected() {
+    let mut v = base_valid();
+    for e in v["elements"].as_array_mut().unwrap() {
+        if e["id"] == "D1" {
+            e["ron"] = json!(0.0);
+        }
+    }
+    let d = validate(&serde_json::from_value::<CircuitIR>(v).unwrap());
+    assert!(has(&d, "IR-E009"), "{:?}", codes(&d));
+}
+
+#[test]
+fn e009_limiter_lo_gt_hi_is_rejected() {
+    let mut ir = parse(CCM);
+    ir.signals.push("lim_out".into());
+    ir.elements.push(velopwl_ir::Element::Limiter {
+        id: "LIM1".into(),
+        out: "lim_out".into(),
+        input: "vout".into(),
+        lo: velopwl_ir::NumExpr::Number(1.0),
+        hi: velopwl_ir::NumExpr::Number(0.0),
+    });
+    let d = validate(&ir);
+    assert!(has(&d, "IR-E009"), "{:?}", codes(&d));
+}
+
+#[test]
+fn e010_nan_transient_bounds_are_rejected() {
+    let mut ir = parse(CCM);
+    if let velopwl_ir::Analysis::Transient(t) = &mut ir.analyses[0] {
+        t.h_max = f64::NAN;
+        t.h_min = 1e-12;
+    }
+    let d = validate(&ir);
+    assert!(has(&d, "IR-E010"), "{:?}", codes(&d));
+}
+
+#[test]
 fn schema_generation_is_stable_and_has_defs() {
     let s = velopwl_ir::schema::circuit_ir_schema();
     assert!(s.is_object());
@@ -187,8 +243,16 @@ fn m11_net_label_transform_and_subcircuit_workflow() {
     assert!(d.is_empty(), "NetLabel should validate cleanly: {:?}", codes(&d));
 
     // 2. Transform element: rotate 90°, flip X, position (320, 128)
-    velopwl_ir::edit::transform_element(&mut ir, "L1", Some(320.0), Some(128.0), Some(90), Some(true), None)
-        .expect("transform L1");
+    velopwl_ir::edit::transform_element(
+        &mut ir,
+        "L1",
+        Some(320.0),
+        Some(128.0),
+        Some(90),
+        Some(true),
+        None,
+    )
+    .expect("transform L1");
     let lay = ir.layout.get("L1").expect("layout entry");
     assert_eq!(lay.x, Some(320.0));
     assert_eq!(lay.y, Some(128.0));
