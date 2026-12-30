@@ -143,6 +143,39 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("http client init failed: {e}"))
 }
 
+pub fn is_valid_sha256(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Enforce strict download origin allowlist so a compromised/redirected manifest cannot serve arbitrary URLs.
+pub fn is_trusted_download_url(url: &str, repo: &str, custom_manifest_url: Option<&str>) -> bool {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    let gh_prefix = format!("https://github.com/{}/releases/download/", repo.to_ascii_lowercase());
+    if lower.starts_with(&gh_prefix)
+        || lower.starts_with("https://objects.githubusercontent.com/")
+        || lower.starts_with("https://release-assets.githubusercontent.com/")
+    {
+        return true;
+    }
+    if let Some(cm) = custom_manifest_url {
+        if let (Some(u_origin), Some(c_origin)) = (url_origin(u), url_origin(cm)) {
+            return u_origin.eq_ignore_ascii_case(&c_origin);
+        }
+    }
+    false
+}
+
+fn url_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let host_port = rest.split('/').next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host_port}"))
+}
+
 fn parse_sha256_sums(text: &str, target_filename: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
@@ -379,8 +412,11 @@ pub async fn check_for_updates() -> UpdateCheckResult {
         low.contains("windows") && low.contains("x86_64") && low.ends_with(".zip")
     });
 
-    // Try reading manifest.json or SHA256SUMS.txt from the release to obtain cryptographic digest
-    let mut sha256: Option<String> = None;
+    // Read BOTH manifest.json and SHA256SUMS.txt when present, and cross-verify their SHA-256 digests!
+    let mut manifest_sha: Option<String> = None;
+    let mut sums_sha: Option<String> = None;
+    let mut integrity_error: Option<String> = None;
+
     if let Some(asset) = zip_asset {
         if let Some(m_asset) = release
             .assets
@@ -390,29 +426,58 @@ pub async fn check_for_updates() -> UpdateCheckResult {
             if let Ok(r) = client.get(&m_asset.browser_download_url).send().await {
                 if let Ok(m) = r.json::<UpdateManifest>().await {
                     if let Some(win) = m.windows_x86_64 {
-                        if win.sha256.len() == 64 {
-                            sha256 = Some(win.sha256.to_ascii_lowercase());
+                        if is_valid_sha256(&win.sha256) {
+                            manifest_sha = Some(win.sha256.trim().to_ascii_lowercase());
                         }
                     }
                 }
             }
         }
-        if sha256.is_none() {
-            if let Some(s_asset) = release
-                .assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-            {
-                if let Ok(r) = client.get(&s_asset.browser_download_url).send().await {
-                    if let Ok(txt) = r.text().await {
-                        sha256 = parse_sha256_sums(&txt, &asset.name);
-                    }
+        if let Some(s_asset) = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        {
+            if let Ok(r) = client.get(&s_asset.browser_download_url).send().await {
+                if let Ok(txt) = r.text().await {
+                    sums_sha = parse_sha256_sums(&txt, &asset.name);
                 }
             }
         }
     }
 
-    let can_self_update = writable && zip_asset.is_some();
+    let sha256: Option<String> = match (manifest_sha, sums_sha) {
+        (Some(m), Some(s)) if m != s => {
+            integrity_error = Some(
+                "安全校验失败：manifest.json 与 SHA256SUMS.txt 中的 SHA-256 摘要不一致，已禁止自动升级。"
+                    .to_string(),
+            );
+            None
+        }
+        (Some(m), _) => Some(m),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    };
+
+    let download_url = zip_asset.map(|a| a.browser_download_url.clone());
+    let trusted_url = download_url
+        .as_deref()
+        .map(|u| is_trusted_download_url(u, &repo, None))
+        .unwrap_or(false);
+    // Fail-closed: self-update is ONLY enabled when a valid 64-hex SHA-256 digest AND trusted origin exist!
+    let can_self_update = writable && zip_asset.is_some() && sha256.is_some() && trusted_url;
+
+    let status_msg = if let Some(err) = integrity_error {
+        Some(err)
+    } else if update_available && sha256.is_none() {
+        Some(format!(
+            "发现新版本 v{latest_ver}，但远端 Release 缺少 SHA-256 校验清单（manifest.json / SHA256SUMS.txt），已出于安全策略禁止自动升级。"
+        ))
+    } else if update_available {
+        Some(format!("发现新版本 v{latest_ver}（SHA-256 强制校验就绪），可一键在线升级。"))
+    } else {
+        Some(format!("当前已是最新版本 v{CURRENT_VERSION}。"))
+    };
 
     UpdateCheckResult {
         current_version: CURRENT_VERSION.to_string(),
@@ -424,15 +489,11 @@ pub async fn check_for_updates() -> UpdateCheckResult {
         published_at: release.published_at,
         asset_name: zip_asset.map(|a| a.name.clone()),
         asset_size: zip_asset.map(|a| a.size),
-        download_url: zip_asset.map(|a| a.browser_download_url.clone()),
+        download_url,
         sha256,
         can_self_update,
         install_dir: dir_str,
-        message: if update_available {
-            Some(format!("发现新版本 v{latest_ver}，可一键在线升级。"))
-        } else {
-            Some(format!("当前已是最新版本 v{CURRENT_VERSION}。"))
-        },
+        message: status_msg,
     }
 }
 
@@ -513,7 +574,29 @@ async fn check_from_manifest_url(
         .to_string();
     let update_available = is_newer_version(CURRENT_VERSION, &latest_ver);
     let win = manifest.windows_x86_64;
-    let can_self_update = writable && win.is_some();
+    let valid_sha = win
+        .as_ref()
+        .map(|a| a.sha256.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256(s));
+    let trusted_url = win
+        .as_ref()
+        .map(|a| is_trusted_download_url(&a.url, &repo, Some(url)))
+        .unwrap_or(false);
+    let can_self_update = writable && win.is_some() && valid_sha.is_some() && trusted_url;
+
+    let msg = if update_available && valid_sha.is_none() {
+        Some(format!(
+            "发现新版本 v{latest_ver}，但更新清单缺少合法 SHA-256 摘要，已强制禁止自动升级。"
+        ))
+    } else if update_available && !trusted_url {
+        Some(format!(
+            "发现新版本 v{latest_ver}，但下载地址不在受信任发布源列表中，已强制禁止自动升级。"
+        ))
+    } else if update_available {
+        Some(format!("发现新版本 v{latest_ver}（SHA-256 强制校验就绪），可一键在线升级。"))
+    } else {
+        Some(format!("当前已是最新版本 v{CURRENT_VERSION}。"))
+    };
 
     UpdateCheckResult {
         current_version: CURRENT_VERSION.to_string(),
@@ -526,14 +609,10 @@ async fn check_from_manifest_url(
         asset_name: win.as_ref().map(|a| a.name.clone()),
         asset_size: win.as_ref().and_then(|a| a.size),
         download_url: win.as_ref().map(|a| a.url.clone()),
-        sha256: win.as_ref().map(|a| a.sha256.to_ascii_lowercase()),
+        sha256: valid_sha,
         can_self_update,
         install_dir: dir_str,
-        message: if update_available {
-            Some(format!("发现新版本 v{latest_ver}，可一键在线升级。"))
-        } else {
-            Some(format!("当前已是最新版本 v{CURRENT_VERSION}。"))
-        },
+        message: msg,
     }
 }
 
@@ -665,19 +744,34 @@ pub async fn api_update_apply() -> Result<Json<Value>, (StatusCode, Json<Value>)
                 .unwrap_or_else(|| "当前已是最新版本，无需升级。".to_string()),
         ));
     }
-    if !info.can_self_update {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "当前安装目录不可写或远端缺少便携更新包，请从 GitHub Releases 下载安装包手动更新。"
-                .to_string(),
-        ));
-    }
     let Some(download_url) = info.download_url.clone() else {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "远端 Release 未找到 Windows x86_64 更新压缩包。".to_string(),
         ));
     };
+    // Fail-closed: NEVER install an update without a verified 64-hex SHA-256 digest and trusted download origin!
+    let Some(expected_sha) = info.sha256.clone().filter(|s| is_valid_sha256(s)) else {
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            "远端 Release 缺少有效的 SHA-256 校验清单（manifest.json / SHA256SUMS.txt），为保证安全已强制中止升级。"
+                .to_string(),
+        ));
+    };
+    let custom_manifest_url = std::env::var("VELOPWL_UPDATE_URL").ok();
+    if !is_trusted_download_url(&download_url, &info.repo, custom_manifest_url.as_deref()) {
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            format!("下载地址不在受信任发布源列表中，已强制中止升级：{download_url}"),
+        ));
+    }
+    if !info.can_self_update {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "当前安装目录不可写或远端缺少已校验的便携更新包，请从 GitHub Releases 下载安装包手动更新。"
+                .to_string(),
+        ));
+    }
 
     let client = reqwest::Client::builder()
         .user_agent(format!("VeloPWL/{CURRENT_VERSION}"))
@@ -702,19 +796,15 @@ pub async fn api_update_apply() -> Result<Json<Value>, (StatusCode, Json<Value>)
         .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("读取更新包数据失败：{e}")))?;
 
     let actual_sha = sha256_hex(&bytes);
-    let sha_verified = if let Some(expected) = &info.sha256 {
-        if !actual_sha.eq_ignore_ascii_case(expected) {
-            return Err(err(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "更新包 SHA-256 校验失败（期望 {expected}，实际 {actual_sha}），已中止升级。"
-                ),
-            ));
-        }
-        true
-    } else {
-        false
-    };
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "更新包 SHA-256 校验失败（期望 {expected_sha}，实际 {actual_sha}），已强制中止升级。"
+            ),
+        ));
+    }
+    let sha_verified = true;
 
     let dir = install_dir();
     let staging = dir.join(".velopwl-update-staging");
@@ -804,5 +894,78 @@ mod tests {
             "<html>ok</html>"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn download_origin_allowlist_and_sha256_validation() {
+        assert!(is_valid_sha256(&"a".repeat(64)));
+        assert!(!is_valid_sha256("not-a-hash"));
+        assert!(!is_valid_sha256(""));
+
+        assert!(is_trusted_download_url(
+            "https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.2.2/VeloPWL-v0.2.2-windows-x86_64.zip",
+            "Liuxd-1230/VeloPWL",
+            None
+        ));
+        assert!(is_trusted_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "Liuxd-1230/VeloPWL",
+            None
+        ));
+        // Must reject arbitrary third-party host or different repo!
+        assert!(!is_trusted_download_url(
+            "https://evil.example.com/payload.zip",
+            "Liuxd-1230/VeloPWL",
+            None
+        ));
+        assert!(!is_trusted_download_url(
+            "https://github.com/attacker/VeloPWL/releases/download/v9.9.9/evil.zip",
+            "Liuxd-1230/VeloPWL",
+            None
+        ));
+        // Custom mirror allowed ONLY when matching explicit VELOPWL_UPDATE_URL origin
+        assert!(is_trusted_download_url(
+            "http://127.0.0.1:9999/files/VeloPWL.zip",
+            "Liuxd-1230/VeloPWL",
+            Some("http://127.0.0.1:9999/manifest.json")
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_sha256_blocks_self_update_fail_closed() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let mock_app = Router::new().route(
+            "/manifest.json",
+            get(|| async {
+                Json(json!({
+                    "version": "9.9.9",
+                    "windows_x86_64": {
+                        "name": "VeloPWL-v9.9.9-windows-x86_64.zip",
+                        "url": "http://127.0.0.1:1/VeloPWL.zip",
+                        "sha256": ""
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let client = http_client().unwrap();
+        let res = check_from_manifest_url(
+            &client,
+            &format!("http://{addr}/manifest.json"),
+            DEFAULT_UPDATE_REPO.to_string(),
+            ".".to_string(),
+            true,
+        )
+        .await;
+        assert!(res.update_available);
+        assert!(res.sha256.is_none());
+        assert!(!res.can_self_update, "missing sha256 MUST disable self-update (fail closed)");
     }
 }

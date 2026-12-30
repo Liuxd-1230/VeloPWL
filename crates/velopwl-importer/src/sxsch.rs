@@ -1098,11 +1098,42 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 })
             }
             other => {
-                warnings.push(format!(
-                    "SIMetrix 元件 `{}` (REF={}) 暂无原生映射，已跳过。",
-                    other,
-                    if ref_prop.is_empty() { "?" } else { ref_prop }
-                ));
+                let model_prop = inst
+                    .props
+                    .get("MODEL")
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                let file_prop = inst
+                    .props
+                    .get("FILE")
+                    .or_else(|| inst.props.get("SXCMP"))
+                    .or_else(|| inst.props.get("ModuleName"))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let tmpl_prop = inst
+                    .props
+                    .get("SIMPLIS_TEMPLATE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let is_hierarchical = model_prop == "X"
+                    || !file_prop.is_empty()
+                    || tmpl_prop.contains("X$")
+                    || tmpl_prop.to_ascii_uppercase().contains("SUBCKT");
+                let rname = if ref_prop.is_empty() { "?" } else { ref_prop };
+                if is_hierarchical {
+                    let file_note = if file_prop.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", FILE={file_prop}")
+                    };
+                    warnings.push(format!(
+                        "检测到分层子模块 `{other}` (REF={rname}{file_note})：独立单文件导入无法自动展开外部 .sxcmp 子电路，已跳过；请在 SIMPLIS 中展平后导入或单独导入对应 .sxcmp 文件。"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "SIMetrix 元件 `{other}` (REF={rname}) 暂无原生映射，已跳过。"
+                    ));
+                }
                 None
             }
         };
@@ -1461,6 +1492,93 @@ Pin name="A" order=1 x=0 y=0 visible=0
 Property name="scterm" value="1" visible=0
 Property name="VALUE" value="PORT" visible=1
 .EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="vwave_v2" description="Waveform Voltage Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=120
+Segment x1=0 y1=360 x2=0 y2=480
+Arc l=-120 t=120 r=120 b=360 x1=-120 y1=240 x2=-120 y2=240
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=480 visible=0
+Property name="MODEL" value="V" visible=0
+Property name="REF" value="V?" visible=1
+Property name="SIMPLIS_VALUE" value="_V1=0 _V2=5 _FREQ=100k _DRATIOX100=50 _T_RISE=10n _T_FALL=10n _DELAY=0" visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="ipwl" description="PWL Current Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=120
+Segment x1=0 y1=360 x2=0 y2=480
+Arc l=-120 t=120 r=120 b=360 x1=-120 y1=240 x2=-120 y2=240
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=480 visible=0
+Property name="MODEL" value="I" visible=0
+Property name="REF" value="I?" visible=1
+Property name="VALUE" value="0" visible=1
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="vcvs" description="Voltage Controlled Voltage Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=360
+Segment x1=-240 y1=0 x2=-240 y2=360
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=360 visible=0
+Pin name="CP" order=3 x=-240 y=0 visible=0
+Pin name="CN" order=4 x=-240 y=360 visible=0
+Property name="MODEL" value="E" visible=0
+Property name="REF" value="E?" visible=1
+Property name="VALUE" value="1" visible=1
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="vccs" description="Voltage Controlled Current Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=360
+Segment x1=-240 y1=0 x2=-240 y2=360
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=360 visible=0
+Pin name="CP" order=3 x=-240 y=0 visible=0
+Pin name="CN" order=4 x=-240 y=360 visible=0
+Property name="MODEL" value="G" visible=0
+Property name="REF" value="G?" visible=1
+Property name="VALUE" value="1m" visible=1
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="OPAMP_PARAM_V8" description="Parameterized Op-Amp" catalog="Analog" track=1
+Segment x1=0 y1=0 x2=0 y2=240
+Segment x1=0 y1=0 x2=360 y2=120
+Segment x1=0 y1=240 x2=360 y2=120
+Pin name="INP" order=1 x=0 y=60 visible=0
+Pin name="INN" order=2 x=0 y=180 visible=0
+Pin name="VSP" order=3 x=180 y=0 visible=0
+Pin name="VSN" order=4 x=180 y=240 visible=0
+Pin name="OUT" order=5 x=360 y=120 visible=0
+Property name="REF" value="U?" visible=1
+Property name="A0" value="100k" visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="SIMPLIS_DIGI1_COMP_Y" description="SIMPLIS Comparator" catalog="Digital" track=1
+Segment x1=0 y1=0 x2=0 y2=240
+Segment x1=0 y1=0 x2=360 y2=120
+Segment x1=0 y1=240 x2=360 y2=120
+Pin name="OUT" order=1 x=360 y=120 visible=0
+Pin name="INP" order=4 x=0 y=60 visible=0
+Pin name="INN" order=5 x=0 y=180 visible=0
+Property name="REF" value="U?" visible=1
+Property name="VOH" value="5" visible=0
+Property name="VOL" value="0" visible=0
+Property name="HYSTWD" value="0" visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="SIMPLIS_DIGI1_SRLATCH_1_NONE_Y" description="SIMPLIS SR Latch" catalog="Digital" track=1
+Segment x1=0 y1=0 x2=360 y2=0
+Segment x1=0 y1=0 x2=0 y2=240
+Segment x1=360 y1=0 x2=360 y2=240
+Segment x1=0 y1=240 x2=360 y2=240
+Pin name="Q" order=1 x=360 y=60 visible=0
+Pin name="QB" order=2 x=360 y=180 visible=0
+Pin name="S" order=4 x=0 y=60 visible=0
+Pin name="R" order=5 x=0 y=180 visible=0
+Property name="REF" value="U?" visible=1
+Property name="TH" value="2.5" visible=0
+Property name="VOH" value="5" visible=0
+Property name="VOL" value="0" visible=0
+.EndSymbol
 .EndSymbolLibrary
 "#;
 
@@ -1565,6 +1683,18 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
 
     let mut auto_x = 600_i32;
     let auto_y = 1200_i32;
+    let mut detected_fsw: Option<f64> = None;
+
+    let emit_res_inst = |buf: &mut String, id: &str, x: i32, y: i32, rv: f64, sp: &str, sn: &str| {
+        buf.push_str(&format!(
+            ".Instance\nAttributes type=symbol name=\"res\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"R\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{rv:.6e}\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+        ));
+    };
+    let emit_cap_inst = |buf: &mut String, id: &str, x: i32, y: i32, cv: f64, sp: &str, sn: &str| {
+        buf.push_str(&format!(
+            ".Instance\nAttributes type=symbol name=\"cap\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"C\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{cv:.6e}\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+        ));
+    };
 
     for el in &ir.elements {
         let eid = match el {
@@ -1575,6 +1705,13 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
             | Element::Isource { id, .. }
             | Element::Diode { id, .. }
             | Element::PwlSwitch { id, .. }
+            | Element::Vcvs { id, .. }
+            | Element::Vccs { id, .. }
+            | Element::Compensator { id, .. }
+            | Element::Sawtooth { id, .. }
+            | Element::Comparator { id, .. }
+            | Element::SrLatch { id, .. }
+            | Element::Gain { id, .. }
             | Element::NetLabel { id, .. } => id.as_str(),
             _ => "",
         };
@@ -1654,14 +1791,75 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 emit_term_or_gnd(&mut out, x, y - 240, cathode);
             }
             Element::Vsource { id, p, n, waveform } => {
-                let v = match waveform {
-                    Waveform::Dc { value } => sx_num(value, ir),
-                    _ => 0.0,
-                };
                 let sp = sx_net(p, gnd);
                 let sn = sx_net(n, gnd);
+                match waveform {
+                    Waveform::Dc { value } => {
+                        let v = sx_num(value, ir);
+                        out.push_str(&format!(
+                            ".Instance\nAttributes type=symbol name=\"dc_source\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{v}\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                        ));
+                    }
+                    Waveform::Pulse {
+                        v1,
+                        v2,
+                        delay,
+                        rise,
+                        fall,
+                        width,
+                        period,
+                    } => {
+                        let per = sx_num(period, ir).max(1e-12);
+                        let freq = 1.0 / per;
+                        let dr_pct = ((*width / per) * 100.0).clamp(0.0, 100.0);
+                        out.push_str(&format!(
+                            ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1={v1} _V2={v2} _FREQ={freq:.6e} _DRATIOX100={dr_pct:.4} _PWIDTH={width:.6e} _DELAY={delay:.6e} _T_RISE={rise:.6e} _T_FALL={fall:.6e}\" visible=0\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                        ));
+                    }
+                    _ => {
+                        out.push_str(&format!(
+                            ".Instance\nAttributes type=symbol name=\"dc_source\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"0\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                        ));
+                        warnings.push(format!(
+                            "电压源 {id} 的非 DC/Pulse 波形已回退为 0V 占位，请在 SIMPLIS 中确认波形设置。"
+                        ));
+                    }
+                }
+                emit_term_or_gnd(&mut out, x, y, p);
+                emit_term_or_gnd(&mut out, x, y + 480, n);
+            }
+            Element::Isource { id, p, n, waveform } => {
+                let sp = sx_net(p, gnd);
+                let sn = sx_net(n, gnd);
+                let pairs = match waveform {
+                    Waveform::Dc { value } => {
+                        let iv = sx_num(value, ir);
+                        format!("0 {iv} 1 {iv}")
+                    }
+                    Waveform::Pwl { points, .. } => points
+                        .iter()
+                        .map(|pt| format!("{} {}", pt.x, pt.y))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Waveform::Pulse {
+                        v1,
+                        v2,
+                        delay,
+                        rise,
+                        fall,
+                        width,
+                        ..
+                    } => {
+                        let t1 = *delay;
+                        let t2 = t1 + (*rise).max(1e-9);
+                        let t3 = t2 + *width;
+                        let t4 = t3 + (*fall).max(1e-9);
+                        format!("0 {v1} {t1} {v1} {t2} {v2} {t3} {v2} {t4} {v1}")
+                    }
+                    _ => "0 0 1 0".to_string(),
+                };
                 out.push_str(&format!(
-                    ".Instance\nAttributes type=symbol name=\"dc_source\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{v}\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                    ".Instance\nAttributes type=symbol name=\"ipwl\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"I\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"SPICE_PAIRS\" value=\"{pairs}\" visible=0\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
                 ));
                 emit_term_or_gnd(&mut out, x, y, p);
                 emit_term_or_gnd(&mut out, x, y + 480, n);
@@ -1679,15 +1877,218 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 let sn = sx_net(n, gnd);
                 let ron = sx_num(&on.r, ir);
                 let roff = sx_num(&off.r, ir);
-                let (ctrl_net, vth) = match control {
-                    SwitchControl::Signal { signal, vth } => (sx_net(signal, gnd), *vth),
-                    SwitchControl::Clock { .. } => (format!("#CLK_{id}"), 0.5),
+                let (ctrl_net, vth, clock_spec) = match control {
+                    SwitchControl::Signal { signal, vth } => (sx_net(signal, gnd), *vth, None),
+                    SwitchControl::Clock {
+                        freq,
+                        duty,
+                        phase_deg,
+                    } => {
+                        let f = sx_num(freq, ir).max(1.0);
+                        let d = sx_num(duty, ir).clamp(0.0, 1.0);
+                        detected_fsw.get_or_insert(f);
+                        (format!("#CLK_{id}"), 2.5, Some((f, d, *phase_deg)))
+                    }
                 };
                 out.push_str(&format!(
                     ".Instance\nAttributes type=symbol name=\"simplis_prim_vcswitch\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"RON\" value=\"{ron}\" visible=0\nProperty name=\"ROFF\" value=\"{roff}\" visible=0\nProperty name=\"THRESHOLD\" value=\"{vth}\" visible=0\nProperty name=\"VALUE\" value=\"ROFF={roff} RON={ron} THRESHOLD={vth} HYSTWD=10m IC='OPEN' LOGIC='POS'\" visible=0\nNetnames pin1=\"{sp}\" pin2=\"{sn}\" pin3=\"{ctrl_net}\" pin4=\"0\"\n.EndInstance\n"
                 ));
                 emit_term_or_gnd(&mut out, x, y, p);
                 emit_term_or_gnd(&mut out, x, y + 360, n);
+                // Emit actual SIMPLIS `vwave_v2` clock pulse generator driving `#CLK_{id}`!
+                if let Some((f, d, phase_deg)) = clock_spec {
+                    let per = 1.0 / f;
+                    let width = per * d;
+                    let delay = ((phase_deg / 360.0).rem_euclid(1.0)) * per;
+                    let dr_pct = d * 100.0;
+                    let cx = x - 480;
+                    let cy = y + 480;
+                    out.push_str(&format!(
+                        ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={cx} y={cy} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"VCLK_{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1=0 _V2=5 _FREQ={f:.6e} _DRATIOX100={dr_pct:.4} _PWIDTH={width:.6e} _DELAY={delay:.6e} _T_RISE=10n _T_FALL=10n\" visible=0\nNetnames pin1=\"{ctrl_net}\" pin2=\"0\"\n.EndInstance\n"
+                    ));
+                    emit_term_or_gnd(&mut out, cx, cy + 480, gnd);
+                }
+            }
+            Element::Sawtooth {
+                id,
+                out: sig_out,
+                freq,
+                amp,
+                offset,
+                phase_deg,
+            } => {
+                let f = sx_num(freq, ir).max(1.0);
+                detected_fsw.get_or_insert(f);
+                let per = 1.0 / f;
+                let a = sx_num(amp, ir);
+                let v1 = *offset;
+                let v2 = *offset + a;
+                let rise = per * 0.98;
+                let fall = per * 0.02;
+                let delay = ((phase_deg / 360.0).rem_euclid(1.0)) * per;
+                let sout = sx_net(sig_out, gnd);
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1={v1} _V2={v2} _FREQ={f:.6e} _DRATIOX100=0.01 _PWIDTH=1e-12 _DELAY={delay:.6e} _T_RISE={rise:.6e} _T_FALL={fall:.6e}\" visible=0\nNetnames pin1=\"{sout}\" pin2=\"0\"\n.EndInstance\n"
+                ));
+                emit_term_or_gnd(&mut out, x, y, sig_out);
+                emit_term_or_gnd(&mut out, x, y + 480, gnd);
+            }
+            Element::Comparator {
+                id,
+                out: sig_out,
+                inp,
+                inn,
+                voh,
+                vol,
+                hyst,
+            } => {
+                let sout = sx_net(sig_out, gnd);
+                let sinp = sx_net(inp, gnd);
+                let sinn = sx_net(inn, gnd);
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"SIMPLIS_DIGI1_COMP_Y\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VOH\" value=\"{voh}\" visible=0\nProperty name=\"VOL\" value=\"{vol}\" visible=0\nProperty name=\"HYSTWD\" value=\"{hyst}\" visible=0\nNetnames pin1=\"{sout}\" pin4=\"{sinp}\" pin5=\"{sinn}\"\n.EndInstance\n"
+                ));
+            }
+            Element::SrLatch {
+                id,
+                out: sig_out,
+                out_bar,
+                set,
+                reset,
+                vth,
+                voh,
+                vol,
+                init_high,
+            } => {
+                let sout = sx_net(sig_out, gnd);
+                let sob = out_bar
+                    .as_deref()
+                    .map(|s| sx_net(s, gnd))
+                    .unwrap_or_else(|| format!("#{id}_QB"));
+                let sset = sx_net(set, gnd);
+                let srst = sx_net(reset, gnd);
+                let ic = if *init_high { 1 } else { 0 };
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"SIMPLIS_DIGI1_SRLATCH_1_NONE_Y\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"TH\" value=\"{vth}\" visible=0\nProperty name=\"VOH\" value=\"{voh}\" visible=0\nProperty name=\"VOL\" value=\"{vol}\" visible=0\nProperty name=\"IC\" value=\"{ic}\" visible=0\nNetnames pin1=\"{sout}\" pin2=\"{sob}\" pin4=\"{sset}\" pin5=\"{srst}\"\n.EndInstance\n"
+                ));
+            }
+            Element::Compensator {
+                id,
+                comp_type,
+                vref,
+                vfb,
+                out: sig_out,
+                f_ugf,
+                f_z1,
+                f_p1,
+                f_z2,
+                f_p2,
+                lo,
+                hi,
+                r1_ref,
+                ..
+            } => {
+                // Export Type I/II/III compensator as physical SIMPLIS OPAMP_PARAM_V8 + RC network!
+                let two_pi = 2.0 * std::f64::consts::PI;
+                let r1 = r1_ref.max(100.0);
+                let fugf = sx_num(f_ugf, ir).max(1.0);
+                let fz1 = f_z1.as_ref().map(|e| sx_num(e, ir)).unwrap_or(fugf * 0.5).max(1.0);
+                let fp1 = f_p1.as_ref().map(|e| sx_num(e, ir)).unwrap_or(fugf * 10.0).max(fz1 * 1.1);
+                let fz2 = f_z2.as_ref().map(|e| sx_num(e, ir)).unwrap_or(fz1).max(1.0);
+                let fp2 = f_p2.as_ref().map(|e| sx_num(e, ir)).unwrap_or(fp1 * 1.5).max(fz2 * 1.1);
+                let vmin = sx_num(lo, ir);
+                let vmax = sx_num(hi, ir);
+
+                let svref = sx_net(vref, gnd);
+                let svfb = sx_net(vfb, gnd);
+                let sout = sx_net(sig_out, gnd);
+                let sfb = format!("#{id}_FB");
+                let smid = format!("#{id}_MID");
+                let sff = format!("#{id}_FF");
+
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"OPAMP_PARAM_V8\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}_EA\" visible=1\nProperty name=\"A0\" value=\"100000\" visible=0\nProperty name=\"VMAX\" value=\"{vmax}\" visible=0\nProperty name=\"VMIN\" value=\"{vmin}\" visible=0\nNetnames pin1=\"{svref}\" pin2=\"{sfb}\" pin3=\"0\" pin4=\"0\" pin5=\"{sout}\"\n.EndInstance\n"
+                ));
+
+                match comp_type.to_ascii_lowercase().as_str() {
+                    "type1" => {
+                        let c1 = 1.0 / (two_pi * r1 * fugf);
+                        emit_res_inst(&mut out, &format!("{id}_R1"), x - 360, y, r1, &svfb, &sfb);
+                        emit_cap_inst(&mut out, &format!("{id}_C1"), x, y - 360, c1, &sfb, &sout);
+                    }
+                    "type2" => {
+                        let c_tot = 1.0 / (two_pi * r1 * fugf);
+                        let c2 = (c_tot * fz1 / fp1).max(1e-15);
+                        let c1 = (c_tot - c2).max(1e-15);
+                        let r2 = 1.0 / (two_pi * fz1 * c1);
+                        emit_res_inst(&mut out, &format!("{id}_R1"), x - 360, y, r1, &svfb, &sfb);
+                        emit_res_inst(&mut out, &format!("{id}_R2"), x - 120, y - 360, r2, &sfb, &smid);
+                        emit_cap_inst(&mut out, &format!("{id}_C1"), x + 120, y - 360, c1, &smid, &sout);
+                        emit_cap_inst(&mut out, &format!("{id}_C2"), x, y - 600, c2, &sfb, &sout);
+                    }
+                    _ => {
+                        // Type III
+                        let c_tot = 1.0 / (two_pi * r1 * fugf);
+                        let c2 = (c_tot * fz1 / fp1).max(1e-15);
+                        let c1 = (c_tot - c2).max(1e-15);
+                        let r2 = 1.0 / (two_pi * fz1 * c1);
+                        let r3 = (r1 * fz2 / (fp2 - fz2).max(1.0)).max(10.0);
+                        let c3 = 1.0 / (two_pi * fp2 * r3);
+                        emit_res_inst(&mut out, &format!("{id}_R1"), x - 360, y, r1, &svfb, &sfb);
+                        emit_res_inst(&mut out, &format!("{id}_R2"), x - 120, y - 360, r2, &sfb, &smid);
+                        emit_cap_inst(&mut out, &format!("{id}_C1"), x + 120, y - 360, c1, &smid, &sout);
+                        emit_cap_inst(&mut out, &format!("{id}_C2"), x, y - 600, c2, &sfb, &sout);
+                        emit_res_inst(&mut out, &format!("{id}_R3"), x - 600, y - 240, r3, &svfb, &sff);
+                        emit_cap_inst(&mut out, &format!("{id}_C3"), x - 360, y - 240, c3, &sff, &sfb);
+                    }
+                }
+            }
+            Element::Vcvs {
+                id,
+                p,
+                n,
+                cp,
+                cn,
+                gain,
+            } => {
+                let g = sx_num(gain, ir);
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"vcvs\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"E\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{g}\" visible=1\nNetnames pin1=\"{}\" pin2=\"{}\" pin3=\"{}\" pin4=\"{}\"\n.EndInstance\n",
+                    sx_net(p, gnd),
+                    sx_net(n, gnd),
+                    sx_net(cp, gnd),
+                    sx_net(cn, gnd)
+                ));
+            }
+            Element::Vccs {
+                id,
+                p,
+                n,
+                cp,
+                cn,
+                gain,
+            } => {
+                let g = sx_num(gain, ir);
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"vccs\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"G\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{g}\" visible=1\nNetnames pin1=\"{}\" pin2=\"{}\" pin3=\"{}\" pin4=\"{}\"\n.EndInstance\n",
+                    sx_net(p, gnd),
+                    sx_net(n, gnd),
+                    sx_net(cp, gnd),
+                    sx_net(cn, gnd)
+                ));
+            }
+            Element::Gain {
+                id,
+                input,
+                out: sig_out,
+                k,
+            } => {
+                let kv = sx_num(k, ir);
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"vcvs\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"E\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{kv}\" visible=1\nNetnames pin1=\"{}\" pin2=\"0\" pin3=\"{}\" pin4=\"0\"\n.EndInstance\n",
+                    sx_net(sig_out, gnd),
+                    sx_net(input, gnd)
+                ));
             }
             Element::NetLabel { net, .. } => {
                 let sym = if ext == "sxcmp" { "modport" } else { "term" };
@@ -1698,24 +2099,40 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 ));
             }
             other => {
+                let label = match other {
+                    Element::Transformer { id, .. } => format!("Transformer `{id}`"),
+                    Element::Summer { id, .. } => format!("Summer `{id}`"),
+                    Element::Integrator { id, .. } => format!("Integrator `{id}`"),
+                    Element::Limiter { id, .. } => format!("Limiter `{id}`"),
+                    Element::Deadtime { id, .. } => format!("Deadtime `{id}`"),
+                    Element::And { id, .. } => format!("AND `{id}`"),
+                    Element::Or { id, .. } => format!("OR `{id}`"),
+                    Element::Nand { id, .. } => format!("NAND `{id}`"),
+                    Element::Nor { id, .. } => format!("NOR `{id}`"),
+                    Element::Xor { id, .. } => format!("XOR `{id}`"),
+                    Element::Not { id, .. } => format!("NOT `{id}`"),
+                    _ => "未知元件".to_string(),
+                };
                 warnings.push(format!(
-                    "已跳过非基础功率元件 {:?}（建议在 SIMetrix/SIMPLIS 中补充对应行为块或通过 SPICE 网表查看）。",
-                    std::mem::discriminant(other)
+                    "元件 {label} 尚无原生 SIMPLIS 符号映射，已跳过（建议在 SIMPLIS 中补充对应行为块或改用 SPICE .cir 导出）。"
                 ));
             }
         }
     }
 
-    let t_end = ir
+    let (t_start, t_end) = ir
         .analyses
         .first()
         .map(|a| match a {
-            Analysis::Transient(ta) => ta.t_end,
-            _ => 500e-6,
+            Analysis::Transient(ta) => (ta.t_start, ta.t_end),
+            _ => (0.0, 500e-6),
         })
-        .unwrap_or(500e-6);
+        .unwrap_or((0.0, 500e-6));
+    let pop_line = detected_fsw
+        .map(|f| format!("\\n.pop TRIG_GATE={{0}} MAX_PERIOD={:.6e}", 1.0 / f))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "Text value=\".simulator SIMPLIS\\n.tran {t_end} 0\\n.simulator DEFAULT\\n\" x=600 y=2400\n"
+        "Text value=\".simulator SIMPLIS\\n.tran {t_end} {t_start}{pop_line}\\n.simulator DEFAULT\\n\" x=600 y=2400\n"
     ));
     out.push_str("SimulatorMode value=\"Simplis\"\n");
     out.push_str(".EndSchematic\n");
@@ -1744,14 +2161,96 @@ mod tests {
         let sx = export_sxsch(&ir, "sxsch");
         assert!(sx.filename.ends_with(".sxsch"));
         assert!(sx.content.starts_with("SIMetrixFile type=schematic"));
+        assert!(sx.warnings.is_empty(), "open-loop buck export should have 0 warnings: {:?}", sx.warnings);
+        assert!(sx.content.contains("VCLK_S1"), "open-loop switch clock MUST emit vwave_v2 driver");
         let re = import_sxsch(&sx.content, "reimported").expect("re-import sxsch");
-        assert!(re.circuit.elements.len() >= 5);
+        assert!(re.circuit.elements.len() >= 7, "must include power stage + VCLK_S1 pulse source");
+        let vclk = re.circuit.elements.iter().find(|e| matches!(e, Element::Vsource { id, waveform: Waveform::Pulse { .. }, .. } if id == "VCLK_S1"));
+        assert!(vclk.is_some(), "re-imported open-loop Buck MUST preserve VCLK_S1 pulse clock driver");
 
         let cmp = export_sxsch(&ir, "sxcmp");
         assert!(cmp.filename.ends_with(".sxcmp"));
         assert!(cmp.content.contains("ModuleName"));
         let re_cmp = import_sxsch(&cmp.content, "reimported_cmp").expect("re-import sxcmp");
-        assert!(re_cmp.circuit.elements.len() >= 5);
+        assert!(re_cmp.circuit.elements.len() >= 7);
+    }
+
+    #[test]
+    fn roundtrip_type3_closed_loop_preserves_compensator_ramp_and_comparator() {
+        let raw = include_str!("../../../examples/m9_buck_type3_compensator.circuit.json");
+        let ir: CircuitIR = serde_json::from_str(raw).unwrap();
+
+        let sx = export_sxsch(&ir, "sxsch");
+        assert!(
+            sx.warnings.is_empty(),
+            "Type III closed-loop Buck export should preserve all control blocks with 0 warnings: {:?}",
+            sx.warnings
+        );
+        assert!(sx.content.contains("OPAMP_PARAM_V8"));
+        assert!(sx.content.contains("SIMPLIS_DIGI1_COMP_Y"));
+        assert!(sx.content.contains("vwave_v2"));
+        assert!(sx.content.contains(".pop "));
+
+        let re = import_sxsch(&sx.content, "reimported_type3").expect("re-import Type III");
+        assert!(
+            re.circuit.elements.iter().any(|e| matches!(e, Element::Vcvs { id, .. } if id == "COMP1_EA")),
+            "Type III Op-Amp EA must survive roundtrip"
+        );
+        assert!(
+            re.circuit.elements.iter().any(|e| matches!(e, Element::Comparator { id, .. } if id == "CMP1")),
+            "Comparator CMP1 must survive roundtrip"
+        );
+        assert!(
+            re.circuit.elements.iter().any(|e| matches!(e, Element::Vsource { id, waveform: Waveform::Pulse { .. }, .. } if id == "RAMP")),
+            "Sawtooth RAMP vwave_v2 must survive roundtrip"
+        );
+        assert!(
+            re.circuit.elements.iter().any(|e| matches!(e, Element::Resistor { id, .. } if id == "COMP1_R3")),
+            "Type III RC network must survive roundtrip"
+        );
+    }
+
+    #[test]
+    fn hierarchical_subblock_emits_clear_warning_on_import() {
+        let sample = r##"SIMetrixFile type=schematic format=1.0 revision=8
+.Component
+.Schematic
+.SymbolLibrary
+.Symbol
+Attributes format=1.0 revision=8 name="dc_source" track=1
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=480 visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="buck_power_stage" track=1
+Pin name="VIN" order=1 x=0 y=0 visible=0
+Pin name="VOUT" order=2 x=480 y=0 visible=0
+.EndSymbol
+.EndSymbolLibrary
+.Instance
+Attributes type=symbol name="dc_source" x=0 y=0 orient=N0
+Property name="REF" value="V1" visible=1
+Property name="VALUE" value="12" visible=1
+Netnames pin1="#VIN" pin2="0"
+.EndInstance
+.Instance
+Attributes type=symbol name="buck_power_stage" x=600 y=0 orient=N0
+Property name="MODEL" value="X" visible=0
+Property name="REF" value="U_PWR" visible=1
+Property name="FILE" value="acot_power_stage.sxcmp" visible=0
+Netnames pin1="#VIN" pin2="#VOUT"
+.EndInstance
+.EndSchematic
+.EndComponent
+"##;
+        let res = import_sxsch(sample, "acot_top").expect("import hierarchical top");
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("分层子模块") && w.contains("acot_power_stage.sxcmp")),
+            "must emit explicit hierarchical sub-block warning, got: {:?}",
+            res.warnings
+        );
     }
 
     #[test]

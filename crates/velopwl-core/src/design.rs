@@ -147,7 +147,11 @@ pub struct DesignSynthesisReport {
     pub ac: AcSummaryLite,
     pub stability: StabilityReport,
     pub step_response: Option<StepResponseResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_error: Option<String>,
     pub monte_carlo: Option<MonteCarloResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monte_carlo_error: Option<String>,
     pub checks: Vec<SignoffCheck>,
     pub all_passed: bool,
 }
@@ -861,9 +865,13 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
         settle_band_pct: 1.0,
         max_points: 1200,
     };
-    let step_res = run_step_response(&ir, &step_req).ok();
+    let step_outcome = run_step_response(&ir, &step_req);
+    let (step_res, step_err) = match step_outcome {
+        Ok(r) => (Some(r), None),
+        Err(e) => (None, Some(e)),
+    };
 
-    let mc_res = if spec.run_monte_carlo {
+    let (mc_res, mc_err) = if spec.run_monte_carlo {
         let mut tols = Vec::new();
         if ir.parameters.contains_key("L") {
             tols.push(ParamTolerance { param: "L".into(), tolerance_pct: 10.0, distribution: "gaussian".into() });
@@ -890,9 +898,12 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                 require_stable: true,
             },
         };
-        run_monte_carlo(&ir, &mc_req).ok()
+        match run_monte_carlo(&ir, &mc_req) {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(e)),
+        }
     } else {
-        None
+        (None, None)
     };
 
     // 4. Sign-off scorecard
@@ -936,31 +947,61 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             passed: stab.floquet_stable && !stab.subharmonic_risk,
         },
     ];
-    if let Some(ref st) = step_res {
-        checks.push(SignoffCheck {
-            id: "step".into(),
-            label: format!("负载阶跃 (+{:.2}A) 跌落", step_delta),
-            target: "<= 5.0% Vout".into(),
-            actual: format!(
-                "-{:.2}% ({}) / 稳定 {}",
-                st.undershoot_pct,
-                fmt_si(st.undershoot_v, "V"),
-                st.settle_time_s
-                    .map(|t| fmt_si(t, "s"))
-                    .unwrap_or_else(|| "—".into())
-            ),
-            passed: st.converged && st.undershoot_pct <= 5.0,
-        });
+    match &step_res {
+        Some(st) => {
+            checks.push(SignoffCheck {
+                id: "step".into(),
+                label: format!("负载阶跃 (+{:.2}A) 跌落", step_delta),
+                target: "<= 5.0% Vout".into(),
+                actual: format!(
+                    "-{:.2}% ({}) / 稳定 {}",
+                    st.undershoot_pct,
+                    fmt_si(st.undershoot_v, "V"),
+                    st.settle_time_s
+                        .map(|t| fmt_si(t, "s"))
+                        .unwrap_or_else(|| "—".into())
+                ),
+                passed: st.converged && st.undershoot_pct <= 5.0,
+            });
+        }
+        None => {
+            checks.push(SignoffCheck {
+                id: "step".into(),
+                label: format!("负载阶跃 (+{:.2}A) 跌落", step_delta),
+                target: "<= 5.0% Vout".into(),
+                actual: format!(
+                    "验证失败：{}",
+                    step_err.as_deref().unwrap_or("负载阶跃未返回结果")
+                ),
+                passed: false,
+            });
+        }
     }
-    if let Some(ref mc) = mc_res {
-        let total = mc.samples.len();
-        checks.push(SignoffCheck {
-            id: "mc".into(),
-            label: format!("蒙特卡洛公差良率 (N={total})"),
-            target: ">= 90%".into(),
-            actual: format!("{:.1}% ({}/{})", mc.yield_pct, mc.pass_count, total),
-            passed: mc.yield_pct >= 90.0,
-        });
+    if spec.run_monte_carlo {
+        match &mc_res {
+            Some(mc) => {
+                let total = mc.samples.len();
+                checks.push(SignoffCheck {
+                    id: "mc".into(),
+                    label: format!("蒙特卡洛公差良率 (N={total})"),
+                    target: ">= 90%".into(),
+                    actual: format!("{:.1}% ({}/{})", mc.yield_pct, mc.pass_count, total),
+                    passed: mc.yield_pct >= 90.0,
+                });
+            }
+            None => {
+                checks.push(SignoffCheck {
+                    id: "mc".into(),
+                    label: "蒙特卡洛公差良率".into(),
+                    target: ">= 90%".into(),
+                    actual: format!(
+                        "验证失败：{}",
+                        mc_err.as_deref().unwrap_or("蒙特卡洛未返回结果")
+                    ),
+                    passed: false,
+                });
+            }
+        }
     }
 
     let all_passed = checks.iter().all(|c| c.passed);
@@ -981,7 +1022,9 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
         },
         stability: stab,
         step_response: step_res,
+        step_error: step_err,
         monte_carlo: mc_res,
+        monte_carlo_error: mc_err,
         checks,
         all_passed,
     })
@@ -1158,7 +1201,7 @@ pub fn generate_design_report(
         1.0
     };
     let step_delta = round_eng((est_iout * 0.35).max(0.1));
-    let step_res = run_step_response(
+    let (step_res, step_err) = match run_step_response(
         ir,
         &StepResponseRequest {
             step_kind: "load".into(),
@@ -1170,8 +1213,10 @@ pub fn generate_design_report(
             settle_band_pct: 1.0,
             max_points: 1000,
         },
-    )
-    .ok();
+    ) {
+        Ok(r) => (Some(r), None),
+        Err(e) => (None, Some(e)),
+    };
 
     let (bom, rc_bom) = build_bom(ir);
 
@@ -1208,14 +1253,25 @@ pub fn generate_design_report(
             passed: ac_res.phase_margin_deg.map_or(false, |pm| pm >= 45.0),
         });
     }
-    if let Some(ref st) = step_res {
-        checks.push(SignoffCheck {
-            id: "step".into(),
-            label: format!("负载阶跃 (+{:.2}A)", step_delta),
-            target: "跌落 <= 5%".into(),
-            actual: format!("-{:.2}% ({})", st.undershoot_pct, fmt_si(st.undershoot_v, "V")),
-            passed: st.converged && st.undershoot_pct <= 5.0,
-        });
+    match &step_res {
+        Some(st) => {
+            checks.push(SignoffCheck {
+                id: "step".into(),
+                label: format!("负载阶跃 (+{:.2}A)", step_delta),
+                target: "跌落 <= 5%".into(),
+                actual: format!("-{:.2}% ({})", st.undershoot_pct, fmt_si(st.undershoot_v, "V")),
+                passed: st.converged && st.undershoot_pct <= 5.0,
+            });
+        }
+        None => {
+            checks.push(SignoffCheck {
+                id: "step".into(),
+                label: format!("负载阶跃 (+{:.2}A)", step_delta),
+                target: "跌落 <= 5%".into(),
+                actual: format!("失败：{}", step_err.as_deref().unwrap_or("未返回结果")),
+                passed: false,
+            });
+        }
     }
     let all_passed = checks.iter().all(|c| c.passed);
 
@@ -1474,5 +1530,34 @@ mod tests {
         let doc = generate_design_report(&rep.circuit, None).expect("report");
         assert!(doc.markdown.contains("VeloPWL 电源工程设计评审报告"));
         assert!(doc.html.contains("<!doctype html>"));
+    }
+
+    #[test]
+    fn synthesize_buck_12v_to_5v_2a_200khz_25pct_step_converges_and_reports_honestly() {
+        let spec = DesignSpec {
+            topology: "buck".into(),
+            vin: 12.0,
+            vout: 5.0,
+            iout: 2.0,
+            fsw_hz: 200_000.0,
+            max_ripple_pct: 1.0,
+            target_pm_deg: 55.0,
+            target_fc_hz: None,
+            load_step_pct: 25.0,
+            r1_ohm: 10_000.0,
+            run_monte_carlo: false,
+            mc_samples: 8,
+            name: Some("test-12v-5v-2a-step".into()),
+        };
+        let rep = synthesize_converter(&spec).expect("synthesize 12V->5V 2A buck");
+        let step_check = rep.checks.iter().find(|c| c.id == "step").expect("step check MUST always be present");
+        assert!(
+            rep.step_response.is_some(),
+            "step_response must converge (step_error={:?})",
+            rep.step_error
+        );
+        assert!(step_check.passed, "step check failed: {:?}", step_check);
+        assert!(rep.step_error.is_none());
+        assert_eq!(rep.all_passed, rep.checks.iter().all(|c| c.passed));
     }
 }

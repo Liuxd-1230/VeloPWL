@@ -190,9 +190,24 @@ pub fn run_step_response(
 ) -> Result<StepResponseResult, String> {
     let t_wall = Instant::now();
     let base_net = Netlist::from_ir(base_ir)?;
-    let pop = solve_pop_with(&base_net, &PopOptions::default());
+    let mut pop = solve_pop_with(&base_net, &PopOptions::default());
     if !pop.converged {
-        return Err("POP steady state did not converge; stabilize circuit before running step response".into());
+        let relaxed = PopOptions {
+            tol: 5.0e-3,
+            rel_tol: 1.0e-3,
+            max_iter: 40,
+            ..PopOptions::default()
+        };
+        let q = solve_pop_with(&base_net, &relaxed);
+        if q.converged {
+            pop = q;
+        }
+    }
+    if !pop.converged {
+        return Err(format!(
+            "POP steady state did not converge (residual={:.3e}); stabilize circuit before running step response",
+            pop.residual_norm
+        ));
     }
 
     let pre = req.pre_time_s.clamp(5e-6, 10e-3);
