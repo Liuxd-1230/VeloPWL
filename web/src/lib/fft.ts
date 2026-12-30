@@ -131,14 +131,21 @@ export function computeFftSpectrum(t: number[], y: number[], targetN = 2048): Ff
 
   if (fundamentalHz && peakAmp > 1e-9) {
     let harmPow = 0;
+    // Hann main lobe occupies peakBin ± 2. Harmonic windows must stay outside it
+    // so a low-bin fundamental (1–2 cycles) cannot leak into the 2nd-harmonic search.
+    const fundLo = peakBin - 2;
+    const fundHi = peakBin + 2;
     for (let h = 2; h <= 7; h++) {
       const center = peakBin * h;
       if (center >= half - 1) break;
       let best = 0;
+      let resolved = false;
       for (let b = Math.max(1, center - 1); b <= Math.min(half - 1, center + 1); b++) {
+        if (b >= fundLo && b <= fundHi) continue;
+        resolved = true;
         best = Math.max(best, magLinear[b - 1]);
       }
-      harmPow += best * best;
+      if (resolved) harmPow += best * best;
     }
     thdPct = (Math.sqrt(harmPow) / peakAmp) * 100;
 

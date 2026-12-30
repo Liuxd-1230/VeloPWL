@@ -1,6 +1,7 @@
 //! SIMetrix / SIMPLIS `.sxsch`, `.sxcmp` (`.sxsmp`), and `.wxsch` bidirectional importer & exporter.
 
 use crate::export::ExportedNetlist;
+use crate::si::parse_spice_number;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use velopwl_ir::pwl::PwlPoint;
@@ -149,32 +150,7 @@ fn parse_si_number(raw: &str) -> Option<f64> {
     if tok.is_empty() {
         return None;
     }
-    let lower = tok.to_ascii_lowercase();
-    let (num_str, mult) = if let Some(s) = lower.strip_suffix("meg") {
-        (s, 1e6)
-    } else if let Some(s) = lower.strip_suffix("g") {
-        (s, 1e9)
-    } else if let Some(s) = lower.strip_suffix("t") {
-        (s, 1e12)
-    } else if let Some(s) = lower.strip_suffix("k") {
-        (s, 1e3)
-    } else if let Some(s) = lower.strip_suffix("m") {
-        (s, 1e-3)
-    } else if let Some(s) = lower.strip_suffix("u") {
-        (s, 1e-6)
-    } else if let Some(s) = lower.strip_suffix("n") {
-        (s, 1e-9)
-    } else if let Some(s) = lower.strip_suffix("p") {
-        (s, 1e-12)
-    } else if let Some(s) = lower.strip_suffix("f") {
-        (s, 1e-15)
-    } else if let Some(s) = lower.strip_suffix("a") {
-        (s, 1e-18)
-    } else {
-        (lower.as_str(), 1.0)
-    };
-    let clean = num_str.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    clean.parse::<f64>().ok().map(|v| v * mult)
+    parse_spice_number(tok)
 }
 
 fn extract_ic_from_value(val: &str) -> Option<f64> {
@@ -2383,6 +2359,93 @@ mod tests {
             re.circuit.elements.iter().any(|e| matches!(e, Element::Sawtooth { id, .. } if id == "RAMP")),
             "Sawtooth RAMP must survive roundtrip losslessly"
         );
+    }
+
+    #[test]
+    fn parse_si_number_keeps_unit_names_from_stealing_the_prefix() {
+        let close = |tok: &str, expected: f64| {
+            let got = parse_si_number(tok).unwrap_or_else(|| panic!("failed to parse {tok}"));
+            assert!(
+                (got - expected).abs() <= expected.abs().max(1.0) * 1e-12,
+                "{tok}: got {got}, expected {expected}"
+            );
+        };
+        close("100uF", 100e-6);
+        close("100u", 100e-6);
+        close("10kohm", 10_000.0);
+        close("10k", 10_000.0);
+        close("47uH", 47e-6);
+        close("47u", 47e-6);
+        close("2.2nF", 2.2e-9);
+        close("5V", 5.0);
+        close("1Meg", 1e6);
+        close("10m", 0.01);
+        close("47e-6", 47e-6);
+        // Trailing unit letters must not be treated as SI prefixes.
+        assert_ne!(parse_si_number("100uF"), Some(1e-13));
+        assert_ne!(parse_si_number("10kohm"), Some(0.01));
+        assert_ne!(parse_si_number("47uH"), Some(47.0));
+    }
+
+    #[test]
+    fn imports_resistor_and_capacitor_unit_suffixes() {
+        let sample = r##"SIMetrixFile type=schematic format=1.0 revision=8
+.Component
+.Schematic
+.SymbolLibrary
+.Symbol
+Attributes format=1.0 revision=8 name="res" track=1
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=360 visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="cap" track=1
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=240 visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="ind" track=1
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=480 y=0 visible=0
+.EndSymbol
+.EndSymbolLibrary
+.Instance
+Attributes type=symbol name="res" x=0 y=0 orient=N0
+Property name="REF" value="R1" visible=1
+Property name="VALUE" value="10kohm" visible=1
+Netnames pin1="#IN" pin2="0"
+.EndInstance
+.Instance
+Attributes type=symbol name="cap" x=240 y=0 orient=N0
+Property name="REF" value="C1" visible=1
+Property name="VALUE" value="100uF" visible=1
+Netnames pin1="#IN" pin2="0"
+.EndInstance
+.Instance
+Attributes type=symbol name="ind" x=480 y=0 orient=N0
+Property name="REF" value="L1" visible=1
+Property name="VALUE" value="47uH" visible=1
+Netnames pin1="#IN" pin2="#OUT"
+.EndInstance
+.EndSchematic
+.EndComponent
+"##;
+        let res = import_sxsch(sample, "units").expect("import unit suffixes");
+        let r = res.circuit.elements.iter().find_map(|e| match e {
+            Element::Resistor { r: NumExpr::Number(v), .. } => Some(*v),
+            _ => None,
+        });
+        let c = res.circuit.elements.iter().find_map(|e| match e {
+            Element::Capacitor { c: NumExpr::Number(v), .. } => Some(*v),
+            _ => None,
+        });
+        let l = res.circuit.elements.iter().find_map(|e| match e {
+            Element::Inductor { l: NumExpr::Number(v), .. } => Some(*v),
+            _ => None,
+        });
+        assert!((r.unwrap() - 10_000.0).abs() < 1e-9);
+        assert!((c.unwrap() - 100e-6).abs() < 1e-18);
+        assert!((l.unwrap() - 47e-6).abs() < 1e-18);
     }
 
     #[test]
