@@ -245,11 +245,39 @@ pub fn poincare_map(net: &Netlist, x_vec: &[f64], t0: f64) -> Option<Vec<f64>> {
     if !res.converged {
         return None;
     }
-    Some(vec_from_state(net, &st_end))
+    let y = vec_from_state(net, &st_end);
+    if !all_finite(&y) {
+        return None;
+    }
+    Some(y)
 }
 
+/// Infinity-norm that refuses to hide NaN/Inf. `f64::max` drops NaN, so an
+/// all-NaN residual would otherwise evaluate to 0 and look converged.
 fn inf_norm(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |a, b| a.max(b.abs()))
+    let mut n = 0.0_f64;
+    for &b in v {
+        if !b.is_finite() {
+            return f64::INFINITY;
+        }
+        n = n.max(b.abs());
+    }
+    n
+}
+
+fn finite_scale(v: &[f64]) -> f64 {
+    let mut n = 1.0_f64;
+    for &b in v {
+        if !b.is_finite() {
+            return f64::INFINITY;
+        }
+        n = n.max(b.abs());
+    }
+    n
+}
+
+fn all_finite(v: &[f64]) -> bool {
+    v.iter().all(|x| x.is_finite())
 }
 
 fn residual(net: &Netlist, x: &[f64], t0: f64) -> Option<Vec<f64>> {
@@ -304,7 +332,11 @@ fn poincare_map_triggered(
         return None;
     }
     let dt = dt_opt?;
-    Some((vec_from_state(net, &st_end), dt, st_end))
+    let y = vec_from_state(net, &st_end);
+    if !all_finite(&y) || !dt.is_finite() {
+        return None;
+    }
+    Some((y, dt, st_end))
 }
 
 fn monodromy_triggered(
@@ -449,10 +481,13 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
         let f: Vec<f64> = p_x.iter().zip(&x).map(|(a, b)| a - b).collect();
         let nrm = inf_norm(&f);
         residual_norm = nrm;
-        let xscale = x.iter().fold(1.0_f64, |a, b| a.max(b.abs()));
-        if nrm <= opt.tol && nrm / xscale <= opt.rel_tol {
+        let xscale = finite_scale(&x);
+        if nrm.is_finite() && nrm <= opt.tol && nrm / xscale <= opt.rel_tol {
             template_st = st_next;
             converged = true;
+            break;
+        }
+        if !nrm.is_finite() {
             break;
         }
         if iterations >= opt.max_iter {
@@ -488,7 +523,8 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
             let xt: Vec<f64> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
             if let Some((pt, dt_t, _)) = poincare_map_triggered(net, &xt, &template_st, trig, max_dt) {
                 let fnew: Vec<f64> = pt.iter().zip(&xt).map(|(a, b)| a - b).collect();
-                if inf_norm(&fnew) < nrm {
+                let nnew = inf_norm(&fnew);
+                if nnew.is_finite() && nnew < nrm {
                     x = xt;
                     t_period = dt_t;
                     accepted = true;
@@ -508,6 +544,9 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
         t_period = dt;
         let f: Vec<f64> = p_x.iter().zip(&x).map(|(a, b)| a - b).collect();
         residual_norm = inf_norm(&f);
+    }
+    if !residual_norm.is_finite() {
+        converged = false;
     }
     if let Some(p) = monodromy_triggered(net, &x, &template_st, trig, max_dt) {
         phi = p;
@@ -586,9 +625,12 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         if std::env::var("POP_TRACE").is_ok() {
             eprintln!("POPTRACE it={} nrm={:.3e} x={:?}", iterations, nrm, x);
         }
-        let xscale = x.iter().fold(1.0_f64, |a, b| a.max(b.abs()));
-        if nrm <= opt.tol && nrm / xscale <= opt.rel_tol {
+        let xscale = finite_scale(&x);
+        if nrm.is_finite() && nrm <= opt.tol && nrm / xscale <= opt.rel_tol {
             converged = true;
+            break;
+        }
+        if !nrm.is_finite() {
             break;
         }
         if iterations >= opt.max_iter {
@@ -622,7 +664,8 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         for alpha in [1.0_f64, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125] {
             let xt: Vec<f64> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
             if let Some(fnew) = residual(net, &xt, t0) {
-                if inf_norm(&fnew) < nrm {
+                let nnew = inf_norm(&fnew);
+                if nnew.is_finite() && nnew < nrm {
                     x = xt;
                     accepted = true;
                     accepted_alpha = alpha;
@@ -650,6 +693,9 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
     // refresh residual / phi at final x
     if let Some(f) = residual(net, &x, t0) {
         residual_norm = inf_norm(&f);
+    }
+    if !residual_norm.is_finite() {
+        converged = false;
     }
     if let Some(p) = monodromy(net, &x, t0) {
         phi = p;
@@ -689,5 +735,25 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         diagnostics,
         warmup_cycles: warmup_used,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inf_norm_rejects_nan_and_inf_instead_of_reporting_zero() {
+        assert_eq!(inf_norm(&[0.0, -2.5, 1.0]), 2.5);
+        assert!(inf_norm(&[f64::NAN, f64::NAN, f64::NAN]).is_infinite());
+        assert!(inf_norm(&[1.0, f64::NAN]).is_infinite());
+        assert!(inf_norm(&[f64::INFINITY]).is_infinite());
+        assert!(inf_norm(&[f64::NEG_INFINITY, 0.0]).is_infinite());
+        // The old f64::max fold treated an all-NaN residual as 0.0 (false convergence).
+        let dropped = [f64::NAN, f64::NAN]
+            .iter()
+            .fold(0.0_f64, |a, b| a.max(b.abs()));
+        assert_eq!(dropped, 0.0);
+        assert!(!inf_norm(&[f64::NAN, f64::NAN]).is_finite());
     }
 }

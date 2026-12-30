@@ -1571,7 +1571,7 @@ impl Netlist {
                             k2 * y1 + (1.0 - k2) * cx[2]
                         }
                     };
-                    y[*out] = y_raw.clamp(*lo, *hi);
+                    y[*out] = safe_bound_clamp(y_raw, *lo, *hi);
                 }
                 _ => {}
             }
@@ -1613,7 +1613,7 @@ impl Netlist {
                         if y[*out].is_nan() {
                             let v = self.signal_ref_value(*inp, x, &y);
                             if !v.is_nan() {
-                                y[*out] = v.clamp(*lo, *hi);
+                                y[*out] = safe_bound_clamp(v, *lo, *hi);
                                 changed = true;
                             }
                         }
@@ -1823,3 +1823,19 @@ impl Netlist {
             .collect()
     }
 }
+
+/// Clamp that never panics on NaN bounds or `lo > hi`.
+pub(crate) fn safe_bound_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if !v.is_finite() {
+        return v;
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return v;
+    }
+    if lo <= hi {
+        v.clamp(lo, hi)
+    } else {
+        v.clamp(hi, lo)
+    }
+}
+
