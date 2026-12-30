@@ -196,7 +196,7 @@ export const apiDesignReport = (
 
 export const apiExportNetlist = (
   circuit: CircuitIR,
-  format: "spice" | "ltspice",
+  format: "spice" | "ltspice" | "sxsch" | "sxcmp" | "wxsch",
   overrides?: Record<string, number>
 ) =>
   post<{ format: string; filename: string; content: string; warnings: string[] }>(

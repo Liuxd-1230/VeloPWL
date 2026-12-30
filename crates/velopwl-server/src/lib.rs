@@ -491,14 +491,35 @@ async fn api_sweep(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
 async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
     let mode = body.get("mode").and_then(|x| x.as_str()).unwrap_or("");
     match mode {
-        "spice" => {
+        "spice" | "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => {
+            let file_name = body
+                .get("name")
+                .and_then(|x| x.as_str())
+                .or_else(|| body.get("path").and_then(|x| x.as_str()))
+                .unwrap_or("imported-schematic");
             let text = if let Some(t) = body.get("text").and_then(|x| x.as_str()) {
                 t.to_string()
             } else if let Some(p) = body.get("path").and_then(|x| x.as_str()) {
                 std::fs::read_to_string(p).map_err(|e| bad(e.to_string()))?
             } else {
-                return Err(bad("spice needs text or path"));
+                return Err(bad("import needs text or path"));
             };
+            if mode != "spice" || velopwl_importer::is_sxsch_content(&text) {
+                let res = velopwl_importer::import_sxsch(&text, file_name).map_err(bad)?;
+                let mut diags = velopwl_ir::validate(&res.circuit);
+                for w in &res.warnings {
+                    diags.push(velopwl_ir::Diagnostic::warning("IMP-W001", w.clone()));
+                }
+                let els = serde_json::to_value(&res.circuit.elements).unwrap_or(Value::Null);
+                let cir = serde_json::to_value(&res.circuit).unwrap_or(Value::Null);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "elements": els,
+                    "circuit": cir,
+                    "metadata": {"format": "sxsch", "name": res.circuit.meta.name, "warnings": res.warnings},
+                    "diagnostics": diag_json(&diags)
+                })));
+            }
             let r = velopwl_importer::import_spice(&text);
             let cir = match r.circuit {
                 Some(c) => serde_json::to_value(c).unwrap_or(Value::Null),
@@ -522,7 +543,7 @@ async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
                 "metadata": f.metadata, "diagnostics": diag_json(&f.diagnostics)}),
             ))
         }
-        _ => Err(bad("mode must be spice or datasheet")),
+        _ => Err(bad("mode must be spice, sxsch, sxcmp, wxsch, or datasheet")),
     }
 }
 
@@ -1118,10 +1139,10 @@ async fn api_canvas_tool(
                     .get("format")
                     .and_then(|x| x.as_str())
                     .unwrap_or("spice");
-                let exported = if fmt.eq_ignore_ascii_case("ltspice") || fmt.eq_ignore_ascii_case("asc") {
-                    velopwl_importer::export_ltspice_asc(&ir)
-                } else {
-                    velopwl_importer::export_spice_netlist(&ir)
+                let exported = match fmt.to_ascii_lowercase().as_str() {
+                    "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
+                    "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
+                    _ => velopwl_importer::export_spice_netlist(&ir),
                 };
                 Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
             }
@@ -1313,10 +1334,10 @@ async fn api_export_netlist(
             .get("format")
             .and_then(|x| x.as_str())
             .unwrap_or("spice");
-        let exported = if fmt.eq_ignore_ascii_case("ltspice") || fmt.eq_ignore_ascii_case("asc") {
-            velopwl_importer::export_ltspice_asc(&ir)
-        } else {
-            velopwl_importer::export_spice_netlist(&ir)
+        let exported = match fmt.to_ascii_lowercase().as_str() {
+            "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
+            "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
+            _ => velopwl_importer::export_spice_netlist(&ir),
         };
         Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
     })

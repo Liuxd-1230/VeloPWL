@@ -392,7 +392,20 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
             }
         }
         for e in &ir.elements {
-            if let Element::Capacitor { .. } = e {
+            if let Element::Capacitor { esr, esl, .. } = e {
+                let has_series_z = esr
+                    .as_ref()
+                    .and_then(|ex| ex.eval(&ir.parameters).ok())
+                    .map(|v| v > 0.0)
+                    .unwrap_or(false)
+                    || esl
+                        .as_ref()
+                        .and_then(|ex| ex.eval(&ir.parameters).ok())
+                        .map(|v| v > 0.0)
+                        .unwrap_or(false);
+                if has_series_z {
+                    continue;
+                }
                 if let Some((a, b)) = pair_of(e) {
                     if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
                         if !d.union(ia, ib) {

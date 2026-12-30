@@ -404,14 +404,35 @@ pub fn import_model_tool(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("missing argument: mode")?;
     match mode {
-        "spice" => {
+        "spice" | "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => {
+            let file_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("path").and_then(|v| v.as_str()))
+                .unwrap_or("imported-schematic");
             let text = if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
                 t.to_string()
             } else if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
                 std::fs::read_to_string(p).map_err(|e| format!("cannot read path {p}: {e}"))?
             } else {
-                return Err("spice mode needs text or path".into());
+                return Err("import mode needs text or path".into());
             };
+            if mode != "spice" || velopwl_importer::is_sxsch_content(&text) {
+                let res = velopwl_importer::import_sxsch(&text, file_name)?;
+                let mut diags = velopwl_ir::validate(&res.circuit);
+                for w in &res.warnings {
+                    diags.push(velopwl_ir::Diagnostic::warning("IMP-W001", w.clone()));
+                }
+                let els = serde_json::to_value(&res.circuit.elements).map_err(|e| e.to_string())?;
+                let cir = serde_json::to_value(&res.circuit).map_err(|e| e.to_string())?;
+                return Ok(json!({
+                    "ok": true,
+                    "elements": els,
+                    "circuit": cir,
+                    "metadata": {"format": "sxsch", "name": res.circuit.meta.name, "warnings": res.warnings},
+                    "diagnostics": serde_json::to_value(&diags).unwrap_or(Value::Null)
+                }));
+            }
             let r = velopwl_importer::import_spice(&text);
             let els = serde_json::to_value(&r.elements).map_err(|e| e.to_string())?;
             let cir = match r.circuit {
@@ -433,7 +454,7 @@ pub fn import_model_tool(args: &Value) -> Result<Value, String> {
                       "metadata": f.metadata, "diagnostics": serde_json::to_value(&f.diagnostics).unwrap_or(Value::Null)}),
             )
         }
-        _ => Err("mode must be spice or datasheet".into()),
+        _ => Err("mode must be spice, sxsch, sxcmp, wxsch, or datasheet".into()),
     }
 }
 
@@ -873,10 +894,10 @@ pub fn export_netlist_tool(args: &Value) -> Result<Value, String> {
         .get("format")
         .and_then(|x| x.as_str())
         .unwrap_or("spice");
-    let exported = if fmt.eq_ignore_ascii_case("ltspice") || fmt.eq_ignore_ascii_case("asc") {
-        velopwl_importer::export_ltspice_asc(&ir)
-    } else {
-        velopwl_importer::export_spice_netlist(&ir)
+    let exported = match fmt.to_ascii_lowercase().as_str() {
+        "ltspice" | "asc" => velopwl_importer::export_ltspice_asc(&ir),
+        "sxsch" | "sxcmp" | "sxsmp" | "wxsch" => velopwl_importer::export_sxsch(&ir, fmt),
+        _ => velopwl_importer::export_spice_netlist(&ir),
     };
     Ok(serde_json::to_value(&exported).unwrap_or(Value::Null))
 }

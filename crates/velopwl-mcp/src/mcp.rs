@@ -392,11 +392,11 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "export_netlist",
-            "description": "Reverse-export the live or supplied CircuitIR into a standard SPICE (.cir) netlist or LTspice (.asc) schematic file.",
+            "description": "Reverse-export the live or supplied CircuitIR into SPICE (.cir), LTspice (.asc), or SIMetrix/SIMPLIS (.sxsch / .sxcmp / .wxsch) schematic files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": {"type": "string", "enum": ["spice", "ltspice"], "default": "spice"},
+                    "format": {"type": "string", "enum": ["spice", "ltspice", "sxsch", "sxcmp", "wxsch"], "default": "spice"},
                     "circuit": {"type": "object"},
                     "path": {"type": "string"}
                 }

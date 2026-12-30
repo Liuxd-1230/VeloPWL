@@ -558,6 +558,17 @@ export function SchematicCanvas({
           >
             <BoxSelect size={12} /> {boxSelect ? "框选中" : "框选"}
           </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={() => {
+              setCustomPos({});
+              onResetLayout();
+            }}
+            title="执行 Sugiyama 分层智能自动排布与正交通道避障布线（清除凌乱坐标与手工拐点）"
+          >
+            <RotateCcw size={12} /> 智能重排
+          </button>
 
           {selectedElementIds.length > 0 && (
             <>

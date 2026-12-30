@@ -776,7 +776,7 @@ export default function App() {
   );
 
   const handleExportExternalNetlist = useCallback(
-    async (format: "spice" | "ltspice") => {
+    async (format: "spice" | "ltspice" | "sxsch" | "sxcmp" | "wxsch") => {
       if (!circuit) return;
       try {
         const res = await apiExportNetlist(circuit, format, overrides);
@@ -1358,6 +1358,33 @@ export default function App() {
                   }}
                 >
                   <FileText size={13} /> 导出工程评审报告 (MD/PDF)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void handleExportExternalNetlist("sxsch");
+                  }}
+                >
+                  <FileCode2 size={13} /> 导出 SIMetrix/SIMPLIS (.sxsch)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void handleExportExternalNetlist("sxcmp");
+                  }}
+                >
+                  <FileCode2 size={13} /> 导出 SIMPLIS 组件 (.sxcmp)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void handleExportExternalNetlist("wxsch");
+                  }}
+                >
+                  <FileCode2 size={13} /> 导出 SIMPLIS 图纸 (.wxsch)
                 </button>
                 <button
                   type="button"

@@ -1,6 +1,7 @@
 import type { Edge, Node } from "@xyflow/react";
 import { MarkerType } from "@xyflow/react";
 import type { CircuitElement, CircuitIR, ProbeChannel, SimMetrics, SubcircuitGroup } from "../types";
+import { TrackAllocator, type RouteBox } from "./autoRouter";
 import { isShuntToGround, LOGIC_KINDS } from "./circuitEdit";
 import { effectiveParams, formatSI, resolveNumExpr } from "./format";
 import { computeSubcircuitBoundaryPorts } from "./subcircuits";
@@ -54,7 +55,9 @@ export interface CircuitEdgeData extends Record<string, unknown> {
   edgeKind: "net" | "signal";
   netName: string;
   wireOffset?: number;
-  obstacles?: Array<{ id: string; x: number; y: number; w: number; h: number }>;
+  corridorY?: number;
+  obstacles?: RouteBox[];
+  verticalCrossings?: Array<{ x: number; y1: number; y2: number; net: string }>;
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
 }
 
@@ -370,7 +373,7 @@ const RAIL_Y = 86;
 const HORIZ_CENTER_OFFSET = 42; // 4px pad + 18px label + 2px gap + 18px SVG center
 const VERT_CENTER_X = 22;
 const VERT_DROP_Y = RAIL_Y + 34;
-const CTRL_Y = 264;
+const CTRL_Y = 312; // Leaves spacious 118px central routing corridor (y=204..272) between Power and Control!
 
 export function buildCircuitGraph(
   circuit: CircuitIR | null,
@@ -542,14 +545,31 @@ export function buildCircuitGraph(
     depthRows.get(d)!.push(el);
   }
 
-  for (const [d, list] of depthRows.entries()) {
+  // Sugiyama barycenter ordering across control columns to minimize wire crossings
+  const sortedDepths = Array.from(depthRows.keys()).sort((a, b) => a - b);
+  for (const d of sortedDepths) {
+    const list = depthRows.get(d)!;
+    if (d > 0 && list.length > 1) {
+      list.sort((a, b) => {
+        const bary = (el: CircuitElement) => {
+          const pins = getElementPins(el, gnd);
+          const ys: number[] = [];
+          for (const s of pins.signalInputs) {
+            const prod = producerOf.get(s);
+            if (prod && positions.has(prod.id)) ys.push(positions.get(prod.id)!.y);
+          }
+          return ys.length > 0 ? ys.reduce((acc, v) => acc + v, 0) / ys.length : 9999;
+        };
+        return bary(a) - bary(b);
+      });
+    }
     list.forEach((el, idx) => {
       const shunt = isShuntToGround(el, gnd);
       if (shunt) {
-        const cx = 84 + d * 160;
-        positions.set(el.id, { x: cx - VERT_CENTER_X, y: CTRL_Y + 24 + idx * 126 });
+        const cx = 84 + d * 184;
+        positions.set(el.id, { x: cx - VERT_CENTER_X, y: CTRL_Y + 24 + idx * 124 });
       } else {
-        positions.set(el.id, { x: 64 + d * 155, y: CTRL_Y - HORIZ_CENTER_OFFSET + idx * 126 });
+        positions.set(el.id, { x: 64 + d * 184, y: CTRL_Y - HORIZ_CENTER_OFFSET + idx * 124 });
       }
     });
   }
@@ -698,7 +718,7 @@ export function buildCircuitGraph(
   const wireOffsetOf = (eid: string) => circuit.wireOffsets?.[eid] ?? 0;
 
   // Snapshot bounding boxes of rendered components so orthogonal wires auto-avoid crossing symbols
-  const obstacles = nodes
+  const obstacles: RouteBox[] = nodes
     .filter((n) => n.type === "circuit" || n.type === "subcircuit")
     .map((n) => {
       if (n.type === "subcircuit") {
@@ -710,6 +730,9 @@ export function buildCircuitGraph(
         : { id: n.id, x: n.position.x, y: n.position.y, w: 84, h: 72 };
     });
 
+  // Collect vertical drop wire segments for SVG bridge jump arcs on perpendicular crossings
+  const verticalCrossings: Array<{ x: number; y1: number; y2: number; net: string }> = [];
+
   const edges: Edge<CircuitEdgeData>[] = [];
   const edgeKeys = new Set<string>();
   const addEdge = (edge: Edge<CircuitEdgeData>) => {
@@ -718,6 +741,7 @@ export function buildCircuitGraph(
     edgeKeys.add(k);
     if (edge.data) {
       edge.data.obstacles = obstacles;
+      edge.data.verticalCrossings = verticalCrossings;
     }
     edges.push(edge);
   };
@@ -924,6 +948,7 @@ export function buildCircuitGraph(
         const dropEid = `net-${netName}-${jId}-${m.nodeId}`;
         const isSel = selectedEdgeId === dropEid;
         const st = makeNetEdgeStyle(netName, isSel);
+        verticalCrossings.push({ x: cx, y1: railY, y2: p.y, net: netName });
         addEdge({
           id: dropEid,
           source: jId,
@@ -953,6 +978,28 @@ export function buildCircuitGraph(
 
     // Connect bus anchors horizontally left-to-right along railY (dead-straight horizontal line!)
     busAnchors.sort((a, b) => a.x - b.x);
+    // If any control element senses this power rail (e.g. vout feedback), tap from a clean right-end rail stub
+    // past the last shunt so the feedback drop NEVER slices through C1 or R1!
+    const isSensedByControl = circuit.elements.some((e) => {
+      if (!isControlElement(e)) return false;
+      return getElementPins(e, gnd).signalInputs.includes(netName);
+    });
+    if (isSensedByControl && busAnchors.length > 0 && railY === RAIL_Y) {
+      const lastA = busAnchors[busAnchors.length - 1];
+      const tapX = lastA.x + 56;
+      const tapId = `__junc_${netName}_tap`;
+      const tapPos = customPositions?.[tapId] ?? { x: tapX - 5, y: railY - 5 };
+      nodes.push({
+        id: tapId,
+        type: "junction",
+        position: tapPos,
+        draggable: false,
+        selectable: false,
+        data: { netName, isBode: isBodeNode, isProbed: isNetProbed },
+      });
+      busAnchors.push({ nodeId: tapId, leftHandle: "left", rightHandle: "right", x: tapX });
+      netTapNode.set(netName, { id: tapId, handle: "bottom" });
+    }
     for (let i = 0; i < busAnchors.length - 1; i++) {
       const a = busAnchors[i];
       const b = busAnchors[i + 1];
@@ -1015,7 +1062,22 @@ export function buildCircuitGraph(
     }
   }
 
-  // Control & Logic Signal Edges (with collapsed subcircuit boundary redirection)
+  // Control & Logic Signal Edges with dedicated Central & Lower Track-Allocated Corridors (ZERO tangles!)
+  const midTracks = new TrackAllocator();
+  const lowTracks = new TrackAllocator();
+  const powerMaxY = obstacles
+    .filter((b) => {
+      const el = circuit.elements.find((e) => e.id === b.id);
+      return el && !isControlElement(el);
+    })
+    .reduce((m, b) => Math.max(m, b.y + b.h), 194);
+  const ctrlMaxY = obstacles
+    .filter((b) => {
+      const el = circuit.elements.find((e) => e.id === b.id);
+      return el && isControlElement(el);
+    })
+    .reduce((m, b) => Math.max(m, b.y + b.h), CTRL_Y + 64);
+
   for (const el of circuit.elements) {
     const pins = getElementPins(el, gnd);
     const dstGrp = collapsedGroupByMember.get(el.id);
@@ -1053,6 +1115,23 @@ export function buildCircuitGraph(
       else if (Array.isArray(el.ins)) targetHandle = `pin:ins:${sIdx}`;
       else if ("in" in el) targetHandle = "pin:in";
 
+      // Allocate dedicated non-overlapping horizontal corridor lane for cross-zone & backward feedback wires!
+      const sp = nodePosOf(effSrcId);
+      const dp = nodePosOf(effDstId);
+      const isBackward = dp.x < sp.x - 16;
+      let corridorY: number | undefined;
+      if (isGateDrive || isCurrSense) {
+        const lane = midTracks.alloc(sp.x, dp.x, 18);
+        corridorY = powerMaxY + 22 + lane * 16;
+      } else if (isElecFeedback && isBackward) {
+        // Feedback from right-side output (e.g. vout) back to left-side compensator runs cleanly below control stage!
+        const lane = lowTracks.alloc(sp.x, dp.x, 18);
+        corridorY = ctrlMaxY + 24 + lane * 16;
+      } else if (isBackward) {
+        const lane = midTracks.alloc(sp.x, dp.x, 18);
+        corridorY = powerMaxY + 22 + lane * 16;
+      }
+
       const color = isSelected
         ? "var(--accent)"
         : isCurrSense
@@ -1079,6 +1158,7 @@ export function buildCircuitGraph(
           edgeKind: isElecFeedback ? "net" : "signal",
           netName: sig,
           wireOffset: wireOffsetOf(eid),
+          corridorY,
           onWireOffsetChange,
         },
         markerEnd: { type: MarkerType.ArrowClosed, width: 12, height: 12, color },

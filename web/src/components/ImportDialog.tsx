@@ -39,6 +39,7 @@ export function ImportDialog({
 }: ImportDialogProps) {
   const [mode, setMode] = useState<"spice" | "datasheet">("spice");
   const [spiceText, setSpiceText] = useState<string>(SAMPLE_SPICE_BUCK);
+  const [uploadedName, setUploadedName] = useState<string>("");
 
   // Datasheet form state
   const [dsKind, setDsKind] = useState<"mosfet" | "diode">("mosfet");
@@ -71,7 +72,14 @@ export function ImportDialog({
     setRes(null);
     try {
       if (mode === "spice") {
-        const out = await apiImport({ mode: "spice", text: spiceText });
+        const isSxsch =
+          spiceText.includes("SIMetrixFile") ||
+          /\.(sxsch|sxcmp|sxsmp|wxsch)$/i.test(uploadedName);
+        const out = await apiImport({
+          mode: isSxsch ? "sxsch" : "spice",
+          name: uploadedName ? uploadedName.replace(/\.[^.]+$/, "") : undefined,
+          text: spiceText,
+        });
         setRes(out);
       } else {
         const spec =
@@ -118,8 +126,8 @@ export function ImportDialog({
     <ModalDialog
       open={open}
       onClose={onClose}
-      title="开放器件与网表导入"
-      subtitle="POST /api/import · 支持明文 SPICE/SIMPLIS 子集与 Datasheet 确定性 PWL 拟合（拦截加密模型 IMP-E001）"
+      title="开放器件与原理图导入"
+      subtitle="支持 SIMetrix/SIMPLIS (.sxsch / .sxcmp / .sxsmp / .wxsch)、明文 SPICE 网表 (.cir/.sp) 与 Datasheet PWL 拟合"
       wide
     >
       <div className="row" style={{ marginBottom: 10 }}>
@@ -133,7 +141,7 @@ export function ImportDialog({
               setErr(null);
             }}
           >
-            SPICE / SIMPLIS 明文网表
+            SIMetrix (.sxsch/.sxcmp/.wxsch) / SPICE 网表
           </button>
           <button
             type="button"
@@ -166,14 +174,15 @@ export function ImportDialog({
               <ShieldAlert size={12} /> 加密拦截示例
             </button>
             <label className="btn btn-xs file-btn">
-              <FileUp size={12} /> 读取文件
+              <FileUp size={12} /> 读取文件 (.sxsch/.sxcmp/.wxsch/.cir)
               <input
                 type="file"
-                accept=".cir,.sp,.net,.lib,.txt"
+                accept=".sxsch,.sxcmp,.sxsmp,.wxsch,.cir,.sp,.net,.lib,.txt"
                 hidden
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (!f) return;
+                  setUploadedName(f.name);
                   f.text().then((t) => setSpiceText(t));
                   e.target.value = "";
                 }}

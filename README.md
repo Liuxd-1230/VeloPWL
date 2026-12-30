@@ -27,9 +27,9 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
 - **CAD-Grade Free-Drawing Schematic Editor**:
   - Rotate (`R` 90°), Horizontal/Vertical Mirror (`X`/`Y`), 16px Snap-to-Grid, Marquee Box-Select (`Shift+drag` or Box-Select toggle), Alignment & Equal Distribution (`left`, `top`, `center-x/y`, `dist-x/y`), Batch Move, Copy/Paste (`Ctrl+C`/`Ctrl+V`, `Ctrl+D`), and Batch Delete (`Delete`).
   - **Wireless Net Labels & Global Power Ports (`Element::NetLabel`)**: Place `Flag`, `VCC`, `GND`, `IN`, `OUT` ports to connect distant nodes cleanly without cross-canvas wires.
-  - **Smart Obstacle-Avoiding & Manual Orthogonal Wire Routing (`OrthogonalEdge`)**: Auto-detours around intermediate components, with a draggable midpoint handle (8px grid snap, double-click resets) persisted in `CircuitIR.wireOffsets`.
+  - **Smart Obstacle-Avoiding, Track-Allocated Orthogonal Routing (`autoRouter.ts` + `OrthogonalEdge`)**: Sugiyama barycenter control-stage ordering, dedicated non-overlapping Central & Lower routing corridors (`16px` track spacing), automatic SVG bridge jump arcs at perpendicular different-net crossings, one-click **`智能重排`**, plus manual draggable midpoint handles (`wireOffsets`).
   - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation 100% flat and lossless.
-  - **SPICE & LTspice Reverse Export**: Export any schematic directly to standard SPICE `.cir` netlists or LTspice `.asc` schematics (`export_netlist`).
+  - **Bidirectional SIMetrix/SIMPLIS (`.sxsch` / `.sxcmp` / `.wxsch`) & SPICE/LTspice Export**: Import real SIMetrix/SIMPLIS schematics & `.sxcmp` component modules (supporting both `Netnames` and geometric wire Union-Find reconstruction + automatic parallel-cap ESR regularization), and export to `.sxsch`, `.sxcmp`, `.wxsch`, SPICE `.cir`, or LTspice `.asc` (`export_netlist`).
   - Crisp vertical-GND shunt symbols, T-junction solder dots, 28+ power/port/control/logic symbols, Undo/Redo, SVG vector export, and local project library.
 - **Spec-to-Circuit Power Design Wizard & Engineering Review Reports**:
   - Enter electrical specs (`Vin / Vout / Iout / fsw / Ripple / Phase Margin / Load Step`) → automatically selects topology (`Buck`/`Boost`/`Flyback`), sizes $L/C/\text{ESR}/\text{DCR}$, synthesizes closed-loop Type II/III compensation + Op-Amp RC BOM, and runs full POP + Bode + Stability + Load Step + Monte Carlo sign-off (`synthesize_converter`).
@@ -86,7 +86,7 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
 | `m9` | Unified Type I/II/III Compensator + interactive Bode pole-zero RC designer, saturating inductor, switching/$C_{\text{oss}}$ loss, unified Human/AI tools (`design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`) | PASS |
 | `m10` | Zero-startup POP-seeded Load Step & Line Step transient verifier (`run_step_response`) + 4-tab Analysis Dialog | PASS |
 | `m11` | CAD-grade schematic editor (rotate/mirror, marquee multi-select, copy/paste, NetLabel/Power ports, orthogonal wire waypoint drag, collapsible hierarchical Subcircuit macros + local library, 25 unified MCP/Agent tools) | PASS |
-| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution & obstacle-avoiding orthogonal routing, SPICE `.cir` / LTspice `.asc` reverse exporter, OS env-var API key auto-detection proxy, 28 unified MCP/Agent tools | PASS |
+| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution, Sugiyama + track-allocated corridor orthogonal router with bridge arcs, bidirectional SIMetrix/SIMPLIS (`.sxsch`/`.sxcmp`/`.wxsch`) & SPICE/LTspice export, OS env-var API key auto-detection proxy, 28 unified MCP/Agent tools | PASS |
 
 Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
 
