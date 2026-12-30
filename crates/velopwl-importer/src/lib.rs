@@ -4,6 +4,7 @@ pub mod datasheet;
 pub mod export;
 pub mod si;
 pub mod spice;
+pub mod spice_expr;
 pub mod sxsch;
 
 pub use datasheet::{fit_datasheet, DatasheetSpec};
