@@ -2,7 +2,7 @@
 
 - status: **PASS**
 - generated_by: cargo xtask gate m3a
-- epoch_secs: 1798594237
+- epoch_secs: 1798595244
 
 ## G1 MCP stdio
 - initialize protocolVersion=2024-11-05, capabilities.tools={}, serverInfo.name=velopwl-mcp
@@ -13,7 +13,7 @@
 - run_pop: converged=true, mode=CCM, vout_avg=4.793839 (err 0.00002%)
 - run_ac_bode: converged=true, dc_gain_db=21.723, fc_hz=5697.3
 - run_transient: converged=true, mode=CCM, no waveform by default
-- sweep_params Rload [5,10,20,50]: modes=["CCM", "CCM", "CCM", "DCM"]; vout_avg=["4.793839", "4.809369", "4.817171", "5.786801"]; elapsed_ms=1.6464
+- sweep_params Rload [5,10,20,50]: modes=["CCM", "CCM", "CCM", "DCM"]; vout_avg=["4.793839", "4.809369", "4.817171", "5.786801"]; elapsed_ms=1.7072999999999998
 
 ## G3 CLI smoke
 - validate / pop / ac / sweep: all exit 0, stdout JSON parsed

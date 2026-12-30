@@ -48,6 +48,7 @@ fn node_terms(e: &Element) -> Vec<&str> {
         Element::Vcvs { cp, cn, p, n, .. } | Element::Vccs { cp, cn, p, n, .. } => {
             vec![cp, cn, p, n]
         }
+        Element::Transformer { p1, n1, p2, n2, .. } => vec![p1, n1, p2, n2],
         _ => Vec::new(),
     }
 }
@@ -155,6 +156,16 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
             v
         }
         Element::Vcvs { gain, .. } | Element::Vccs { gain, .. } => vec![gain],
+        Element::Transformer { n_ratio, lm, lk, dcr, .. } => {
+            let mut v = vec![n_ratio, lm];
+            if let Some(x) = lk {
+                v.push(x);
+            }
+            if let Some(x) = dcr {
+                v.push(x);
+            }
+            v
+        }
         Element::Sawtooth { freq, amp, .. } => vec![freq, amp],
         Element::Gain { k, .. } => vec![k],
         Element::Limiter { lo, hi, .. } => vec![lo, hi],
@@ -214,11 +225,24 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
             }
         }
         for s in signal_terms(e) {
-            if !sig_set.contains(s) && !node_idx.contains_key(s) {
+            let is_dev_curr = s
+                .strip_prefix("i(")
+                .and_then(|x| x.strip_suffix(')'))
+                .map(|id| eid.contains(id.trim()))
+                .unwrap_or(false);
+            if !sig_set.contains(s) && !node_idx.contains_key(s) && !is_dev_curr {
                 out.push(Diagnostic::error(
                     "IR-E002",
                     format!("{}: unknown signal '{}'", e.id(), s),
                 ));
+            }
+        }
+        if let Element::Transformer { id, p1, n1, p2, n2, .. } = e {
+            if p1 == n1 {
+                out.push(Diagnostic::error("IR-E002", format!("{id}: primary self loop on '{p1}'")));
+            }
+            if p2 == n2 {
+                out.push(Diagnostic::error("IR-E002", format!("{id}: secondary self loop on '{p2}'")));
             }
         }
         if let Some((a, b)) = pair_of(e) {
@@ -246,6 +270,15 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
     if let Some(&gidx) = node_idx.get(ir.ground.as_str()) {
         let mut d = Dsu::new(ir.nodes.len());
         for e in &ir.elements {
+            if let Element::Transformer { p1, n1, p2, n2, .. } = e {
+                if let (Some(&a), Some(&b)) = (node_idx.get(p1.as_str()), node_idx.get(n1.as_str())) {
+                    d.union(a, b);
+                }
+                if let (Some(&a), Some(&b)) = (node_idx.get(p2.as_str()), node_idx.get(n2.as_str())) {
+                    d.union(a, b);
+                }
+                continue;
+            }
             if !is_dc_conductive(e) {
                 continue;
             }
@@ -400,6 +433,32 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                 if let Ok(v) = l.eval(&ir.parameters) {
                     if v <= 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: l must be > 0")));
+                    }
+                }
+                if let Some(ex) = dcr {
+                    if let Ok(v) = ex.eval(&ir.parameters) {
+                        if v < 0.0 {
+                            out.push(Diagnostic::error("IR-E009", format!("{id}: dcr must be >= 0")));
+                        }
+                    }
+                }
+            }
+            Element::Transformer { id, n_ratio, lm, lk, dcr, .. } => {
+                if let Ok(v) = n_ratio.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: n_ratio must be > 0")));
+                    }
+                }
+                if let Ok(v) = lm.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: lm must be > 0")));
+                    }
+                }
+                if let Some(ex) = lk {
+                    if let Ok(v) = ex.eval(&ir.parameters) {
+                        if v < 0.0 {
+                            out.push(Diagnostic::error("IR-E009", format!("{id}: lk must be >= 0")));
+                        }
                     }
                 }
                 if let Some(ex) = dcr {

@@ -32,6 +32,7 @@ export const DEVICE_REGISTRY: DeviceSchemaEntry[] = [
   { kind: "isource", label: "电流源 I", prefix: "I", group: "power", description: "DC / Pulse / PWL / Sin 电流源" },
   { kind: "vcvs", label: "压控源 E", prefix: "E", group: "power", description: "4 端口压控电压源 (cp+/cn- → p+/n-)" },
   { kind: "vccs", label: "跨导源 G", prefix: "G", group: "power", description: "4 端口压控电流源 (cp+/cn- → p+/n-)" },
+  { kind: "transformer", label: "变压器 TX", prefix: "TX", group: "power", description: "4 端口耦合隔离变压器 (p1/n1 : p2/n2, 含 Lm/N/DCR/Lk)" },
   { kind: "sawtooth", label: "锯齿波", prefix: "RAMP", group: "control", description: "PWM 周期载波源" },
   { kind: "summer", label: "加减器 Σ", prefix: "SUM", group: "control", description: "多输入加权加减器 (支持正负比例)" },
   { kind: "gain", label: "比例 K", prefix: "GAIN", group: "control", description: "正负比例增益模块" },
@@ -110,6 +111,13 @@ export function getDevicePorts(el: CircuitElement, ground = "gnd"): PortDef[] {
         { id: "cn", label: "cn−", side: "left", role: "elec", polarity: "-" },
         { id: "p", label: "p+", side: "right", role: "elec", polarity: "+" },
         { id: "n", label: "n−", side: "right", role: "elec", polarity: "-" },
+      ];
+    case "transformer":
+      return [
+        { id: "p1", label: "•1", side: "left", role: "elec", polarity: "+" },
+        { id: "n1", label: "1−", side: "left", role: "elec", polarity: "-" },
+        { id: "p2", label: "•2", side: "right", role: "elec", polarity: "+" },
+        { id: "n2", label: "2−", side: "right", role: "elec", polarity: "-" },
       ];
     case "comparator":
       return [
@@ -210,7 +218,7 @@ export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
   const usedNodes = new Set<string>([gnd]);
   const usedSignals = new Set<string>();
   for (const e of circuit.elements) {
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2"]) {
       if (typeof e[k] === "string" && e[k]) usedNodes.add(e[k]);
     }
     for (const k of ["out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
@@ -225,7 +233,9 @@ export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
   }
   const nodes = Array.from(usedNodes);
   const nodeSet = new Set(nodes);
-  const signals = Array.from(usedSignals).filter((s) => !nodeSet.has(s));
+  const signals = Array.from(usedSignals).filter(
+    (s) => !nodeSet.has(s) && !(s.startsWith("i(") && s.endsWith(")"))
+  );
   return { ...circuit, nodes, signals };
 }
 
@@ -394,6 +404,14 @@ export function createElementInCircuit(
       el = { id, kind: "vccs", cp, cn: gnd, p: pFree, n: nFree, gain: 0.1 };
       break;
     }
+    case "transformer": {
+      const p2 = nextUniqueNet({ ...circuit, nodes: [...nodes, pFree, nFree] }, `${id.toLowerCase()}_s`);
+      nodes.add(pFree);
+      nodes.add(nFree);
+      nodes.add(p2);
+      el = { id, kind: "transformer", p1: pFree, n1: nFree, p2: gnd, n2: p2, n_ratio: 0.25, lm: 250e-6, dcr: 0.04, ic: 0.0 };
+      break;
+    }
     case "sawtooth": {
       const out = nextUniqueNet(circuit, `${id.toLowerCase()}_out`);
       signals.add(out);
@@ -517,7 +535,7 @@ export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: st
   if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
   const elements = circuit.elements.map((el) => {
     const next = { ...el };
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "in", "inp", "inn", "set", "reset"]) {
       if (next[k] === oldNet) next[k] = newNet;
     }
     if (Array.isArray(next.ins)) {
@@ -688,7 +706,7 @@ export function disconnectEdgeInCircuit(
     });
   }
 
-  for (const field of ["p", "n", "anode", "cathode", "in", "inp", "inn", "cp", "cn", "set", "reset"]) {
+  for (const field of ["p", "n", "anode", "cathode", "in", "inp", "inn", "cp", "cn", "p1", "n1", "p2", "n2", "set", "reset"]) {
     if (dst[field] === netName) {
       return updateElementPin(circuit, targetId, field, fresh);
     }
@@ -706,6 +724,11 @@ export function getEditablePinFields(el: CircuitElement): Array<{ field: string;
     out.push({ field: "cn", label: "控制负 (cn−)", value: String(el.cn ?? "") });
     out.push({ field: "p", label: "输出正 (p+)", value: String(el.p ?? "") });
     out.push({ field: "n", label: "输出负 (n−)", value: String(el.n ?? "") });
+  } else if (el.kind === "transformer") {
+    out.push({ field: "p1", label: "原边同名端 (•p1)", value: String(el.p1 ?? "") });
+    out.push({ field: "n1", label: "原边异名端 (n1)", value: String(el.n1 ?? "") });
+    out.push({ field: "p2", label: "副边同名端 (•p2)", value: String(el.p2 ?? "") });
+    out.push({ field: "n2", label: "副边异名端 (n2)", value: String(el.n2 ?? "") });
   } else if ("p" in el && "n" in el) {
     out.push({ field: "p", label: "正端 (p+)", value: String(el.p ?? "") });
     out.push({ field: "n", label: "负端 (n−)", value: String(el.n ?? "") });

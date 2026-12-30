@@ -365,6 +365,35 @@ pub fn solve_linear(net: &Netlist, st: &State, h: f64, method: IntegrationMethod
                 };
                 stamp_conductance(&mut m, net.node_vars[*a], net.node_vars[*b], g);
             }
+            Device::IdealTransformer {
+                p1,
+                n1,
+                p2,
+                n2,
+                n_ratio,
+                branch,
+                ..
+            } => {
+                // Ideal 1 : n_ratio transformer:
+                // KCL: I1 = -n*I2 into p1 (out of n1), I2 into p2 (out of n2)
+                // KVL: (Vp2 - Vn2) - n*(Vp1 - Vn1) = 0
+                if let Some(i) = net.node_vars[*p1] {
+                    m.add(i, *branch, -*n_ratio);
+                    m.add(*branch, i, -*n_ratio);
+                }
+                if let Some(i) = net.node_vars[*n1] {
+                    m.add(i, *branch, *n_ratio);
+                    m.add(*branch, i, *n_ratio);
+                }
+                if let Some(i) = net.node_vars[*p2] {
+                    m.add(i, *branch, 1.0);
+                    m.add(*branch, i, 1.0);
+                }
+                if let Some(i) = net.node_vars[*n2] {
+                    m.add(i, *branch, -1.0);
+                    m.add(*branch, i, -1.0);
+                }
+            }
         }
     }
     m.solve()

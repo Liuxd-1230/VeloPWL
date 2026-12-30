@@ -62,7 +62,18 @@ const CONTROL_KINDS = new Set([
 
 export function isControlElement(el: CircuitElement): boolean {
   if (CONTROL_KINDS.has(el.kind)) return true;
-  if (el.kind === "vsource" && el.id.toUpperCase().includes("REF")) return true;
+  if (
+    el.kind === "vsource" &&
+    (el.id.toUpperCase().includes("REF") || el.id.toUpperCase().includes("CLK"))
+  ) {
+    return true;
+  }
+  if (
+    el.kind === "resistor" &&
+    (el.id.toUpperCase().includes("REF") || el.id.toUpperCase().includes("CLK"))
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -108,6 +119,12 @@ export function getElementPins(el: CircuitElement, ground: string): {
       pushNode(el.n);
       pushNode(el.cp);
       pushNode(el.cn);
+      break;
+    case "transformer":
+      pushNode(el.p1);
+      pushNode(el.n1);
+      pushNode(el.p2);
+      pushNode(el.n2);
       break;
     case "comparator":
       if (el.inp) signalInputs.push(el.inp);
@@ -222,6 +239,15 @@ export function describeElement(
     case "vcvs":
     case "vccs":
       return { primary: `G=${formatSI(r(el.gain), "")}`, secondary: `${el.cp}/${el.cn}→${el.p}/${el.n}` };
+    case "transformer": {
+      const nr = r(el.n_ratio);
+      const lm = r(el.lm);
+      const dcr = r(el.dcr);
+      return {
+        primary: `1:${nr ?? "?"} · ${formatSI(lm, "H")}`,
+        secondary: dcr !== null && dcr > 0 ? `DCR ${formatSI(dcr, "Ω", 2)}` : `${el.p1}/${el.n1} : ${el.p2}/${el.n2}`,
+      };
+    }
     case "diode":
       return { primary: `Vf ${formatSI(r(el.vf), "V")}`, secondary: `Ron ${formatSI(r(el.ron), "Ω")}` };
     case "pwl_switch": {
@@ -351,7 +377,9 @@ export function buildCircuitGraph(
       else if (touchesVout || el.kind === "capacitor" || el.kind === "resistor" || el.kind === "isource") outShunts.push(el);
       else midShunts.push(el);
     } else {
-      if (isBoostLike) {
+      if (el.kind === "transformer") {
+        seriesStage1.push(el);
+      } else if (isBoostLike) {
         if (el.kind === "inductor") seriesStage1.push(el);
         else if (el.kind === "diode") seriesStage2.push(el);
         else otherPower.push(el);
@@ -369,22 +397,30 @@ export function buildCircuitGraph(
   outShunts.sort((a, b) => outOrder(a) - outOrder(b));
 
   // Position power stage elements with mathematically aligned rail Y & shunt X
+  const hasTransformer = powerEls.some((e) => e.kind === "transformer");
   inputShunts.forEach((el, i) => {
     const cx = 84 + i * 110;
     positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
   });
   seriesStage1.forEach((el, i) => {
-    positions.set(el.id, { x: 170, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
-  });
-  midShunts.forEach((el, i) => {
-    const cx = 335 + i * 110;
-    positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
-  });
-  seriesStage2.forEach((el, i) => {
-    const xPos = midShunts.length > 0 ? 415 : 325;
+    const xPos = hasTransformer ? 235 : 170;
     positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
   });
-  const outStartX = midShunts.length > 0 ? 585 : seriesStage2.length > 0 ? 495 : 350;
+  midShunts.forEach((el, i) => {
+    if (hasTransformer) {
+      // Flyback primary low-side switch sits cleanly under primary side of TX1 (no crossing with secondary sec rail!)
+      const cx = 175 + i * 100;
+      positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y + 30 });
+    } else {
+      const cx = 335 + i * 110;
+      positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+    }
+  });
+  seriesStage2.forEach((el, i) => {
+    const xPos = hasTransformer ? 395 : midShunts.length > 0 ? 415 : 325;
+    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
+  });
+  const outStartX = hasTransformer ? 560 : midShunts.length > 0 ? 585 : seriesStage2.length > 0 ? 495 : 350;
   outShunts.forEach((el, i) => {
     const cx = outStartX + i * 145;
     positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
@@ -551,10 +587,17 @@ export function buildCircuitGraph(
               ["p", el.p],
               ["n", el.n],
             ]
-          : [
-              ["p", el.p],
-              ["n", el.n],
-            ];
+          : el.kind === "transformer"
+            ? [
+                ["p1", el.p1],
+                ["n1", el.n1],
+                ["p2", el.p2],
+                ["n2", el.n2],
+              ]
+            : [
+                ["p", el.p],
+                ["n", el.n],
+              ];
     for (const [pin, netName] of pairs) {
       if (!netName || netName === gnd) continue;
       if (!netMembers.has(netName)) netMembers.set(netName, []);
@@ -624,7 +667,70 @@ export function buildCircuitGraph(
     }
 
     // Rail + Vertical-Shunt Bus Topology with exact T-Junction dots!
-    // Every vertical shunt element gets a junction dot directly above its top pin on the rail Y!
+    // When a 2-member net connects a Transformer primary lower pin (n1) directly to a low-side switch below it,
+    // connect straight without forcing a top-rail junction dot onto the secondary bus!
+    const isTxPrimaryDrop =
+      sorted.length === 2 &&
+      sorted.some((m) => m.el.kind === "transformer" && m.pin === "n1") &&
+      sorted.some((m) => m.isVert);
+    if (isTxPrimaryDrop) {
+      const txM = sorted.find((m) => m.el.kind === "transformer")!;
+      const swM = sorted.find((m) => m.isVert)!;
+      const swPos = posOf(swM.el.id);
+      const txPos = posOf(txM.el.id);
+      const cornerX = swPos.x + VERT_CENTER_X;
+      const cornerY = txPos.y + HORIZ_CENTER_OFFSET + 8; // exact y of TX1's lower-left pin (n1)
+      const jId = `__junc_${netName}_tx`;
+      const stBase = makeNetEdgeStyle(netName, false);
+      nodes.push({
+        id: jId,
+        type: "junction",
+        position: { x: cornerX - 5, y: cornerY - 5 },
+        draggable: false,
+        selectable: false,
+        data: { netName, isBode: stBase.isBodeNode, isProbed: stBase.isNetProbed },
+      });
+      const eid1 = `net-${netName}-${jId}-${txM.el.id}`;
+      const isSel1 = selectedEdgeId === eid1;
+      const st1 = makeNetEdgeStyle(netName, isSel1);
+      addEdge({
+        id: eid1,
+        source: jId,
+        sourceHandle: "right",
+        target: txM.el.id,
+        targetHandle: `pin:${txM.pin}`,
+        type: "straight",
+        selected: isSel1,
+        className: isSel1 ? "edge-selected" : undefined,
+        label: netName,
+        data: { edgeKind: "net", netName },
+        interactionWidth: 22,
+        labelStyle: { fontSize: 10, fontWeight: 700, fill: st1.stroke },
+        labelBgStyle: { fill: "var(--bg)", fillOpacity: 0.94 },
+        labelBgPadding: [4, 2],
+        labelBgBorderRadius: 4,
+        style: { stroke: st1.stroke, strokeWidth: st1.strokeWidth },
+      });
+      const eid2 = `net-${netName}-${jId}-${swM.el.id}`;
+      const isSel2 = selectedEdgeId === eid2;
+      const st2 = makeNetEdgeStyle(netName, isSel2);
+      addEdge({
+        id: eid2,
+        source: jId,
+        sourceHandle: "bottom",
+        target: swM.el.id,
+        targetHandle: `pin:${swM.pin}`,
+        type: "straight",
+        selected: isSel2,
+        className: isSel2 ? "edge-selected" : undefined,
+        data: { edgeKind: "net", netName },
+        interactionWidth: 22,
+        style: { stroke: st2.stroke, strokeWidth: st2.strokeWidth },
+      });
+      netTapNode.set(netName, { id: jId, handle: "bottom" });
+      continue;
+    }
+
     const railY = sorted.every((m) => isControlElement(m.el)) ? CTRL_Y : RAIL_Y;
     const isNetProbed = probedExprs.has(`v(${netName})`);
     const isBodeNode = showAcMarkers && acVisual?.outputNode === netName;
@@ -745,12 +851,20 @@ export function buildCircuitGraph(
   for (const el of circuit.elements) {
     const pins = getElementPins(el, gnd);
     pins.signalInputs.forEach((sig, sIdx) => {
+      const currMatch = sig.match(/^i\((.+)\)$/);
+      const isCurrSense = !!currMatch;
       const isElecFeedback = netMembers.has(sig);
-      const src = isElecFeedback ? netTapNode.get(sig) : producerOf.get(sig);
+      const src = isCurrSense
+        ? { id: currMatch![1].trim(), handle: "pin:n" }
+        : isElecFeedback
+          ? netTapNode.get(sig)
+          : producerOf.get(sig);
       if (!src || src.id === el.id) return;
 
       const isGateDrive = el.kind === "pwl_switch";
-      const isSigProbed = probedExprs.has(isElecFeedback ? `v(${sig})` : `s(${sig})`);
+      const isSigProbed = isCurrSense
+        ? probedExprs.has(sig)
+        : probedExprs.has(isElecFeedback ? `v(${sig})` : `s(${sig})`);
       const eid = `sig-${sig}-${src.id}-${el.id}-${sIdx}`;
       const isSelected = selectedEdgeId === eid;
 
@@ -763,11 +877,13 @@ export function buildCircuitGraph(
 
       const color = isSelected
         ? "var(--accent)"
-        : isSigProbed
+        : isCurrSense
           ? "var(--ch4)"
-          : isGateDrive
-            ? "var(--ch1)"
-            : "var(--ch2)";
+          : isSigProbed
+            ? "var(--ch4)"
+            : isGateDrive
+              ? "var(--ch1)"
+              : "var(--ch2)";
 
       addEdge({
         id: eid,

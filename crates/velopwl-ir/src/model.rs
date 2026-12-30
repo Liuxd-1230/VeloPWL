@@ -163,6 +163,21 @@ pub enum Element {
         n: String,
         gain: NumExpr,
     },
+    Transformer {
+        id: String,
+        p1: String,
+        n1: String,
+        p2: String,
+        n2: String,
+        n_ratio: NumExpr,
+        lm: NumExpr,
+        #[serde(default)]
+        ic: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lk: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dcr: Option<NumExpr>,
+    },
     Comparator {
         id: String,
         out: String,
@@ -381,6 +396,7 @@ impl Element {
             | Element::PwlSwitch { id, .. }
             | Element::Vcvs { id, .. }
             | Element::Vccs { id, .. }
+            | Element::Transformer { id, .. }
             | Element::Comparator { id, .. }
             | Element::Sawtooth { id, .. }
             | Element::Gain { id, .. }

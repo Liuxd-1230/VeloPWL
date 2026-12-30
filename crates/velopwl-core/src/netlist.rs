@@ -280,6 +280,7 @@ pub enum SwitchControlSpec {
 pub enum SignalRef {
     Signal(usize),
     Node(usize),
+    BranchCurrent(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +444,15 @@ pub enum Device {
         b: usize,
         gain: f64,
     },
+    IdealTransformer {
+        id: String,
+        p1: usize,
+        n1: usize,
+        p2: usize,
+        n2: usize,
+        n_ratio: f64,
+        branch: usize,
+    },
 }
 
 impl Device {
@@ -456,7 +466,8 @@ impl Device {
             | Device::Diode { id, .. }
             | Device::PwlSwitch { id, .. }
             | Device::Vcvs { id, .. }
-            | Device::Vccs { id, .. } => id,
+            | Device::Vccs { id, .. }
+            | Device::IdealTransformer { id, .. } => id,
         }
     }
 }
@@ -546,6 +557,8 @@ impl Netlist {
         let mut cap_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> =
             HashMap::new();
         let mut ind_parasitics: HashMap<String, (Option<usize>, f64)> = HashMap::new();
+        let mut tx_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> =
+            HashMap::new();
 
         for e in &ir.elements {
             match e {
@@ -587,6 +600,33 @@ impl Netlist {
                         ind_parasitics.insert(id.clone(), (Some(idx), dcr_v));
                     }
                 }
+                Element::Transformer { id, lk, dcr, .. } => {
+                    let lk_v = match lk {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    let dcr_v = match dcr {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    let dcr_node = if dcr_v > 0.0 {
+                        let idx = node_names.len();
+                        node_names.push(format!("__int_{id}_dcr"));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    let lk_node = if lk_v > 0.0 {
+                        let idx = node_names.len();
+                        node_names.push(format!("__int_{id}_lk"));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    if dcr_v > 0.0 || lk_v > 0.0 {
+                        tx_parasitics.insert(id.clone(), (dcr_node, lk_node, dcr_v, lk_v));
+                    }
+                }
                 _ => {}
             }
         }
@@ -614,25 +654,11 @@ impl Netlist {
             .enumerate()
             .map(|(i, s)| (s.as_str(), i))
             .collect();
-        let sref = |s: &str| -> Result<SignalRef, String> {
-            if let Some(i) = signal_index.get(s) {
-                Ok(SignalRef::Signal(*i))
-            } else if let Some(i) = index.get(s) {
-                Ok(SignalRef::Node(*i))
-            } else {
-                Err(format!("unknown signal/node reference: {s}"))
-            }
-        };
-        let sout = |s: &str| -> Result<usize, String> {
-            signal_index
-                .get(s)
-                .copied()
-                .ok_or_else(|| format!("unknown output signal: {s}"))
-        };
         let mut controls: Vec<ControlBlock> = Vec::new();
-
         let mut devices: Vec<Device> = Vec::new();
         let mut next_branch = n_v;
+
+        // Pass 2a: Compile all electrical devices first so branch indices are known for current-sense i(dev)
         for e in &ir.elements {
             match e {
                 Element::Resistor { id, p, n, r } => {
@@ -821,6 +847,112 @@ impl Netlist {
                         gain: eval(gain, &ir.parameters)?,
                     });
                 }
+                Element::Transformer {
+                    id,
+                    p1,
+                    n1,
+                    p2,
+                    n2,
+                    n_ratio,
+                    lm,
+                    ic,
+                    ..
+                } => {
+                    let mut core_p1 = ni(p1)?;
+                    let na1 = ni(n1)?;
+                    let np2 = ni(p2)?;
+                    let nn2 = ni(n2)?;
+                    if let Some(&(dcr_node, lk_node, dcr_v, lk_v)) = tx_parasitics.get(id) {
+                        if let Some(mid_dcr) = dcr_node {
+                            devices.push(Device::Resistor {
+                                id: format!("{id}__dcr"),
+                                a: core_p1,
+                                b: mid_dcr,
+                                g: 1.0 / dcr_v,
+                            });
+                            core_p1 = mid_dcr;
+                        }
+                        if let Some(mid_lk) = lk_node {
+                            let b_lk = next_branch;
+                            next_branch += 1;
+                            devices.push(Device::Inductor {
+                                id: format!("{id}__lk"),
+                                a: core_p1,
+                                b: mid_lk,
+                                l: lk_v,
+                                ic: 0.0,
+                                branch: b_lk,
+                            });
+                            core_p1 = mid_lk;
+                        }
+                    }
+                    // Magnetizing inductance Lm across core primary (also serves as i(TX) state!)
+                    let b_lm = next_branch;
+                    next_branch += 1;
+                    devices.push(Device::Inductor {
+                        id: id.clone(),
+                        a: core_p1,
+                        b: na1,
+                        l: eval(lm, &ir.parameters)?,
+                        ic: *ic,
+                        branch: b_lm,
+                    });
+                    // Ideal turns-ratio transformer coupling 1 : n_ratio
+                    let b_tx = next_branch;
+                    next_branch += 1;
+                    devices.push(Device::IdealTransformer {
+                        id: format!("{id}__ideal"),
+                        p1: core_p1,
+                        n1: na1,
+                        p2: np2,
+                        n2: nn2,
+                        n_ratio: eval(n_ratio, &ir.parameters)?,
+                        branch: b_tx,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Build branch lookup for current-sense references i(L1), i(TX1), i(V1)
+        let mut branch_by_id: HashMap<&str, usize> = HashMap::new();
+        for d in &devices {
+            match d {
+                Device::Inductor { id, branch, .. }
+                | Device::Vsource { id, branch, .. }
+                | Device::Vcvs { id, branch, .. }
+                | Device::IdealTransformer { id, branch, .. } => {
+                    branch_by_id.insert(id.as_str(), *branch);
+                }
+                _ => {}
+            }
+        }
+        let sref = |s: &str| -> Result<SignalRef, String> {
+            if let Some(inner) = s.strip_prefix("i(").and_then(|x| x.strip_suffix(')')) {
+                if let Some(&b) = branch_by_id.get(inner.trim()) {
+                    return Ok(SignalRef::BranchCurrent(b));
+                }
+                return Err(format!("unknown branch current reference: {s}"));
+            }
+            if let Some(i) = signal_index.get(s) {
+                Ok(SignalRef::Signal(*i))
+            } else if let Some(i) = index.get(s) {
+                Ok(SignalRef::Node(*i))
+            } else {
+                Err(format!("unknown signal/node reference: {s}"))
+            }
+        };
+
+        let sout = |s: &str| -> Result<usize, String> {
+            signal_index
+                .get(s)
+                .copied()
+                .ok_or_else(|| format!("unknown output signal: {s}"))
+        };
+
+        // Pass 2b: Compile all control & digital logic blocks
+        for e in &ir.elements {
+            match e {
                 Element::Sawtooth {
                     id,
                     out,
@@ -1067,6 +1199,7 @@ impl Netlist {
                         init_high: *init_high,
                     });
                 }
+                _ => {}
             }
         }
 
@@ -1184,6 +1317,7 @@ impl Netlist {
         match r {
             SignalRef::Signal(i) => y.get(i).copied().unwrap_or(f64::NAN),
             SignalRef::Node(n) => self.node_voltage(x, n),
+            SignalRef::BranchCurrent(b) => x.get(b).copied().unwrap_or(0.0),
         }
     }
 
@@ -1361,6 +1495,7 @@ impl Netlist {
             Device::Vccs { cp, cn, gain, .. } => {
                 (self.node_voltage(x, *cp) - self.node_voltage(x, *cn)) * gain
             }
+            Device::IdealTransformer { branch, .. } => x[*branch],
         }
     }
 

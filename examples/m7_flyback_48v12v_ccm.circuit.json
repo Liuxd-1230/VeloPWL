@@ -1,0 +1,89 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "m7-flyback-48v12v-ccm",
+    "description": "48V -> 12V isolated Flyback converter in CCM using native coupled Transformer (Lm, N=0.25, DCR) with RHPZ",
+    "tags": ["m7", "flyback", "isolated", "transformer", "ccm", "rhpz"]
+  },
+  "parameters": {
+    "Vin": 48.0,
+    "D": 0.5,
+    "fsw": 100000.0,
+    "N": 0.25,
+    "Lm": 250e-6,
+    "Rdcr": 0.04,
+    "C": 220e-6,
+    "Resr": 0.04,
+    "Rload": 6.0
+  },
+  "nodes": ["gnd", "vin", "sw", "sec", "vout"],
+  "ground": "gnd",
+  "signals": [],
+  "elements": [
+    {
+      "id": "V1",
+      "kind": "vsource",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": { "type": "dc", "value": "$Vin" }
+    },
+    {
+      "id": "TX1",
+      "kind": "transformer",
+      "p1": "vin",
+      "n1": "sw",
+      "p2": "gnd",
+      "n2": "sec",
+      "n_ratio": "$N",
+      "lm": "$Lm",
+      "dcr": "$Rdcr",
+      "ic": 0.0
+    },
+    {
+      "id": "S1",
+      "kind": "pwl_switch",
+      "p": "sw",
+      "n": "gnd",
+      "on": { "r": 0.05 },
+      "off": { "r": 1e7 },
+      "control": { "type": "clock", "freq": "$fsw", "duty": "$D", "phaseDeg": 0.0 }
+    },
+    {
+      "id": "D1",
+      "kind": "diode",
+      "anode": "sec",
+      "cathode": "vout",
+      "vf": 0.4,
+      "ron": 0.02,
+      "roff": 1e8
+    },
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "ic": 0.0,
+      "esr": "$Resr"
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tEnd": 0.02,
+      "hInit": 1e-9,
+      "hMin": 1e-12,
+      "hMax": 1e-7,
+      "metricsWindowCycles": 4,
+      "probes": ["v(vout)", "i(TX1)", "v(sw)", "v(sec)"]
+    }
+  ]
+}

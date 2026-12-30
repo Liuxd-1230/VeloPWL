@@ -335,6 +335,37 @@ export function InspectorPanel({
       }
     } else if ((el.kind === "vcvs" || el.kind === "vccs") && typeof el.gain === "number") {
       out.push({ key: "gain", label: "Gain", unit: "", value: el.gain, setter: (v) => ({ ...el, gain: v }) });
+    } else if (el.kind === "transformer") {
+      if (typeof el.n_ratio === "number")
+        out.push({ key: "n_ratio", label: "匝比 Ns/Np", unit: "", value: el.n_ratio, setter: (v) => ({ ...el, n_ratio: v }) });
+      if (typeof el.lm === "number")
+        out.push({ key: "lm", label: "励磁电感 Lm", unit: "H", value: el.lm, setter: (v) => ({ ...el, lm: v }) });
+      if (typeof el.dcr !== "string")
+        out.push({
+          key: "dcr",
+          label: "绕组 DCR",
+          unit: "Ω",
+          value: typeof el.dcr === "number" ? el.dcr : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.dcr = v;
+            else delete next.dcr;
+            return next;
+          },
+        });
+      if (typeof el.lk !== "string")
+        out.push({
+          key: "lk",
+          label: "漏感 Lk",
+          unit: "H",
+          value: typeof el.lk === "number" ? el.lk : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.lk = v;
+            else delete next.lk;
+            return next;
+          },
+        });
     } else if ((el.kind === "gain" || el.kind === "integrator") && typeof el.k === "number") {
       out.push({ key: "k", label: "比例 K (可正负)", unit: "", value: el.k, setter: (v) => ({ ...el, k: v }) });
     } else if (el.kind === "limiter") {

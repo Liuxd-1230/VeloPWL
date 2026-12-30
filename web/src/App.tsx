@@ -608,6 +608,20 @@ export default function App() {
     setShowNewModal(false);
   };
 
+  const handleSaveSchematic = () => {
+    if (!circuit) return;
+    const base = (circuit.meta?.name || exId || "schematic").replace(/[^a-zA-Z0-9_-]+/g, "_");
+    const blob = new Blob([JSON.stringify(circuit, null, 2) + "\n"], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${base}.circuit.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const activateCircuit = (id: string, cir: CircuitIR) => {
     const trDef = defaultTracesFor(cir);
     const tcDef = defaultTransientCfgFor(cir);
@@ -993,6 +1007,15 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setShowMoreMenu(false);
+                    handleSaveSchematic();
+                  }}
+                >
+                  <Download size={13} /> 保存原理图 (.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
                     setShowImport(true);
                   }}
                 >
@@ -1117,6 +1140,7 @@ export default function App() {
           busyTransient={busyTransient}
           showMetricsSidebar={viewSettings.showMetricsSidebar}
           popCycles={viewSettings.popCycles}
+          circuitName={circuit?.meta?.name || exId}
           transientCfg={transientCfg}
           acOpts={acOpts}
           vsourceIds={vsourceIds}

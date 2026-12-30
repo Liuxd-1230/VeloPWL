@@ -471,6 +471,73 @@
         },
         {
           "properties": {
+            "dcr": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ic": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "transformer"
+              ],
+              "type": "string"
+            },
+            "lk": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lm": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "n1": {
+              "type": "string"
+            },
+            "n2": {
+              "type": "string"
+            },
+            "n_ratio": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "p1": {
+              "type": "string"
+            },
+            "p2": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "lm",
+            "n1",
+            "n2",
+            "n_ratio",
+            "p1",
+            "p2"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "hyst": {
               "default": 0.0,
               "format": "double",

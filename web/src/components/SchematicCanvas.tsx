@@ -93,6 +93,21 @@ export function SchematicCanvas({
     setSelectedEdge(null);
   }, [circuitNameSig]);
 
+  useEffect(() => {
+    if (!selectedEdge) return;
+    const onKey = (ev: KeyboardEvent) => {
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (ev.key === "Delete" || ev.key === "Backspace") {
+        ev.preventDefault();
+        onDisconnectEdge(selectedEdge.targetId, selectedEdge.netName);
+        setSelectedEdge(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedEdge, onDisconnectEdge]);
+
   // Place newly added element into clear free canvas space so it never overlaps existing components
   useEffect(() => {
     if (!lastAddedId) return;
@@ -314,6 +329,17 @@ export function SchematicCanvas({
               ? "电压探针：点击连线或器件添加节点电压 v(net)"
               : "电流探针：点击功率器件添加支路电流 i(dev)"}
         </div>
+      )}
+
+      {Object.keys(customPos).length > 0 && !viewSettings.showLegend && (
+        <button
+          type="button"
+          className="btn btn-xs canvas-relayout-btn"
+          onClick={() => setCustomPos({})}
+          title="恢复标准垂直对齐原理图布局"
+        >
+          <RotateCcw size={11} /> 整理布局
+        </button>
       )}
 
       {viewSettings.showLegend && (

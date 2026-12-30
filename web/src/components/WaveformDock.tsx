@@ -5,10 +5,12 @@ import {
   ChevronDown,
   ChevronUp,
   Columns2,
+  Download,
   Layers,
   Plus,
   RefreshCw,
   Rows2,
+  Ruler,
   ShieldCheck,
   Waves,
   X,
@@ -43,6 +45,7 @@ interface WaveformDockProps {
   busyTransient: boolean;
   showMetricsSidebar: boolean;
   popCycles: number;
+  circuitName?: string;
   transientCfg: TransientConfig;
   acOpts: {
     mode: AcMode;
@@ -166,6 +169,7 @@ export function WaveformDock({
   busyTransient,
   showMetricsSidebar,
   popCycles,
+  circuitName,
   transientCfg,
   acOpts,
   vsourceIds,
@@ -189,8 +193,29 @@ export function WaveformDock({
   onRunAc,
 }: WaveformDockProps) {
   const [scopeIdx, setScopeIdx] = useState<number | null>(null);
+  const [lastScopeIdx, setLastScopeIdx] = useState<number | null>(null);
   const [bodeIdx, setBodeIdx] = useState<number | null>(null);
+  const [showRuler, setShowRuler] = useState(false);
+  const [cursorA, setCursorA] = useState<number | null>(null);
+  const [cursorB, setCursorB] = useState<number | null>(null);
+  const [nextCursorSlot, setNextCursorSlot] = useState<"A" | "B">("A");
   const [showCalc, setShowCalc] = useState(false);
+
+  const handleScopeCursor = (idx: number | null) => {
+    setScopeIdx(idx);
+    if (idx !== null) setLastScopeIdx(idx);
+  };
+
+  const handlePlotClickForRuler = () => {
+    if (!showRuler || lastScopeIdx === null) return;
+    if (nextCursorSlot === "A") {
+      setCursorA(lastScopeIdx);
+      setNextCursorSlot("B");
+    } else {
+      setCursorB(lastScopeIdx);
+      setNextCursorSlot("A");
+    }
+  };
   const [mathExpr, setMathExpr] = useState("v(sw) * i(S1)");
   const [mathLabel, setMathLabel] = useState("");
   const [mathErr, setMathErr] = useState<string | null>(null);
@@ -442,6 +467,36 @@ export function WaveformDock({
     setMathLabel("");
   }
 
+  function exportCsv() {
+    const base = (circuitName || "velopwl").replace(/[^a-zA-Z0-9_-]+/g, "_");
+    let csv = "";
+    let filename = `${base}.csv`;
+    if (tab === "bode" && ac?.points?.length) {
+      filename = `${base}_bode.csv`;
+      csv = "freq_hz,mag_db,phase_deg,re,im\n" +
+        ac.points.map((p) => `${p.freqHz},${p.magDb},${p.phaseDeg},${p.re},${p.im}`).join("\n");
+    } else if (activeWave?.t?.length) {
+      filename = `${base}_${scopeSource}.csv`;
+      const activeList = resolvedTraces.filter(
+        (r) => r.trace.enabled && r.values && r.values.length === activeWave.t.length
+      );
+      const header = ["t_s", ...activeList.map((r) => `"${r.trace.label}"`)].join(",");
+      const rows = activeWave.t.map((t, i) =>
+        [t, ...activeList.map((r) => r.values![i])].join(",")
+      );
+      csv = `${header}\n${rows.join("\n")}`;
+    } else {
+      return;
+    }
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <section className="dock" style={{ height: open ? height : 38 }}>
       <div
@@ -562,7 +617,24 @@ export function WaveformDock({
                 onClick={() => setShowCalc((v) => !v)}
                 title="打开波形计算器，输入数学表达式生成新曲线"
               >
-                <Calculator size={12} /> ƒx 计算器
+                <Calculator size={12} /> ƒx
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs ${showRuler ? "primary" : ""}`}
+                onClick={() => setShowRuler((v) => !v)}
+                title="打开 A/B 双游标测量（Δt / 频率 / ΔY）"
+              >
+                <Ruler size={12} /> 标尺
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={exportCsv}
+                disabled={!activeWave?.t?.length}
+                title="导出当前波形数据为 CSV 文件"
+              >
+                <Download size={12} /> CSV
               </button>
             </div>
           </>
@@ -681,6 +753,15 @@ export function WaveformDock({
               title="切换幅频/相频并排或上下分图"
             >
               {bodeLayout === "side" ? <Rows2 size={12} /> : <Columns2 size={12} />}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={exportCsv}
+              disabled={!ac?.points?.length}
+              title="导出波特图扫频数据为 CSV"
+            >
+              <Download size={12} /> CSV
             </button>
           </div>
         ) : (
@@ -863,6 +944,70 @@ export function WaveformDock({
         </div>
       )}
 
+      {open && tab === "scope" && showRuler && activeWave && (
+        <div className="calc-bar numeric">
+          <span className="muted">A/B 标尺</span>
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={lastScopeIdx === null}
+            onClick={() => lastScopeIdx !== null && setCursorA(lastScopeIdx)}
+          >
+            设 A {cursorA !== null && cursorA < activeWave.t.length ? `(${formatTime(activeWave.t[cursorA])})` : ""}
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={lastScopeIdx === null}
+            onClick={() => lastScopeIdx !== null && setCursorB(lastScopeIdx)}
+          >
+            设 B {cursorB !== null && cursorB < activeWave.t.length ? `(${formatTime(activeWave.t[cursorB])})` : ""}
+          </button>
+          {(cursorA !== null || cursorB !== null) && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setCursorA(null);
+                setCursorB(null);
+              }}
+            >
+              清除
+            </button>
+          )}
+          {cursorA !== null &&
+          cursorB !== null &&
+          cursorA < activeWave.t.length &&
+          cursorB < activeWave.t.length ? (
+            <>
+              {(() => {
+                const dt = activeWave.t[cursorB] - activeWave.t[cursorA];
+                const freq = Math.abs(dt) > 1e-15 ? 1 / Math.abs(dt) : null;
+                return (
+                  <span className="c2">
+                    Δt={formatTime(Math.abs(dt))}
+                    {freq ? ` (${formatFreq(freq)})` : ""}
+                  </span>
+                );
+              })()}
+              {resolvedTraces
+                .filter((r) => r.trace.enabled && r.values && cursorA < r.values.length && cursorB < r.values.length)
+                .slice(0, 3)
+                .map((r) => {
+                  const dy = r.values![cursorB] - r.values![cursorA];
+                  return (
+                    <span key={r.trace.id} style={{ color: `var(${r.color.css})` }}>
+                      Δ{r.trace.label}={formatSI(dy, unitOfTrace(r.trace), 3)}
+                    </span>
+                  );
+                })}
+            </>
+          ) : (
+            <span className="muted">点击波形两点（或悬停后点「设 A / 设 B」）测量 Δt · 频率 · 差值</span>
+          )}
+        </div>
+      )}
+
       {open && tab === "scope" && showCalc && (
         <div className="calc-bar">
           <span className="muted">ƒx</span>
@@ -910,7 +1055,7 @@ export function WaveformDock({
         <div className="dock-body">
           {tab === "scope" ? (
             <>
-              <div className="multi-pane-stack">
+              <div className="multi-pane-stack" onClick={handlePlotClickForRuler}>
                 {panes.map((pane) => (
                   <div key={pane.paneIdx} className="dock-pane">
                     <div
@@ -930,7 +1075,7 @@ export function WaveformDock({
                       axes={pane.axes}
                       themeKey={themeKey}
                       syncKey="velopwl-scope"
-                      onCursorIndex={setScopeIdx}
+                      onCursorIndex={handleScopeCursor}
                       emptyText={
                         scopeSource === "transient"
                           ? "点击“应用”运行瞬态仿真，或用探针(P)点击连线/器件添加波形"

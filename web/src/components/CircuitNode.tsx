@@ -209,6 +209,16 @@ function HorizontalSymbolSvg({ kind }: { kind: string }) {
           </text>
         </svg>
       );
+    case "transformer":
+      return (
+        <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">
+          <path d="M0 10h14a3.5 3.5 0 0 1 0 7 3.5 3.5 0 0 1 0 7 3.5 3.5 0 0 1 0 7H0" stroke={stroke} strokeWidth="1.7" strokeLinecap="round" />
+          <path d="M52 10H38a3.5 3.5 0 0 0 0 7 3.5 3.5 0 0 0 0 7 3.5 3.5 0 0 0 0 7h14" stroke={stroke} strokeWidth="1.7" strokeLinecap="round" />
+          <path d="M24 6v24M28 6v24" stroke="var(--ch1)" strokeWidth="1.8" strokeLinecap="round" />
+          <circle cx="11" cy="7" r="1.8" fill="var(--ch1)" />
+          <circle cx="41" cy="7" r="1.8" fill="var(--ch1)" />
+        </svg>
+      );
     case "comparator":
       return (
         <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">

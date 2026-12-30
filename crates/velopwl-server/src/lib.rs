@@ -1,6 +1,6 @@
 //! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
 
-pub mod piagent;
+pub mod stability_svc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Json as ExtractJson, State};
@@ -212,6 +212,8 @@ async fn examples() -> Result<Json<Value>, ApiErr> {
         "m3b_buck_closed_loop",
         "m5_boost_12v24v_ccm",
         "m5_buck_load_step",
+        "m7_flyback_48v12v_ccm",
+        "m7_buck_pcmc_slope",
     ];
     let mut arr = Vec::new();
     for id in ids {
@@ -525,7 +527,7 @@ async fn api_stability(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> 
     if !d.is_empty() {
         return Ok(Json(json!({"valid": false, "diagnostics": diag_json(&d), "stability": Value::Null})));
     }
-    let (pop, st) = piagent::run_full_stability(&ir).map_err(bad)?;
+    let (pop, st) = stability_svc::run_full_stability(&ir).map_err(bad)?;
     Ok(Json(json!({
         "valid": true,
         "metrics": metrics_json(&pop.metrics),
@@ -840,7 +842,7 @@ async fn api_canvas_tool(
                 if !diags.is_empty() {
                     return Ok(json!({"valid": false, "diagnostics": diag_json(&diags)}));
                 }
-                let (pop, st) = piagent::run_full_stability(&ir)?;
+                let (pop, st) = stability_svc::run_full_stability(&ir)?;
                 Ok(json!({
                     "valid": true,
                     "metrics": metrics_json(&pop.metrics),

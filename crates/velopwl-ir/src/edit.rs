@@ -108,6 +108,12 @@ pub fn sync_nets(ir: &mut CircuitIR) {
                 elec.insert(p.clone());
                 elec.insert(n.clone());
             }
+            Element::Transformer { p1, n1, p2, n2, .. } => {
+                elec.insert(p1.clone());
+                elec.insert(n1.clone());
+                elec.insert(p2.clone());
+                elec.insert(n2.clone());
+            }
             Element::Comparator { out, inp, inn, .. } => {
                 sigs.insert(out.clone());
                 sigs.insert(inp.clone());
@@ -167,7 +173,7 @@ pub fn sync_nets(ir: &mut CircuitIR) {
     ir.nodes = nodes;
     ir.signals = sigs
         .into_iter()
-        .filter(|s| !elec.contains(s))
+        .filter(|s| !elec.contains(s) && !(s.starts_with("i(") && s.ends_with(')')))
         .collect();
 }
 
