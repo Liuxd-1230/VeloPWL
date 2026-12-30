@@ -78,6 +78,7 @@ pub fn gate_m8() -> Result<(), String> {
             samples: 50,
             seed: 20260101,
             include_stability: true,
+            source_id: None,
             specs: MonteCarloSpecs {
                 vout_min: Some(4.70),
                 vout_max: Some(4.90),
