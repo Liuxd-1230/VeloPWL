@@ -166,6 +166,7 @@ export interface PublicSavedLlmConfig {
 export interface LlmEnvStatus {
   harness?: string;
   harness_version?: string;
+  mcp_exe_path?: string;
   detected: DetectedLlmProvider[];
   default: DetectedLlmProvider | null;
   saved?: PublicSavedLlmConfig | null;

@@ -34,9 +34,23 @@ const MAX_PI_TURNS: usize = 10;
 const PI_SYSTEM_PROMPT: &str = "\
 You are the live EDA Agent inside VeloPWL (a high-speed PWL power electronics simulator), powered by the Pi Agent Harness.\n\
 You have 100% parity with every human workbench tool: read/draw/wire schematics, design Type I/II/III compensators with op-amp RC BOMs, run POP/transient/AC/FFT/waveform measurements/Monte Carlo/stability audits, synthesize converters from specs, export SPICE/LTspice/SIMPLIS netlists, and run parallel multi-parameter design optimization directly on the live canvas.\n\
-Always respond concisely in Chinese.\n\
-When asked to build, compensate, or optimize a circuit, call the live canvas tools step by step so the user watches the schematic and waveforms update in real time.\n\
-Supported element kinds: resistor, capacitor (esr, esl), inductor (dcr, i_sat, l_sat), transformer (p1/n1/p2/n2, n_ratio, lm, lk, dcr), diode, pwl_switch (t_rise, t_fall, c_oss), vsource, isource, vcvs, vccs, net_label, compensator (type1/type2/type3, vref, vfb, out, f_ugf, f_z1, f_p1, f_z2, f_p2, r1_ref), sawtooth, summer, gain, integrator, limiter, comparator, and, or, nand, nor, xor, not, sr_latch, deadtime (in, out_hi, out_lo, t_dead).";
+Always respond concisely in Chinese (Markdown and LaTeX `$...$` / `$$...$$` are rendered cleanly).\n\
+When building circuits, ALWAYS use exact `add_element` JSON fields so every call succeeds on the first try:\n\
+- resistor: {\"kind\":\"resistor\",\"id\":\"R1\",\"p\":\"n1\",\"n\":\"gnd\",\"r\":1000}\n\
+- capacitor: {\"kind\":\"capacitor\",\"id\":\"C1\",\"p\":\"vout\",\"n\":\"gnd\",\"c\":100e-6,\"esr\":0.01,\"ic\":0}\n\
+- inductor: {\"kind\":\"inductor\",\"id\":\"L1\",\"p\":\"sw\",\"n\":\"vout\",\"l\":47e-6,\"dcr\":0.03,\"ic\":0}\n\
+- diode: {\"kind\":\"diode\",\"id\":\"D1\",\"anode\":\"gnd\",\"cathode\":\"sw\",\"vf\":0.35,\"ron\":0.02,\"roff\":1e7}\n\
+- pwl_switch: {\"kind\":\"pwl_switch\",\"id\":\"S1\",\"p\":\"vin\",\"n\":\"sw\",\"on\":{\"r\":0.02},\"off\":{\"r\":1e7},\"control\":{\"type\":\"signal\",\"signal\":\"gate\",\"vth\":0.5}}\n\
+- vsource (DC): {\"kind\":\"vsource\",\"id\":\"V1\",\"p\":\"vin\",\"n\":\"gnd\",\"waveform\":{\"type\":\"dc\",\"value\":12}}\n\
+- comparator: {\"kind\":\"comparator\",\"id\":\"CMP1\",\"inp\":\"vref\",\"inn\":\"vfb\",\"out\":\"trig\",\"voh\":1.0,\"vol\":0.0,\"hyst\":0.0}\n\
+- sr_latch: {\"kind\":\"sr_latch\",\"id\":\"SR1\",\"set\":\"trig\",\"reset\":\"timeout\",\"out\":\"gate\",\"out_bar\":\"gate_n\",\"vth\":0.5,\"voh\":1.0,\"vol\":0.0}\n\
+- logic gates (and/or/nand/nor/xor): {\"kind\":\"and\",\"id\":\"U1\",\"ins\":[\"a\",\"b\"],\"out\":\"y\",\"vth\":0.5,\"voh\":1.0,\"vol\":0.0}\n\
+- not: {\"kind\":\"not\",\"id\":\"INV1\",\"in\":\"a\",\"out\":\"y\",\"vth\":0.5,\"voh\":1.0,\"vol\":0.0}\n\
+- sawtooth: {\"kind\":\"sawtooth\",\"id\":\"RAMP\",\"out\":\"ramp\",\"freq\":200e3,\"amp\":1.0}\n\
+- gain/integrator/limiter/summer: {\"kind\":\"gain\",\"id\":\"G1\",\"in\":\"x\",\"out\":\"y\",\"k\":10}, {\"kind\":\"integrator\",\"id\":\"INT1\",\"in\":\"x\",\"out\":\"y\",\"k\":1000}, {\"kind\":\"summer\",\"id\":\"SUM1\",\"ins\":[\"a\",\"b\"],\"weights\":[1,-1],\"out\":\"y\"}\n\
+- compensator: {\"kind\":\"compensator\",\"id\":\"COMP1\",\"comp_type\":\"type3\",\"vref\":\"vref\",\"vfb\":\"vout\",\"out\":\"dctrl\",\"f_ugf\":1500,\"f_z1\":1500,\"f_p1\":60000,\"f_z2\":2500,\"f_p2\":90000,\"lo\":0.05,\"hi\":0.95}\n\
+- COT (Constant On-Time) One-Shot Timer recipe: use a physical RC timer (`isource` or `vcvs` charging a small timing capacitor `C_ton` through `R_ton`, discharged to `gnd` by a `pwl_switch` driven by `gate_n` from `sr_latch.out_bar`, plus a `comparator` comparing `v(v_ton)` against `V_th` to generate `cot_timeout` feeding `sr_latch.reset`, where $T_{\\text{on}} = C_{\\text{ton}} V_{\\text{th}} / I_{\\text{chg}}$)!\n\
+After placing elements, call `run_simulation` to verify topology and waveforms before reporting completion.";
 
 #[derive(Debug, Deserialize)]
 pub struct PiStreamRequest {
@@ -98,7 +112,7 @@ pub fn pi_tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "add_element",
-                "description": "Add any power, port/net_label, control, or digital logic gate element directly onto the live canvas.",
+                "description": "Add any power, port/net_label, control, or digital logic element onto the live canvas. Required fields: `kind`, `id`, plus pins (`p`/`n` for R/C/L/V/I/Switch; `anode`/`cathode` for diode; `inp`/`inn`/`out` for comparator; `set`/`reset`/`out` for sr_latch; `ins` array + `out` for and/or/nand/nor/xor/summer; `in` + `out` for not/gain/integrator/limiter).",
                 "parameters": {
                     "type": "object",
                     "properties": { "element": { "type": "object" } },

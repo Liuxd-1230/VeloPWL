@@ -109,7 +109,7 @@ export function UpdateDialog({ open, onClose, initialInfo, onInfoUpdated }: Prop
           <div>
             <div className="muted" style={{ fontSize: 11 }}>当前安装版本</div>
             <div className="numeric" style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>
-              v{info?.currentVersion ?? "0.2.2"}
+              v{info?.currentVersion ?? "0.2.3"}
             </div>
           </div>
           <div>

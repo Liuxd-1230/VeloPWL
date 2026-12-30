@@ -122,7 +122,7 @@ Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so 
 {
   "mcpServers": {
     "velopwl": {
-      "command": "D:\\funproject\\VeloPWL\\target\\release\\velopwl-mcp.exe",
+      "command": "%LOCALAPPDATA%\\VeloPWL\\velopwl-mcp.exe",
       "args": [],
       "env": {
         "VELOPWL_SERVER_URL": "http://127.0.0.1:3001"
@@ -131,6 +131,8 @@ Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so 
   }
 }
 ```
+
+> When building from source, replace `command` with `<repo>/target/release/velopwl-mcp.exe` (or copy the auto-detected path directly from `Agent → Model & MCP` in the UI).
 
 **Exposed 28 MCP & Live Agent Tools**:
 - **Live Canvas & Schematic (12)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`

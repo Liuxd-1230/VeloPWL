@@ -74,7 +74,7 @@ cd web; npm install; npm run build; cd ..
 {
   "mcpServers": {
     "velopwl": {
-      "command": "D:\\funproject\\VeloPWL\\target\\release\\velopwl-mcp.exe",
+      "command": "%LOCALAPPDATA%\\VeloPWL\\velopwl-mcp.exe",
       "args": [],
       "env": {
         "VELOPWL_SERVER_URL": "http://127.0.0.1:3001"
@@ -83,6 +83,8 @@ cd web; npm install; npm run build; cd ..
   }
 }
 ```
+
+> 若从源码编译，可将 `command` 替换为你的 `<项目目录>\\target\\release\\velopwl-mcp.exe`（或直接从界面右上角 `Agent → 模型 & MCP` 一键复制本机真实路径）。
 
 **已暴露的 28 个 MCP & 内置 Agent 统一工具**：
 - **实时画布与原理图编辑（12）**：`get_schematic`、`new_schematic`、`set_schematic`、`add_element`、`update_element`、`remove_element`、`transform_element`、`manage_subcircuit`、`connect_pins`、`add_port`、`set_parameter`、`run_simulation`

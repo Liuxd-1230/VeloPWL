@@ -59,6 +59,7 @@ pub struct PublicSavedLlmConfig {
 pub struct LlmEnvStatus {
     pub harness: &'static str,
     pub harness_version: &'static str,
+    pub mcp_exe_path: String,
     pub detected: Vec<DetectedProvider>,
     pub default: Option<DetectedProvider>,
     pub saved: Option<PublicSavedLlmConfig>,
@@ -102,6 +103,13 @@ const KNOWN_ENVS: &[KnownEnvSpec] = &[
         default_model: "gemini-2.5-flash",
     },
     KnownEnvSpec {
+        env_var: "GOOGLE_API_KEY",
+        provider: "Google Gemini",
+        url_hint: "generativelanguage.googleapis.com",
+        default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+    },
+    KnownEnvSpec {
         env_var: "OPENROUTER_API_KEY",
         provider: "OpenRouter",
         url_hint: "openrouter.ai",
@@ -109,8 +117,22 @@ const KNOWN_ENVS: &[KnownEnvSpec] = &[
         default_model: "openai/gpt-4o-mini",
     },
     KnownEnvSpec {
+        env_var: "ANTHROPIC_API_KEY",
+        provider: "Anthropic",
+        url_hint: "anthropic",
+        default_base_url: "https://api.anthropic.com/v1",
+        default_model: "claude-sonnet-4-5",
+    },
+    KnownEnvSpec {
         env_var: "DASHSCOPE_API_KEY",
         provider: "DashScope (Qwen)",
+        url_hint: "dashscope.aliyuncs.com",
+        default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        default_model: "qwen-plus",
+    },
+    KnownEnvSpec {
+        env_var: "QWEN_API_KEY",
+        provider: "Qwen",
         url_hint: "dashscope.aliyuncs.com",
         default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         default_model: "qwen-plus",
@@ -123,8 +145,22 @@ const KNOWN_ENVS: &[KnownEnvSpec] = &[
         default_model: "moonshot-v1-8k",
     },
     KnownEnvSpec {
+        env_var: "KIMI_API_KEY",
+        provider: "Kimi",
+        url_hint: "moonshot.cn",
+        default_base_url: "https://api.moonshot.cn/v1",
+        default_model: "moonshot-v1-8k",
+    },
+    KnownEnvSpec {
         env_var: "ZHIPU_API_KEY",
         provider: "Zhipu (GLM)",
+        url_hint: "bigmodel.cn",
+        default_base_url: "https://open.bigmodel.cn/api/paas/v4",
+        default_model: "glm-4-flash",
+    },
+    KnownEnvSpec {
+        env_var: "GLM_API_KEY",
+        provider: "GLM",
         url_hint: "bigmodel.cn",
         default_base_url: "https://open.bigmodel.cn/api/paas/v4",
         default_model: "glm-4-flash",
@@ -136,7 +172,129 @@ const KNOWN_ENVS: &[KnownEnvSpec] = &[
         default_base_url: "https://api.siliconflow.cn/v1",
         default_model: "Qwen/Qwen2.5-72B-Instruct",
     },
+    KnownEnvSpec {
+        env_var: "ARK_API_KEY",
+        provider: "Volcengine Ark",
+        url_hint: "volces.com",
+        default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        default_model: "doubao-1-5-pro-32k",
+    },
+    KnownEnvSpec {
+        env_var: "GROQ_API_KEY",
+        provider: "Groq",
+        url_hint: "groq.com",
+        default_base_url: "https://api.groq.com/openai/v1",
+        default_model: "llama-3.3-70b-versatile",
+    },
+    KnownEnvSpec {
+        env_var: "XAI_API_KEY",
+        provider: "xAI (Grok)",
+        url_hint: "x.ai",
+        default_base_url: "https://api.x.ai/v1",
+        default_model: "grok-2-latest",
+    },
+    KnownEnvSpec {
+        env_var: "MINIMAX_API_KEY",
+        provider: "MiniMax",
+        url_hint: "minimax",
+        default_base_url: "https://api.minimax.chat/v1",
+        default_model: "MiniMax-Text-01",
+    },
+    KnownEnvSpec {
+        env_var: "NVIDIA_API_KEY",
+        provider: "NVIDIA NIM",
+        url_hint: "nvidia.com",
+        default_base_url: "https://integrate.api.nvidia.com/v1",
+        default_model: "meta/llama-3.1-70b-instruct",
+    },
+    KnownEnvSpec {
+        env_var: "LLM_API_KEY",
+        provider: "Custom LLM Env",
+        url_hint: "",
+        default_base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+    },
 ];
+
+/// Read both current process environment AND live Windows User/System registry environment variables,
+/// so variables configured via Windows System Settings or `setx` are detected immediately without restarting!
+fn read_all_env_vars() -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    #[cfg(windows)]
+    {
+        for key_path in [
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            r"HKCU\Environment",
+        ] {
+            if let Ok(out) = std::process::Command::new("reg.exe")
+                .args(["query", key_path])
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+                            continue;
+                        }
+                        // Format: <NAME>    REG_SZ|REG_EXPAND_SZ    <VALUE>
+                        for reg_type in ["REG_SZ", "REG_EXPAND_SZ"] {
+                            if let Some((left, right)) = trimmed.split_once(reg_type) {
+                                let name = left.trim();
+                                let val = right.trim();
+                                if !name.is_empty() && !val.is_empty() {
+                                    map.insert(name.to_string(), val.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Current process environment takes precedence over registry
+    for (k, v) in std::env::vars() {
+        let t = v.trim();
+        if !t.is_empty() {
+            map.insert(k, t.to_string());
+        }
+    }
+    map
+}
+
+fn lookup_env_var(name: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(name) {
+        let t = val.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let all = read_all_env_vars();
+    all.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+fn resolve_mcp_exe_path() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(if cfg!(windows) {
+                "velopwl-mcp.exe"
+            } else {
+                "velopwl-mcp"
+            });
+            if sibling.is_file() {
+                return sibling.to_string_lossy().to_string();
+            }
+        }
+    }
+    if cfg!(windows) {
+        r"%LOCALAPPDATA%\VeloPWL\velopwl-mcp.exe".to_string()
+    } else {
+        "/usr/local/bin/velopwl-mcp".to_string()
+    }
+}
 
 pub fn mask_key(raw: &str) -> String {
     let s = raw.trim();
@@ -201,47 +359,87 @@ pub fn normalize_thinking_level(raw: Option<&str>) -> String {
     }
 }
 
-/// Inspect OS environment variables and saved disk config, returning non-secret metadata.
+/// Inspect OS environment variables (process + live Windows Registry) and saved disk config.
 pub fn detect_env_providers() -> LlmEnvStatus {
+    let env_map = read_all_env_vars();
+    let get_ci = |name: &str| -> Option<(String, String)> {
+        env_map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+    };
+    let custom_url = get_ci("VELOPWL_LLM_BASE_URL")
+        .or_else(|| get_ci("OPENAI_BASE_URL"))
+        .or_else(|| get_ci("OPENAI_API_BASE"))
+        .map(|(_, v)| v);
+    let custom_model = get_ci("VELOPWL_LLM_MODEL")
+        .or_else(|| get_ci("OPENAI_MODEL"))
+        .map(|(_, v)| v);
+
     let mut detected = Vec::new();
+    let mut seen_upper = std::collections::BTreeSet::new();
+
     for spec in KNOWN_ENVS {
-        if let Ok(val) = std::env::var(spec.env_var) {
-            let trimmed = val.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let base_url = if spec.env_var == "VELOPWL_LLM_API_KEY" {
-                std::env::var("VELOPWL_LLM_BASE_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+        if let Some((actual_name, val)) = get_ci(spec.env_var) {
+            seen_upper.insert(actual_name.to_ascii_uppercase());
+            let base_url = if matches!(spec.env_var, "VELOPWL_LLM_API_KEY" | "LLM_API_KEY" | "OPENAI_API_KEY") {
+                custom_url
+                    .clone()
                     .unwrap_or_else(|| spec.default_base_url.to_string())
             } else {
                 spec.default_base_url.to_string()
             };
-            let model = if spec.env_var == "VELOPWL_LLM_API_KEY" {
-                std::env::var("VELOPWL_LLM_MODEL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+            let model = if matches!(spec.env_var, "VELOPWL_LLM_API_KEY" | "LLM_API_KEY") {
+                custom_model
+                    .clone()
                     .unwrap_or_else(|| spec.default_model.to_string())
             } else {
                 spec.default_model.to_string()
             };
             detected.push(DetectedProvider {
-                env_var: spec.env_var.to_string(),
+                env_var: actual_name,
                 provider: spec.provider.to_string(),
                 base_url,
                 model,
-                key_preview: mask_key(trimmed),
+                key_preview: mask_key(&val),
             });
         }
     }
+
+    // Also auto-discover any other custom `*_API_KEY` env var (e.g. ONEAPI_API_KEY, NEWAPI_API_KEY, CUSTOM_LLM_API_KEY)
+    let non_llm_prefixes = [
+        "AWS_", "AZURE_", "GCP_", "GITHUB_", "GH_", "GITLAB_", "NPM_", "CARGO_", "DOCKER_",
+        "SENTRY_", "DATADOG_", "STRIPE_", "TWILIO_", "SENDGRID_", "SLACK_", "DISCORD_",
+        "TELEGRAM_", "FIREBASE_", "SUPABASE_", "VERCEL_", "CLOUDFLARE_", "MAPBOX_", "AMAP_",
+    ];
+    for (k, v) in &env_map {
+        let up = k.to_ascii_uppercase();
+        if !up.ends_with("_API_KEY") || seen_upper.contains(&up) {
+            continue;
+        }
+        if non_llm_prefixes.iter().any(|p| up.starts_with(p)) {
+            continue;
+        }
+        seen_upper.insert(up);
+        detected.push(DetectedProvider {
+            env_var: k.clone(),
+            provider: format!("Env ({k})"),
+            base_url: custom_url
+                .clone()
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            model: custom_model
+                .clone()
+                .unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            key_preview: mask_key(v),
+        });
+    }
+
     let default = detected.first().cloned();
     let saved = load_saved_config().map(|c| to_public_saved(&c));
     LlmEnvStatus {
         harness: HARNESS_NAME,
         harness_version: HARNESS_VERSION,
+        mcp_exe_path: resolve_mcp_exe_path(),
         detected,
         default,
         saved,
@@ -260,31 +458,41 @@ pub fn extract_env_var_ref(raw: &str) -> Option<&str> {
         if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Some(name);
         }
+    } else if let Some(rest) = s.strip_prefix("env:").or_else(|| s.strip_prefix("ENV:")) {
+        let name = rest.trim();
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(name);
+        }
     }
     None
 }
 
 /// Resolve the effective API key from:
-/// 1) `$ENV_VAR` / `${ENV_VAR}` syntax -> reads OS env var
-/// 2) Explicit non-empty literal key
-/// 3) Backend saved config key (`~/.velopwl/agent_config.json`) when matching `base_url`
-/// 4) Auto-matched OS env var by `base_url` (or `VELOPWL_LLM_API_KEY` / first detected)
-/// 5) Empty key allowed for local Ollama (`127.0.0.1` / `localhost`)
+/// 1) `$ENV_VAR` / `${ENV_VAR}` / `env:ENV_VAR` syntax -> reads process + live Windows Registry env
+/// 2) Bare `ALL_CAPS_ENV_VAR` name if it exists in process/Registry env (e.g. user typed `DEEPSEEK_API_KEY` without `$`)
+/// 3) Explicit non-empty literal key
+/// 4) Backend saved config key (`~/.velopwl/agent_config.json`) when matching `base_url`
+/// 5) Auto-matched OS env var by `base_url` (or `VELOPWL_LLM_API_KEY` / first detected)
+/// 6) Empty key allowed for local Ollama (`127.0.0.1` / `localhost`)
 pub fn resolve_api_key(
     raw_key: Option<&str>,
     base_url: &str,
 ) -> Result<(Option<String>, Option<String>), String> {
     let key_str = raw_key.unwrap_or("").trim();
     if let Some(var_name) = extract_env_var_ref(key_str) {
-        let val = std::env::var(var_name)
-            .map_err(|_| format!("环境变量 {var_name} 未设置或为空，请先在系统/终端环境中配置该变量"))?;
-        let trimmed = val.trim();
-        if trimmed.is_empty() {
-            return Err(format!("环境变量 {var_name} 为空字符串"));
-        }
-        return Ok((Some(trimmed.to_string()), Some(format!("env:{var_name}"))));
+        let val = lookup_env_var(var_name)
+            .ok_or_else(|| format!("环境变量 {var_name} 未设置或为空，请检查系统/用户环境变量后点击「刷新环境变量」"))?;
+        return Ok((Some(val), Some(format!("env:{var_name}"))));
     }
     if !key_str.is_empty() {
+        // Also recognize bare uppercase env var names like `DEEPSEEK_API_KEY` if defined on the host
+        if key_str.contains('_')
+            && key_str.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            if let Some(val) = lookup_env_var(key_str) {
+                return Ok((Some(val), Some(format!("env:{key_str}"))));
+            }
+        }
         return Ok((Some(key_str.to_string()), Some("input".to_string())));
     }
 
@@ -295,11 +503,8 @@ pub fn resolve_api_key(
         let saved_key = saved.api_key.trim();
         if !saved_key.is_empty() && (saved_url.is_empty() || saved_url.eq_ignore_ascii_case(req_url)) {
             if let Some(var_name) = extract_env_var_ref(saved_key) {
-                if let Ok(val) = std::env::var(var_name) {
-                    let t = val.trim();
-                    if !t.is_empty() {
-                        return Ok((Some(t.to_string()), Some(format!("env:{var_name}"))));
-                    }
+                if let Some(val) = lookup_env_var(var_name) {
+                    return Ok((Some(val), Some(format!("env:{var_name}"))));
                 }
             } else {
                 return Ok((Some(saved_key.to_string()), Some("saved".to_string())));
@@ -312,29 +517,24 @@ pub fn resolve_api_key(
         return Ok((None, Some("local".to_string())));
     }
 
-    // Match by URL hint first
+    // Match by URL hint first (checking live Registry + process env)
     for spec in KNOWN_ENVS {
         if !spec.url_hint.is_empty() && lower_url.contains(spec.url_hint) {
-            if let Ok(val) = std::env::var(spec.env_var) {
-                let t = val.trim();
-                if !t.is_empty() {
-                    return Ok((Some(t.to_string()), Some(format!("env:{}", spec.env_var))));
-                }
+            if let Some(val) = lookup_env_var(spec.env_var) {
+                return Ok((Some(val), Some(format!("env:{}", spec.env_var))));
             }
         }
     }
-    // Fallback to VELOPWL_LLM_API_KEY or first detected env var
-    for spec in KNOWN_ENVS {
-        if let Ok(val) = std::env::var(spec.env_var) {
-            let t = val.trim();
-            if !t.is_empty() {
-                return Ok((Some(t.to_string()), Some(format!("env:{}", spec.env_var))));
-            }
+    // Fallback to any detected env provider (including custom *_API_KEY)
+    let status = detect_env_providers();
+    if let Some(first) = status.detected.first() {
+        if let Some(val) = lookup_env_var(&first.env_var) {
+            return Ok((Some(val), Some(format!("env:{}", first.env_var))));
         }
     }
 
     Err(
-        "未配置 API Key，也未在系统环境变量中检测到 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / VELOPWL_LLM_API_KEY 等变量。"
+        "未配置 API Key，也未在系统/用户环境变量中检测到 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / *_API_KEY 等变量。"
             .to_string(),
     )
 }
@@ -837,10 +1037,29 @@ mod tests {
 
         std::env::set_var("VELOPWL_TEST_DUMMY_KEY", "sk-test-secret-9999");
         let (k, src) = resolve_api_key(Some("$VELOPWL_TEST_DUMMY_KEY"), "https://api.openai.com/v1")
-            .expect("should resolve test env var");
+            .expect("should resolve $VAR");
         assert_eq!(k.as_deref(), Some("sk-test-secret-9999"));
         assert_eq!(src.as_deref(), Some("env:VELOPWL_TEST_DUMMY_KEY"));
+
+        // Also resolve bare uppercase env var name and `env:VAR` syntax
+        let (k2, src2) = resolve_api_key(Some("VELOPWL_TEST_DUMMY_KEY"), "https://api.openai.com/v1")
+            .expect("should resolve bare ENV_VAR");
+        assert_eq!(k2.as_deref(), Some("sk-test-secret-9999"));
+        assert_eq!(src2.as_deref(), Some("env:VELOPWL_TEST_DUMMY_KEY"));
+
+        let (k3, _) = resolve_api_key(Some("env:VELOPWL_TEST_DUMMY_KEY"), "https://api.openai.com/v1")
+            .expect("should resolve env:VAR");
+        assert_eq!(k3.as_deref(), Some("sk-test-secret-9999"));
         std::env::remove_var("VELOPWL_TEST_DUMMY_KEY");
+
+        // Generic *_API_KEY auto-discovery
+        std::env::set_var("MY_CUSTOM_GATEWAY_API_KEY", "sk-gateway-12345678");
+        let st = detect_env_providers();
+        assert!(
+            st.detected.iter().any(|d| d.env_var == "MY_CUSTOM_GATEWAY_API_KEY"),
+            "should auto-detect generic *_API_KEY"
+        );
+        std::env::remove_var("MY_CUSTOM_GATEWAY_API_KEY");
     }
 
     #[test]

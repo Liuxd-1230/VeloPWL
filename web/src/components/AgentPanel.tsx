@@ -28,6 +28,7 @@ import {
   type ThinkingLevel,
 } from "../api";
 import type { CircuitIR, StabilityReport } from "../types";
+import { RichMarkdown } from "./RichMarkdown";
 
 interface AgentPanelProps {
   circuit: CircuitIR | null;
@@ -142,10 +143,12 @@ function persistLocalLlmConfig(cfg: LlmConfig) {
   }
 }
 
-const MCP_SNIPPET = `{
+function buildMcpSnippet(mcpExePath: string): string {
+  const escaped = mcpExePath.replace(/\\/g, "\\\\");
+  return `{
   "mcpServers": {
     "velopwl": {
-      "command": "D:\\\\funproject\\\\VeloPWL\\\\target\\\\release\\\\velopwl-mcp.exe",
+      "command": "${escaped}",
       "args": [],
       "env": {
         "VELOPWL_SERVER_URL": "http://127.0.0.1:3001"
@@ -153,12 +156,15 @@ const MCP_SNIPPET = `{
     }
   }
 }`;
+}
 
 export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const [tab, setTab] = useState<"chat" | "config">("chat");
   const [cfg, setCfg] = useState<LlmConfig>(loadLocalLlmConfig);
   const [envProviders, setEnvProviders] = useState<DetectedLlmProvider[]>([]);
   const [harnessTag, setHarnessTag] = useState<string>("pi-harness/1.0");
+  const [mcpExePath, setMcpExePath] = useState<string>("%LOCALAPPDATA%\\VeloPWL\\velopwl-mcp.exe");
+  const [refreshingEnv, setRefreshingEnv] = useState(false);
   const [copiedMcp, setCopiedMcp] = useState(false);
 
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -176,43 +182,60 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const abortRef = useRef<AbortController | null>(null);
   const msgsEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Sync saved backend config + OS environment API keys + confirm Pi Harness version
-  useEffect(() => {
-    let active = true;
-    void apiLlmStatus().then((st) => {
-      if (!active) return;
+  const mcpSnippet = useMemo(() => buildMcpSnippet(mcpExePath), [mcpExePath]);
+
+  const refreshEnvStatus = async (applyDefaultsIfEmpty: boolean) => {
+    setRefreshingEnv(true);
+    try {
+      const st = await apiLlmStatus();
       setEnvProviders(st.detected ?? []);
       if (st.harness_version) setHarnessTag(st.harness_version);
+      if (st.mcp_exe_path) setMcpExePath(st.mcp_exe_path);
 
-      if (st.saved && st.saved.base_url) {
-        const next: LlmConfig = {
-          baseUrl: st.saved.base_url,
-          model: st.saved.model || "gpt-4o-mini",
-          apiKey: st.saved.api_key_display || "",
-          thinkingLevel: st.saved.thinking_level || "medium",
-          models: st.saved.models ?? [],
-          hasSavedKey: st.saved.has_saved_key,
-          savedKeyPreview: st.saved.key_preview,
-        };
-        setCfg(next);
-        persistLocalLlmConfig(next);
-      } else if (st.default && !localStorage.getItem(LLM_STORAGE_KEY)) {
-        const next: LlmConfig = {
-          baseUrl: st.default.base_url,
-          model: st.default.model,
-          apiKey: `$${st.default.env_var}`,
-          thinkingLevel: "medium",
-          models: [st.default.model],
-          hasSavedKey: true,
-          savedKeyPreview: `$${st.default.env_var}`,
-        };
-        setCfg(next);
-        persistLocalLlmConfig(next);
+      if (applyDefaultsIfEmpty) {
+        if (st.saved && st.saved.base_url) {
+          const next: LlmConfig = {
+            baseUrl: st.saved.base_url,
+            model: st.saved.model || "gpt-4o-mini",
+            apiKey: st.saved.api_key_display || "",
+            thinkingLevel: st.saved.thinking_level || "medium",
+            models: st.saved.models ?? [],
+            hasSavedKey: st.saved.has_saved_key,
+            savedKeyPreview: st.saved.key_preview,
+          };
+          setCfg(next);
+          persistLocalLlmConfig(next);
+        } else if (st.default && !localStorage.getItem(LLM_STORAGE_KEY)) {
+          const next: LlmConfig = {
+            baseUrl: st.default.base_url,
+            model: st.default.model,
+            apiKey: `$${st.default.env_var}`,
+            thinkingLevel: "medium",
+            models: [st.default.model],
+            hasSavedKey: true,
+            savedKeyPreview: `$${st.default.env_var}`,
+          };
+          setCfg(next);
+          persistLocalLlmConfig(next);
+        }
+      } else {
+        setConfigFeedback({
+          kind: (st.detected?.length ?? 0) > 0 ? "ok" : "info",
+          text:
+            (st.detected?.length ?? 0) > 0
+              ? `已扫描进程与系统注册表，识别到 ${st.detected.length} 个环境变量 API Key。`
+              : "未在当前进程或 Windows 用户/系统环境变量中找到 *_API_KEY 变量。",
+        });
       }
-    });
-    return () => {
-      active = false;
-    };
+    } finally {
+      setRefreshingEnv(false);
+    }
+  };
+
+  // Sync saved backend config + OS environment API keys + confirm Pi Harness version
+  useEffect(() => {
+    void refreshEnvStatus(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -393,8 +416,16 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
 
     const historySnapshot = messages
       .slice(-8)
-      .filter((m) => m.text.trim().length > 0)
-      .map((m) => ({ role: m.role, content: m.text }));
+      .filter((m) => m.text.trim().length > 0 || (m.tools && m.tools.length > 0))
+      .map((m) => {
+        const toolLog =
+          m.tools && m.tools.length > 0
+            ? `[工具调用记录: ${m.tools
+                .map((t) => `${t.name}(${t.status}${t.summary ? `: ${t.summary}` : ""})`)
+                .join("; ")}]\n`
+            : "";
+        return { role: m.role, content: `${toolLog}${m.text}`.trim() };
+      });
 
     setMessages((prev) => [...prev, userMsg, assistantInit]);
     setRunning(true);
@@ -511,7 +542,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   };
 
   const handleCopyMcp = () => {
-    void navigator.clipboard?.writeText(MCP_SNIPPET);
+    void navigator.clipboard?.writeText(mcpSnippet);
     setCopiedMcp(true);
     setTimeout(() => setCopiedMcp(false), 1800);
   };
@@ -640,7 +671,11 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                     )}
 
                     <div className="agent-msg-text">
-                      {m.text}
+                      {m.role === "assistant" ? (
+                        <RichMarkdown content={m.text} />
+                      ) : (
+                        m.text
+                      )}
                       {m.streaming && <span className="stream-caret" aria-hidden="true" />}
                     </div>
                   </div>
@@ -758,9 +793,20 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
 
           {envProviders.length > 0 ? (
             <div className="env-detect-box">
-              <div className="row" style={{ justifyContent: "flex-start", gap: 5 }}>
-                <KeyRound size={12} className="c4" />
-                <strong style={{ fontSize: 11.5 }}>已自动识别系统环境变量</strong>
+              <div className="row" style={{ gap: 5 }}>
+                <div className="row" style={{ justifyContent: "flex-start", gap: 5 }}>
+                  <KeyRound size={12} className="c4" />
+                  <strong style={{ fontSize: 11.5 }}>已自动识别系统环境变量</strong>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => void refreshEnvStatus(false)}
+                  disabled={refreshingEnv}
+                  title="实时重扫进程与 Windows 注册表中的用户/系统环境变量（无需重启）"
+                >
+                  <RefreshCw size={10} className={refreshingEnv ? "spin" : ""} /> 刷新
+                </button>
               </div>
               <div className="btn-group" style={{ marginTop: 6, flexWrap: "wrap" }}>
                 {envProviders.map((ep) => (
@@ -783,9 +829,20 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               </div>
             </div>
           ) : (
-            <div className="muted" style={{ marginBottom: 8, fontSize: 11, lineHeight: 1.5 }}>
-              提示：支持直接填 API Key，或在系统环境变量设置 <code>DEEPSEEK_API_KEY</code> /{" "}
-              <code>OPENAI_API_KEY</code> / <code>GEMINI_API_KEY</code> 并填 <code>$变量名</code>。
+            <div className="env-detect-box" style={{ marginBottom: 8 }}>
+              <div className="row" style={{ gap: 6 }}>
+                <span className="muted" style={{ fontSize: 11, lineHeight: 1.45 }}>
+                  支持 <code>$DEEPSEEK_API_KEY</code> / <code>OPENAI_API_KEY</code> / 任意 <code>*_API_KEY</code>，可直接扫描 Windows 用户/系统环境变量。
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => void refreshEnvStatus(false)}
+                  disabled={refreshingEnv}
+                >
+                  <RefreshCw size={10} className={refreshingEnv ? "spin" : ""} /> 刷新
+                </button>
+              </div>
             </div>
           )}
 
@@ -981,7 +1038,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
             <p className="muted" style={{ margin: "0 0 6px" }}>
               接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、旋转镜像排布、封装子电路、连线、一键规格综合、生成评审报告、导出 SPICE/LTspice/SIMPLIS 并同步至本页面：
             </p>
-            <pre className="json-mini">{MCP_SNIPPET}</pre>
+            <pre className="json-mini">{mcpSnippet}</pre>
           </div>
         </div>
       )}

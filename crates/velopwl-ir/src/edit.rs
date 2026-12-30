@@ -199,9 +199,220 @@ pub fn sync_nets(ir: &mut CircuitIR) {
         .collect();
 }
 
+fn alias_key(obj: &mut serde_json::Map<String, Value>, target: &str, aliases: &[&str]) {
+    if obj.contains_key(target) {
+        return;
+    }
+    for &a in aliases {
+        if let Some(v) = obj.remove(a) {
+            obj.insert(target.to_string(), v);
+            return;
+        }
+    }
+}
+
+fn ensure_default(obj: &mut serde_json::Map<String, Value>, key: &str, val: Value) {
+    if !obj.contains_key(key) {
+        obj.insert(key.to_string(), val);
+    }
+}
+
+fn element_schema_hint(kind: &str) -> &'static str {
+    match kind {
+        "resistor" => r#"{"kind":"resistor","id":"R1","p":"n1","n":"gnd","r":1000}"#,
+        "capacitor" => r#"{"kind":"capacitor","id":"C1","p":"vout","n":"gnd","c":100e-6,"esr":0.01,"ic":0}"#,
+        "inductor" => r#"{"kind":"inductor","id":"L1","p":"sw","n":"vout","l":47e-6,"dcr":0.03,"ic":0}"#,
+        "diode" => r#"{"kind":"diode","id":"D1","anode":"gnd","cathode":"sw","vf":0.35,"ron":0.02,"roff":1e7}"#,
+        "pwl_switch" => r#"{"kind":"pwl_switch","id":"S1","p":"vin","n":"sw","on":{"r":0.02},"off":{"r":1e7},"control":{"type":"signal","signal":"gate","vth":0.5}}"#,
+        "vsource" => r#"{"kind":"vsource","id":"V1","p":"vin","n":"gnd","waveform":{"type":"dc","value":12}}"#,
+        "isource" => r#"{"kind":"isource","id":"I1","p":"vout","n":"gnd","waveform":{"type":"dc","value":1}}"#,
+        "comparator" => r#"{"kind":"comparator","id":"CMP1","inp":"vref","inn":"vfb","out":"trig","voh":1.0,"vol":0.0,"hyst":0.0}"#,
+        "sr_latch" => r#"{"kind":"sr_latch","id":"SR1","set":"trig","reset":"timeout","out":"gate","out_bar":"gate_n","vth":0.5,"voh":1.0,"vol":0.0}"#,
+        "sawtooth" => r#"{"kind":"sawtooth","id":"RAMP","out":"ramp","freq":200e3,"amp":1.0,"offset":0.0}"#,
+        "and" | "or" | "nand" | "nor" | "xor" => r#"{"kind":"and","id":"U1","ins":["a","b"],"out":"y","vth":0.5,"voh":1.0,"vol":0.0}"#,
+        "not" => r#"{"kind":"not","id":"INV1","in":"a","out":"y","vth":0.5,"voh":1.0,"vol":0.0}"#,
+        "gain" => r#"{"kind":"gain","id":"G1","in":"x","out":"y","k":10.0}"#,
+        "integrator" => r#"{"kind":"integrator","id":"INT1","in":"x","out":"y","k":1000.0,"ic":0.0}"#,
+        "limiter" => r#"{"kind":"limiter","id":"LIM1","in":"x","out":"y","lo":0.0,"hi":1.0}"#,
+        "summer" => r#"{"kind":"summer","id":"SUM1","ins":["vref","vout"],"weights":[1.0,-1.0],"out":"err"}"#,
+        "deadtime" => r#"{"kind":"deadtime","id":"DT1","in":"pwm","out_hi":"gh","out_lo":"gl","t_dead":80e-9}"#,
+        "compensator" => r#"{"kind":"compensator","id":"COMP1","comp_type":"type3","vref":"vref","vfb":"vout","out":"dctrl","f_ugf":1500,"f_z1":1500,"f_p1":60000,"f_z2":2500,"f_p2":90000,"lo":0.05,"hi":0.95}"#,
+        "net_label" => r#"{"kind":"net_label","id":"LBL1","net":"vout","role":"out"}"#,
+        _ => r#"{"kind":"<kind>","id":"<ID>",...}"#,
+    }
+}
+
+/// Normalize forgiving LLM field aliases and supply sensible defaults before strict `Element` deserialization.
+pub fn normalize_element_json(mut el_json: Value) -> Value {
+    let Some(obj) = el_json.as_object_mut() else {
+        return el_json;
+    };
+    alias_key(obj, "kind", &["type", "element_type"]);
+    let kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !kind.is_empty() {
+        obj.insert("kind".to_string(), Value::String(kind.clone()));
+    }
+
+    match kind.as_str() {
+        "resistor" => {
+            alias_key(obj, "r", &["value", "val", "resistance"]);
+            alias_key(obj, "p", &["a", "n1", "pos"]);
+            alias_key(obj, "n", &["b", "n2", "neg"]);
+        }
+        "capacitor" => {
+            alias_key(obj, "c", &["value", "val", "capacitance"]);
+            alias_key(obj, "p", &["a", "n1", "pos"]);
+            alias_key(obj, "n", &["b", "n2", "neg"]);
+        }
+        "inductor" => {
+            alias_key(obj, "l", &["value", "val", "inductance"]);
+            alias_key(obj, "p", &["a", "n1", "pos"]);
+            alias_key(obj, "n", &["b", "n2", "neg"]);
+        }
+        "diode" => {
+            alias_key(obj, "anode", &["a", "p", "pos"]);
+            alias_key(obj, "cathode", &["k", "c", "n", "neg"]);
+            ensure_default(obj, "vf", json!(0.35));
+            ensure_default(obj, "ron", json!(0.02));
+            ensure_default(obj, "roff", json!(1e7));
+        }
+        "pwl_switch" => {
+            alias_key(obj, "p", &["d", "drain", "a", "pos"]);
+            alias_key(obj, "n", &["s", "source", "b", "neg"]);
+            ensure_default(obj, "on", json!({"r": 0.02}));
+            ensure_default(obj, "off", json!({"r": 1e7}));
+            if !obj.contains_key("control") {
+                if let Some(sig) = obj.remove("gate").or_else(|| obj.remove("signal")) {
+                    obj.insert("control".to_string(), json!({"type": "signal", "signal": sig, "vth": 0.5}));
+                }
+            }
+        }
+        "vsource" | "isource" => {
+            alias_key(obj, "p", &["pos", "a", "n1"]);
+            alias_key(obj, "n", &["neg", "b", "n2"]);
+            if !obj.contains_key("waveform") {
+                if let Some(v) = obj.remove("value").or_else(|| obj.remove("dc")).or_else(|| obj.remove("v")) {
+                    obj.insert("waveform".to_string(), json!({"type": "dc", "value": v}));
+                }
+            }
+        }
+        "comparator" => {
+            alias_key(obj, "inp", &["in_p", "pos", "plus", "vp", "p", "noninv", "in1"]);
+            alias_key(obj, "inn", &["in_n", "neg", "minus", "vn", "n", "inv", "in2"]);
+            alias_key(obj, "out", &["output", "y", "q"]);
+            ensure_default(obj, "voh", json!(1.0));
+            ensure_default(obj, "vol", json!(0.0));
+            ensure_default(obj, "hyst", json!(0.0));
+        }
+        "sr_latch" => {
+            alias_key(obj, "set", &["s", "in_s", "set_in"]);
+            alias_key(obj, "reset", &["r", "rst", "in_r", "reset_in"]);
+            alias_key(obj, "out", &["q", "output", "y"]);
+            alias_key(obj, "out_bar", &["qb", "q_bar", "qn", "q_not"]);
+            ensure_default(obj, "vth", json!(0.5));
+            ensure_default(obj, "voh", json!(1.0));
+            ensure_default(obj, "vol", json!(0.0));
+        }
+        "and" | "or" | "nand" | "nor" | "xor" => {
+            alias_key(obj, "out", &["output", "y", "q"]);
+            alias_key(obj, "ins", &["inputs", "in"]);
+            if !obj.contains_key("ins") {
+                let mut collected = Vec::new();
+                for k in ["in1", "in2", "in3", "a", "b", "c"] {
+                    if let Some(v) = obj.remove(k) {
+                        collected.push(v);
+                    }
+                }
+                if !collected.is_empty() {
+                    obj.insert("ins".to_string(), Value::Array(collected));
+                }
+            }
+            ensure_default(obj, "vth", json!(0.5));
+            ensure_default(obj, "voh", json!(1.0));
+            ensure_default(obj, "vol", json!(0.0));
+        }
+        "not" => {
+            alias_key(obj, "in", &["input", "in_sig", "a", "sig"]);
+            alias_key(obj, "out", &["output", "y", "q"]);
+            ensure_default(obj, "vth", json!(0.5));
+            ensure_default(obj, "voh", json!(1.0));
+            ensure_default(obj, "vol", json!(0.0));
+        }
+        "gain" => {
+            alias_key(obj, "in", &["input", "in_sig", "sig"]);
+            alias_key(obj, "out", &["output", "y"]);
+            alias_key(obj, "k", &["gain", "value"]);
+            ensure_default(obj, "k", json!(1.0));
+        }
+        "integrator" => {
+            alias_key(obj, "in", &["input", "in_sig", "sig"]);
+            alias_key(obj, "out", &["output", "y"]);
+            alias_key(obj, "k", &["gain", "ki"]);
+            ensure_default(obj, "k", json!(1.0));
+        }
+        "limiter" => {
+            alias_key(obj, "in", &["input", "in_sig", "sig"]);
+            alias_key(obj, "out", &["output", "y"]);
+            alias_key(obj, "lo", &["min", "vmin"]);
+            alias_key(obj, "hi", &["max", "vmax"]);
+            ensure_default(obj, "lo", json!(0.0));
+            ensure_default(obj, "hi", json!(1.0));
+        }
+        "summer" => {
+            alias_key(obj, "out", &["output", "y"]);
+            alias_key(obj, "ins", &["inputs"]);
+            if !obj.contains_key("weights") {
+                if let Some(n) = obj.get("ins").and_then(|v| v.as_array()).map(|a| a.len()) {
+                    obj.insert("weights".to_string(), Value::Array(vec![json!(1.0); n]));
+                }
+            }
+        }
+        "sawtooth" => {
+            alias_key(obj, "out", &["output", "y"]);
+            alias_key(obj, "freq", &["f", "fsw"]);
+            ensure_default(obj, "amp", json!(1.0));
+        }
+        "deadtime" => {
+            alias_key(obj, "in", &["input", "in_sig", "pwm"]);
+            alias_key(obj, "out_hi", &["hi", "gh"]);
+            alias_key(obj, "out_lo", &["lo", "gl"]);
+            alias_key(obj, "t_dead", &["td", "deadtime"]);
+            ensure_default(obj, "t_dead", json!(80e-9));
+        }
+        "compensator" => {
+            alias_key(obj, "comp_type", &["compType", "topology"]);
+            alias_key(obj, "out", &["output", "y"]);
+            ensure_default(obj, "comp_type", json!("type3"));
+            ensure_default(obj, "lo", json!(0.05));
+            ensure_default(obj, "hi", json!(0.95));
+        }
+        "net_label" => {
+            alias_key(obj, "net", &["name", "label"]);
+            ensure_default(obj, "role", json!("label"));
+        }
+        _ => {}
+    }
+
+    el_json
+}
+
 pub fn add_element(ir: &mut CircuitIR, el_json: Value) -> Result<String, String> {
-    let el: Element =
-        serde_json::from_value(el_json).map_err(|e| format!("invalid element JSON: {e}"))?;
+    let normalized = normalize_element_json(el_json);
+    let kind_hint = normalized
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let el: Element = serde_json::from_value(normalized).map_err(|e| {
+        format!(
+            "invalid element JSON: {e}. Expected example for `{kind_hint}`: {}",
+            element_schema_hint(&kind_hint)
+        )
+    })?;
     let id = el.id().to_string();
     if ir.elements.iter().any(|e| e.id() == id) {
         return Err(format!("element '{id}' already exists; use update_element instead"));
@@ -519,5 +730,40 @@ pub fn manage_subcircuit(
             Ok(format!("ungrouped subcircuit '{gid}'"))
         }
         _ => Err(format!("unknown subcircuit action: {action} (expected group|collapse|expand|toggle|ungroup)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_element_normalizes_forgiving_llm_cot_aliases_and_defaults() {
+        let mut ir = new_schematic("blank", "cot-test");
+        // Comparator using `pos`/`neg` and omitting `voh`/`vol`/`hyst`
+        add_element(
+            &mut ir,
+            json!({ "kind": "comparator", "id": "CMP_COT", "pos": "cot_vref", "neg": "cot_fb", "output": "cot_trig" }),
+        )
+        .expect("comparator alias normalization");
+        // SR latch using `s`/`r`/`q`/`qb`
+        add_element(
+            &mut ir,
+            json!({ "kind": "sr_latch", "id": "SR_COT", "s": "cot_trig", "r": "cot_timeout", "q": "cot_gate", "qb": "cot_gate_n" }),
+        )
+        .expect("sr_latch alias normalization");
+        // AND gate using `in1`/`in2` instead of `ins`
+        add_element(
+            &mut ir,
+            json!({ "kind": "and", "id": "AND_COT", "in1": "cot_gate", "in2": "en", "y": "drv" }),
+        )
+        .expect("and alias normalization");
+        // NOT gate using `input` instead of `in`
+        add_element(
+            &mut ir,
+            json!({ "kind": "not", "id": "INV_COT", "input": "cot_gate", "output": "inv_out" }),
+        )
+        .expect("not alias normalization");
+        assert!(ir.elements.len() >= 4);
     }
 }
