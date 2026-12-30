@@ -43,6 +43,7 @@ fn node_terms(e: &Element) -> Vec<&str> {
         | Element::Inductor { p, n, .. }
         | Element::Vsource { p, n, .. }
         | Element::Isource { p, n, .. }
+        | Element::AcSource { p, n, .. }
         | Element::PwlSwitch { p, n, .. } => vec![p, n],
         Element::Diode { anode, cathode, .. } => vec![anode, cathode],
         Element::Vcvs { cp, cn, p, n, .. } | Element::Vccs { cp, cn, p, n, .. } => {
@@ -94,6 +95,7 @@ fn signal_terms(e: &Element) -> Vec<&str> {
             vec![out.as_str(), vref.as_str(), vfb.as_str()]
         }
         Element::NetLabel { net, .. } => vec![net.as_str()],
+        Element::BodeProbe { num, den, .. } => vec![num.as_str(), den.as_str()],
         Element::PwlSwitch {
             control: crate::model::SwitchControl::Signal { signal, .. },
             ..
@@ -111,6 +113,7 @@ fn pair_of(e: &Element) -> Option<(&str, &str)> {
         | Element::Inductor { p, n, .. }
         | Element::Vsource { p, n, .. }
         | Element::Isource { p, n, .. }
+        | Element::AcSource { p, n, .. }
         | Element::PwlSwitch { p, n, .. } => Some((p, n)),
         Element::Diode { anode, cathode, .. } => Some((anode, cathode)),
         Element::Vcvs { p, n, .. } | Element::Vccs { p, n, .. } => Some((p, n)),
@@ -119,21 +122,30 @@ fn pair_of(e: &Element) -> Option<(&str, &str)> {
 }
 
 fn is_voltage_constraint(e: &Element) -> bool {
-    matches!(e, Element::Vsource { .. } | Element::Vcvs { .. })
+    match e {
+        Element::Vsource { .. } | Element::Vcvs { .. } => true,
+        Element::AcSource { source_type, .. } => !source_type.eq_ignore_ascii_case("current"),
+        _ => false,
+    }
 }
 fn is_inductor_or_isource(e: &Element) -> bool {
-    matches!(e, Element::Inductor { .. } | Element::Isource { .. })
+    match e {
+        Element::Inductor { .. } | Element::Isource { .. } => true,
+        Element::AcSource { source_type, .. } => source_type.eq_ignore_ascii_case("current"),
+        _ => false,
+    }
 }
 fn is_dc_conductive(e: &Element) -> bool {
-    matches!(
-        e,
+    match e {
         Element::Resistor { .. }
-            | Element::Inductor { .. }
-            | Element::Vsource { .. }
-            | Element::PwlSwitch { .. }
-            | Element::Diode { .. }
-            | Element::Vcvs { .. }
-    )
+        | Element::Inductor { .. }
+        | Element::Vsource { .. }
+        | Element::PwlSwitch { .. }
+        | Element::Diode { .. }
+        | Element::Vcvs { .. } => true,
+        Element::AcSource { source_type, .. } => !source_type.eq_ignore_ascii_case("current"),
+        _ => false,
+    }
 }
 
 fn waveform_exprs(wf: &crate::model::Waveform) -> Vec<&NumExpr> {

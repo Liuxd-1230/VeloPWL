@@ -78,6 +78,7 @@ interface WaveformDockProps {
   compDesignerOpen: boolean;
   onCompDesignerOpenChange: (open: boolean) => void;
   onApplyCompensator: (state: CompDesignState) => void;
+  onInsertBodeKit?: () => void;
   onOpenStepTest?: () => void;
   onAskGuide?: (prompt: string) => void;
   fullPage?: boolean;
@@ -205,6 +206,7 @@ export function WaveformDock({
   compDesignerOpen,
   onCompDesignerOpenChange,
   onApplyCompensator,
+  onInsertBodeKit,
   onOpenStepTest,
   onAskGuide,
   fullPage = false,
@@ -507,11 +509,14 @@ export function WaveformDock({
     return [xs, cur];
   }, [ac, compDesignerOpen, predictedLoop]);
 
+  const isZoutMode = (ac?.mode ?? acOpts.mode) === "zout";
+  const magUnit = isZoutMode ? "dBΩ" : "dB";
+
   const bodeMagSeries = useMemo<ChartSeriesSpec[]>(
     () =>
       compDesignerOpen
         ? [
-            { label: "当前 |G| (dB)", colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" },
+            { label: `当前 |G| (${magUnit})`, colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" },
             {
               label: "预测补偿 |T_new| (dB)",
               colorVar: "--ch4",
@@ -520,8 +525,8 @@ export function WaveformDock({
               dash: [5, 3],
             },
           ]
-        : [{ label: "Mag (dB)", colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" }],
-    [compDesignerOpen]
+        : [{ label: `Mag (${magUnit})`, colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" }],
+    [compDesignerOpen, magUnit]
   );
 
   const bodePhaseSeries = useMemo<ChartSeriesSpec[]>(
@@ -544,9 +549,9 @@ export function WaveformDock({
   const bodeMagAxes = useMemo<ChartAxisSpec[]>(
     () => [
       LOG_FREQ_AXIS,
-      { scale: "dB", side: 3, size: 54, values: (_u, s) => s.map((v) => `${v.toFixed(0)} dB`) },
+      { scale: "dB", side: 3, size: 58, values: (_u, s) => s.map((v) => `${v.toFixed(0)} ${magUnit}`) },
     ],
-    []
+    [magUnit]
   );
 
   const bodePhaseAxes = useMemo<ChartAxisSpec[]>(
@@ -853,28 +858,39 @@ export function WaveformDock({
           <div className="ac-controls">
             <select
               className="input-xs"
-              style={{ width: 112 }}
+              style={{ width: 124 }}
               aria-label="AC 传递函数模式"
               value={acOpts.mode}
               onChange={(e) => {
-                const next = { ...acOpts, mode: e.target.value as AcMode };
+                const mode = e.target.value as AcMode;
+                let sourceId = acOpts.sourceId;
+                if (mode === "gvg") {
+                  const vin = vsourceIds.find((id) => !id.toUpperCase().includes("REF") && !id.toUpperCase().startsWith("VAC")) ?? vsourceIds[0] ?? "V1";
+                  sourceId = vin;
+                } else if (mode === "loop_gain") {
+                  const pref = vsourceIds.find((id) => id.toUpperCase().startsWith("VAC")) ?? vsourceIds.find((id) => id.toUpperCase().includes("REF")) ?? sourceId;
+                  sourceId = pref;
+                }
+                const next = { ...acOpts, mode, sourceId };
                 onAcOptsChange(next);
                 onRunAc(next);
               }}
             >
-              <option value="auto">AUTO (开环Gvd/闭环Gvr)</option>
-              <option value="gvd">Gvd (开环占空比→输出)</option>
-              {hasControlLoop && <option value="gvr">Gvr (闭环参考→输出)</option>}
+              <option value="auto">AUTO (自动识别)</option>
+              <option value="gvd">Gvd (占空比→输出)</option>
+              {hasControlLoop && <option value="gvr">Gvr (参考→输出)</option>}
               {hasControlLoop && <option value="loop_gain">T(s) 环路增益</option>}
+              <option value="gvg">Gvg (音频抑制比)</option>
+              <option value="zout">Zout (输出阻抗 Ω)</option>
             </select>
 
-            {(acOpts.mode === "gvr" || acOpts.mode === "loop_gain" || (acOpts.mode === "auto" && hasControlLoop)) &&
+            {(acOpts.mode === "gvr" || acOpts.mode === "gvg" || acOpts.mode === "loop_gain" || (acOpts.mode === "auto" && hasControlLoop)) &&
               vsourceIds.length > 0 && (
                 <label className="inline-field">
                   <span>~AC源</span>
                   <select
                     className="input-xs"
-                    style={{ width: 68 }}
+                    style={{ width: 72 }}
                     value={acOpts.sourceId}
                     onChange={(e) => {
                       const next = { ...acOpts, sourceId: e.target.value };
@@ -882,7 +898,18 @@ export function WaveformDock({
                       onRunAc(next);
                     }}
                   >
-                    {vsourceIds.map((id) => (
+                    {(acOpts.mode === "loop_gain"
+                      ? (() => {
+                          const legal = vsourceIds.filter(
+                            (id) =>
+                              id.toUpperCase().startsWith("VAC") ||
+                              id.toUpperCase().includes("REF") ||
+                              circuit?.elements.some((el) => el.id === id && el.kind === "ac_source")
+                          );
+                          return legal.length > 0 ? legal : vsourceIds;
+                        })()
+                      : vsourceIds
+                    ).map((id) => (
                       <option key={id} value={id}>
                         {id}
                       </option>
@@ -965,6 +992,18 @@ export function WaveformDock({
             >
               <SlidersHorizontal size={12} /> 补偿设计
             </button>
+            {onInsertBodeKit &&
+              hasControlLoop &&
+              !circuit?.elements.some((e) => e.kind === "bode_probe") && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={onInsertBodeKit}
+                  title="在反馈环路一键串联物理 AC 扰动源与双端 Bode 探针 (SIMPLIS 风格 Middlebrook T(s))"
+                >
+                  <Plus size={12} /> 环路套件
+                </button>
+              )}
             <button
               type="button"
               className="btn btn-xs"
@@ -1022,7 +1061,7 @@ export function WaveformDock({
         ) : tab === "bode" && bodeCursorPoint ? (
           <div className="cursor-bar numeric">
             <span>f={formatFreq(bodeCursorPoint.freqHz)}</span>
-            <span className="c1">Mag={bodeCursorPoint.magDb.toFixed(2)} dB</span>
+            <span className="c1">Mag={bodeCursorPoint.magDb.toFixed(2)} {magUnit}</span>
             <span className="c2">Phase={bodeCursorPoint.phaseDeg.toFixed(1)}°</span>
           </div>
         ) : tab === "bode" && ac?.sourceLabel ? (
@@ -1504,9 +1543,33 @@ export function WaveformDock({
                 className={`bode-split ${bodeLayout === "stack" ? "is-stack" : ""} ${compDesignerOpen && compPickTarget ? "is-picking" : ""}`}
                 onClick={handleBodeClickForComp}
               >
+                {ac?.aliasedBeyondNyquist && ac.nyquistHz && (
+                  <div className="pop-unstable-banner" style={{ gridColumn: "1 / -1" }}>
+                    <span>
+                      ⚠ 扫频上限超出半开关频率 Nyquist 极限 (fsw/2 ={" "}
+                      <strong>{formatFreq(ac.nyquistHz)}</strong>
+                      )：超出部分为离散采样混叠镜像，fc / PM / GM 仅在有效频带内提取。
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const safeStop = Math.max(1000, Math.floor((ac.nyquistHz! * 0.9) / 100) * 100);
+                        const next = { ...acOpts, fStop: safeStop };
+                        onAcOptsChange(next);
+                        onRunAc(next);
+                      }}
+                    >
+                      限制至 {formatFreq(ac.nyquistHz * 0.9)}
+                    </button>
+                  </div>
+                )}
                 <div className="dock-pane">
                   <div className="pane-bar" title="点击聚焦后支持 ←/→ 平移、+/- 缩放、0 复位">
-                    <span className="pane-id">幅频 |G(jω)| (dB)</span>
+                    <span className="pane-id">
+                      {isZoutMode ? "输出阻抗 |Zout(jω)| (dBΩ)" : "幅频 |G(jω)| (dB)"}
+                    </span>
                     <span className="pane-traces numeric">
                       {ac?.sourceLabel ? `${ac.sourceLabel} → v(${ac.outputNode ?? "vout"})` : ""}
                       {compDesignerOpen ? " · 实线=当前 / 虚线=补偿预测" : ""}
@@ -1585,15 +1648,19 @@ export function WaveformDock({
                         ? "T(s) 环路增益"
                         : ac?.mode === "gvr"
                           ? "Gvr (闭环)"
-                          : ac?.mode === "gvd"
-                            ? "Gvd (开环)"
-                            : "—"}
+                          : ac?.mode === "gvg"
+                            ? "Gvg (音频抑制比)"
+                            : ac?.mode === "zout"
+                              ? "Zout (输出阻抗)"
+                              : ac?.mode === "gvd"
+                                ? "Gvd (开环)"
+                                : "—"}
                     </strong>
                   </div>
                   <div className="metric-card">
-                    <span className="m-label">DC 增益</span>
+                    <span className="m-label">{isZoutMode ? "低频阻抗 Zdc" : "DC 增益"}</span>
                     <strong className="m-val numeric">
-                      {ac ? `${ac.dcGainDb.toFixed(2)} dB` : "—"}
+                      {ac ? `${ac.dcGainDb.toFixed(2)} ${magUnit}` : "—"}
                     </strong>
                   </div>
                   <div className="metric-card">

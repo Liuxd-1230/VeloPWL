@@ -666,6 +666,68 @@ export function InspectorPanel({
               </div>
             )}
 
+            {/* AC Perturbation Source settings */}
+            {selectedEl.kind === "ac_source" && (
+              <div className="el-section">
+                <div className="row" style={{ marginBottom: 6 }}>
+                  <span className="section-label" style={{ marginBottom: 0 }}>扰动源类型</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 108 }}
+                    value={String(selectedEl.sourceType ?? "voltage")}
+                    onChange={(e) => {
+                      const st = e.target.value;
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        sourceType: st,
+                      }));
+                    }}
+                  >
+                    <option value="voltage">电压源 (0V短路)</option>
+                    <option value="current">电流源 (0A开路)</option>
+                  </select>
+                </div>
+                <div className="row">
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    DC/瞬态/POP 零影响；AC 扫频注入小信号激励
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Dual-Terminal Bode Probe settings */}
+            {selectedEl.kind === "bode_probe" && (
+              <div className="el-section">
+                <div className="row" style={{ marginBottom: 6 }}>
+                  <span className="section-label" style={{ marginBottom: 0 }}>关联 AC 源</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 108 }}
+                    value={String(selectedEl.source ?? "")}
+                    onChange={(e) => {
+                      const src = e.target.value;
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        source: src || undefined,
+                      }));
+                    }}
+                  >
+                    <option value="">自动匹配首个 AC 源</option>
+                    {(circuit?.elements ?? [])
+                      .filter((el) => el.kind === "ac_source" || el.kind === "vsource" || el.kind === "isource")
+                      .map((el) => (
+                        <option key={el.id} value={el.id}>
+                          {el.id} ({el.kind})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="muted numeric" style={{ fontSize: 11 }}>
+                  T(s) = −V({selectedEl.num ?? "A"}) / V({selectedEl.den ?? "B"}) · 零电气负载
+                </div>
+              </div>
+            )}
+
             {/* Waveform type selector for Vsource / Isource */}
             {(selectedEl.kind === "vsource" || selectedEl.kind === "isource") && (
               <div className="el-section">

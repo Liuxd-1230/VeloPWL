@@ -119,8 +119,13 @@ export function getElementPins(el: CircuitElement, ground: string): {
     case "inductor":
     case "vsource":
     case "isource":
+    case "ac_source":
       pushNode(el.p);
       pushNode(el.n);
+      break;
+    case "bode_probe":
+      if (el.num) signalInputs.push(el.num);
+      if (el.den) signalInputs.push(el.den);
       break;
     case "diode":
       pushNode(el.anode);
@@ -275,6 +280,19 @@ export function describeElement(
       }
       return { primary: String(wf.type ?? "isrc").toUpperCase(), secondary: `${el.p} → ${el.n}` };
     }
+    case "ac_source": {
+      const isI = String(el.sourceType ?? "voltage").toLowerCase() === "current";
+      const mag = el.acMag ?? 1;
+      return {
+        primary: `~AC ${isI ? "I" : "V"} ${mag}`,
+        secondary: `${el.p} / ${el.n}`,
+      };
+    }
+    case "bode_probe":
+      return {
+        primary: `BODE A/B`,
+        secondary: `-${el.num ?? "A"}/${el.den ?? "B"}`,
+      };
     case "vcvs":
     case "vccs":
       return { primary: `G=${formatSI(r(el.gain), "")}`, secondary: `${el.cp}/${el.cn}→${el.p}/${el.n}` };

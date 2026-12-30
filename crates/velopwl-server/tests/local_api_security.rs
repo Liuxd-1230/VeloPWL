@@ -122,3 +122,92 @@ async fn cors_preflight_rejects_foreign_origin() {
     assert_ne!(allow, "*");
     assert_ne!(allow, "https://evil.example");
 }
+
+#[tokio::test]
+async fn v050_ac_bounds_empty_spice_and_scope_session_isolation() {
+    let (base, token) = spawn_server().await;
+    let client = reqwest::Client::new();
+
+    // #16: /api/ac must reject pointsPerDecade=0 and inverted fStart >= fStop with 400
+    let minimal_buck = json!({
+        "schemaVersion": "0.1.0",
+        "nodes": ["gnd", "vin", "sw", "vout"],
+        "ground": "gnd",
+        "elements": [
+            {"id": "V1", "kind": "vsource", "p": "vin", "n": "gnd", "waveform": {"type": "dc", "value": 12.0}},
+            {"id": "S1", "kind": "pwl_switch", "p": "vin", "n": "sw",
+             "on": {"r": 0.02}, "off": {"r": 1e7},
+             "control": {"type": "clock", "freq": 200000.0, "duty": 0.42, "phaseDeg": 0.0}},
+            {"id": "D1", "kind": "diode", "anode": "gnd", "cathode": "sw", "vf": 0.4, "ron": 0.02, "roff": 1e7},
+            {"id": "L1", "kind": "inductor", "p": "sw", "n": "vout", "l": 47e-6},
+            {"id": "C1", "kind": "capacitor", "p": "vout", "n": "gnd", "c": 220e-6},
+            {"id": "R1", "kind": "resistor", "p": "vout", "n": "gnd", "r": 2.5}
+        ],
+        "analyses": [{"id": "tran", "kind": "transient", "tEnd": 1e-4}]
+    });
+
+    let bad_ppd = client
+        .post(format!("{base}/api/ac"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"circuit": minimal_buck, "pointsPerDecade": 0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ppd.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bad_span = client
+        .post(format!("{base}/api/ac"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"circuit": minimal_buck, "fStart": 50000.0, "fStop": 100.0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_span.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // #20: Empty SPICE import must return 400
+    let empty_spice = client
+        .post(format!("{base}/api/import"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "spice", "text": "   \n  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_spice.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // #24: Scope snapshots must be isolated by ?session=<sid>
+    let _ = client
+        .post(format!("{base}/api/scope/snapshot?session=tab_alpha"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"title": "Alpha Buck", "vout": 5.0}))
+        .send()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!("{base}/api/scope/snapshot?session=tab_beta"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"title": "Beta Boost", "vout": 24.0}))
+        .send()
+        .await
+        .unwrap();
+
+    let got_a: Value = client
+        .get(format!("{base}/api/scope/snapshot?session=tab_alpha"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let got_b: Value = client
+        .get(format!("{base}/api/scope/snapshot?session=tab_beta"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got_a["snapshot"]["title"], "Alpha Buck");
+    assert_eq!(got_b["snapshot"]["title"], "Beta Boost");
+}

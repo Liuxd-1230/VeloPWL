@@ -16,19 +16,22 @@ pub fn lookup_guide(topic: &str) -> Value {
             "VeloPWL 采用 Floquet / 采样数据线性化直接从开关电路 POP 稳态提取小信号频响；自激变频电路（如 ACOT/COT）自动启用「触发式 POP + 周期平均 Floquet」扫频。",
             json!([
                 {
-                    "heading": "1. 四种传递函数模式",
+                    "heading": "1. 六种小信号传递函数模式",
                     "points": [
-                        "AUTO：开环电路自动扫 Gvd（占空比→输出），含比较器/补偿器的闭环电路自动扫 Gvr 或 T(s)。",
-                        "Gvd：开环控制到输出（功率级 LC 双极点 + ESR 零点 + Boost/Flyback RHPZ）。",
+                        "AUTO：原理图含物理 Bode 探针 (bode_probe) 时优先扫 Middlebrook 环路增益 T(s)；否则闭环扫 Gvr、开环扫 Gvd。",
+                        "Gvd：开环控制到输出（功率级 LC 双极点 + ESR 零点 + Boost/Flyback/Buck-Boost RHPZ）。",
                         "Gvr：闭环参考到输出 V(vout)/V(VREF)，低频应接近 0 dB、0°。",
-                        "T(s) 环路增益：直接读穿越频率 fc、相位裕度 PM（推荐 45°~65°）和增益裕度 GM（推荐 > 8 dB）。"
+                        "T(s) 环路增益：支持物理串联 AC 扰动源 (ac_source) + 双端 Bode 探针 (bode_probe: -V(num)/V(den))，直接读穿越频率 fc、相位裕度 PM（推荐 45°~65°）和增益裕度 GM（推荐 > 8 dB）。",
+                        "Gvg 音频抑制比（PSRR）：输入电压源到输出节点 V(vout)/V(Vin)，评估输入纹波衰减能力。",
+                        "Zout 输出阻抗：向输出注入交流小信号电流，直接绘制输出阻抗幅相曲线（单位 dBΩ），评估负载阶跃过冲与滤波电容 ESR/ESL 效果。"
                     ]
                 },
                 {
-                    "heading": "2. ~AC 源与 Bode 探针怎么选",
+                    "heading": "2. 物理 AC 扰动源 (ac_source) 与双端 Bode 探针 (bode_probe)",
                     "points": [
-                        "~AC 源（小信号注入位置）：闭环一般选基准源 VREF（也可改选 V1 测音频抑制比 PSRR）。",
-                        "Bode 探针（测量输出节点）：应选主输出节点 v(vout)！切勿选成 v(vref)，否则测的是基准源自身（恒为 0 dB / 0°）。"
+                        "与 SIMPLIS AC_SOURCE + BODE_PROBE2 语义一致：ac_source 在直流/瞬态/POP 中为 0 V 短路（电压型）或 0 A 开路（电流型），零静态影响；在 AC 扫频时注入小信号激励。",
+                        "bode_probe 为纯双端测量器件（num/den，零电气负载），串联在反馈环路低阻输出侧（vout）与高阻反馈输入侧（vfb）之间，直接按 Middlebrook 比率 T(s) = -V(num)/V(den) 扫频，且对极性完全免疫。",
+                        "有效频带限制：开关变换器采样数据线性化在 f_sw/2（Nyquist 频率）以上会出现混叠镜像，VeloPWL 会自动提示 AC-NYQUIST-ALIAS 并仅在 f <= f_sw/2 内提取 fc/PM/GM。"
                     ]
                 },
                 {

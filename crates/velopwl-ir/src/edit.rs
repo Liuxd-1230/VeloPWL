@@ -89,7 +89,8 @@ pub fn sync_nets(ir: &mut CircuitIR) {
             | Element::Capacitor { p, n, .. }
             | Element::Inductor { p, n, .. }
             | Element::Vsource { p, n, .. }
-            | Element::Isource { p, n, .. } => {
+            | Element::Isource { p, n, .. }
+            | Element::AcSource { p, n, .. } => {
                 elec.insert(p.clone());
                 elec.insert(n.clone());
             }
@@ -176,6 +177,14 @@ pub fn sync_nets(ir: &mut CircuitIR) {
                     elec.insert(net.clone());
                 }
             }
+            Element::BodeProbe { num, den, .. } => {
+                if !elec.contains(num) && !sigs.contains(num) {
+                    sigs.insert(num.clone());
+                }
+                if !elec.contains(den) && !sigs.contains(den) {
+                    sigs.insert(den.clone());
+                }
+            }
         }
     }
 
@@ -238,6 +247,8 @@ fn element_schema_hint(kind: &str) -> &'static str {
         "deadtime" => r#"{"kind":"deadtime","id":"DT1","in":"pwm","out_hi":"gh","out_lo":"gl","t_dead":80e-9}"#,
         "compensator" => r#"{"kind":"compensator","id":"COMP1","comp_type":"type3","vref":"vref","vfb":"vout","out":"dctrl","f_ugf":1500,"f_z1":1500,"f_p1":60000,"f_z2":2500,"f_p2":90000,"lo":0.05,"hi":0.95}"#,
         "net_label" => r#"{"kind":"net_label","id":"LBL1","net":"vout","role":"out"}"#,
+        "ac_source" => r#"{"kind":"ac_source","id":"VAC1","p":"fb_inj","n":"vout","source_type":"voltage","ac_mag":1.0}"#,
+        "bode_probe" => r#"{"kind":"bode_probe","id":"BODE1","num":"vout","den":"fb_inj","source":"VAC1"}"#,
         _ => r#"{"kind":"<kind>","id":"<ID>",...}"#,
     }
 }
@@ -408,6 +419,21 @@ pub fn normalize_element_json(mut el_json: Value) -> Value {
         "net_label" => {
             alias_key(obj, "net", &["name", "label"]);
             ensure_default(obj, "role", json!("label"));
+        }
+        "ac_source" => {
+            alias_key(obj, "p", &["pos", "a", "n1"]);
+            alias_key(obj, "n", &["neg", "b", "n2"]);
+            alias_key(obj, "source_type", &["sourceType", "mode"]);
+            alias_key(obj, "ac_mag", &["acMag", "mag", "amplitude"]);
+            alias_key(obj, "ac_phase_deg", &["acPhaseDeg", "phase"]);
+            ensure_default(obj, "source_type", json!("voltage"));
+            ensure_default(obj, "ac_mag", json!(1.0));
+            ensure_default(obj, "ac_phase_deg", json!(0.0));
+        }
+        "bode_probe" => {
+            alias_key(obj, "num", &["a", "in_a", "ret", "return", "vnum", "p"]);
+            alias_key(obj, "den", &["b", "in_b", "inj", "inject", "vden", "n"]);
+            alias_key(obj, "source", &["ac_source", "acSource", "sourceId"]);
         }
         _ => {}
     }

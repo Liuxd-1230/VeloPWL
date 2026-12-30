@@ -517,6 +517,26 @@ pub struct CompiledProbe {
     pub target: ProbeTarget,
 }
 
+#[derive(Clone, Debug)]
+pub struct AcSourceMeta {
+    pub id: String,
+    pub p: usize,
+    pub n: usize,
+    pub is_current: bool,
+    pub ac_mag: f64,
+    pub ac_phase_deg: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BodeProbeMeta {
+    pub id: String,
+    pub num: SignalRef,
+    pub den: SignalRef,
+    pub num_name: String,
+    pub den_name: String,
+    pub source: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Netlist {
     pub node_names: Vec<String>,
@@ -529,6 +549,8 @@ pub struct Netlist {
     pub signals: Vec<String>,
     pub controls: Vec<ControlBlock>,
     pub probes: Vec<CompiledProbe>,
+    pub ac_sources: Vec<AcSourceMeta>,
+    pub bode_probes: Vec<BodeProbeMeta>,
 }
 
 pub(crate) fn eval(e: &velopwl_ir::NumExpr, params: &std::collections::BTreeMap<String, f64>) -> Result<f64, String> {
@@ -688,6 +710,8 @@ impl Netlist {
             .collect();
         let mut controls: Vec<ControlBlock> = Vec::new();
         let mut devices: Vec<Device> = Vec::new();
+        let mut ac_sources: Vec<AcSourceMeta> = Vec::new();
+        let mut bode_probes: Vec<BodeProbeMeta> = Vec::new();
         let mut next_branch = n_v;
 
         // Pass 2a: Compile all electrical devices first so branch indices are known for current-sense i(dev)
@@ -812,6 +836,47 @@ impl Netlist {
                         a: ni(p)?,
                         b: ni(n)?,
                         waveform: wf,
+                    });
+                }
+                Element::AcSource {
+                    id,
+                    p,
+                    n,
+                    source_type,
+                    ac_mag,
+                    ac_phase_deg,
+                } => {
+                    let na = ni(p)?;
+                    let nb = ni(n)?;
+                    let mag = ac_mag.abs().max(1e-12);
+                    let is_current = source_type.eq_ignore_ascii_case("current");
+                    if is_current {
+                        // 0 A DC open circuit -> zero impact on DC/transient/POP; perturbed during AC
+                        devices.push(Device::Isource {
+                            id: id.clone(),
+                            a: na,
+                            b: nb,
+                            waveform: WaveformSpec::Dc(0.0),
+                        });
+                    } else {
+                        // 0 V DC short circuit -> zero impact on DC/transient/POP (SIMPLIS AC_SOURCE)
+                        let b = next_branch;
+                        next_branch += 1;
+                        devices.push(Device::Vsource {
+                            id: id.clone(),
+                            a: na,
+                            b: nb,
+                            branch: b,
+                            waveform: WaveformSpec::Dc(0.0),
+                        });
+                    }
+                    ac_sources.push(AcSourceMeta {
+                        id: id.clone(),
+                        p: na,
+                        n: nb,
+                        is_current,
+                        ac_mag: mag,
+                        ac_phase_deg: *ac_phase_deg,
                     });
                 }
                 Element::Diode {
@@ -1356,6 +1421,21 @@ impl Netlist {
                         ic: *ic,
                     });
                 }
+                Element::BodeProbe {
+                    id,
+                    num,
+                    den,
+                    source,
+                } => {
+                    bode_probes.push(BodeProbeMeta {
+                        id: id.clone(),
+                        num: sref(num)?,
+                        den: sref(den)?,
+                        num_name: num.clone(),
+                        den_name: den.clone(),
+                        source: source.clone(),
+                    });
+                }
                 _ => {}
             }
         }
@@ -1429,6 +1509,40 @@ impl Netlist {
             signals: ir.signals.clone(),
             controls,
             probes,
+            ac_sources,
+            bode_probes,
+        })
+    }
+
+    pub fn find_ac_source(&self, id: &str) -> Option<&AcSourceMeta> {
+        self.ac_sources.iter().find(|s| s.id == id)
+    }
+
+    pub fn primary_bode_probe(&self) -> Option<&BodeProbeMeta> {
+        self.bode_probes.first()
+    }
+
+    pub fn find_bode_probe(&self, id: &str) -> Option<&BodeProbeMeta> {
+        self.bode_probes.iter().find(|p| p.id == id)
+    }
+
+    pub fn input_vsource_id(&self) -> Option<String> {
+        let is_ac = |id: &str| self.ac_sources.iter().any(|a| a.id == id);
+        for pref in ["V1", "VIN", "V_IN", "VS", "VBUS"] {
+            if let Some(d) = self.devices.iter().find(|d| match d {
+                Device::Vsource { id, .. } => id.eq_ignore_ascii_case(pref) && !is_ac(id),
+                _ => false,
+            }) {
+                return Some(d.id().to_string());
+            }
+        }
+        self.devices.iter().find_map(|d| match d {
+            Device::Vsource { id, .. }
+                if !is_ac(id) && !id.to_ascii_uppercase().contains("REF") =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
         })
     }
 

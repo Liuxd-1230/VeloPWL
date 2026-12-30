@@ -49,6 +49,8 @@ export const DEVICE_REGISTRY: DeviceSchemaEntry[] = [
   { kind: "sr_latch", label: "SR 锁存", prefix: "USR", group: "logic", description: "复位优先 PWM SR 触发器 (S/R → Q/Q̄)" },
   { kind: "deadtime", label: "死区驱动 DT", prefix: "DT", group: "logic", description: "非交叠互补死区发生器 (in → H / L)" },
   { kind: "net_label", label: "网络标号", prefix: "LBL", group: "port", description: "同名网络无线互联标签（消除跨屏飞线）" },
+  { kind: "ac_source", label: "AC 扰动源", prefix: "VAC", group: "port", description: "SIMPLIS 风格交流小信号注入源（DC/瞬态 0V 短路或 0A 开路，AC 扫频注入）" },
+  { kind: "bode_probe", label: "Bode 探针", prefix: "BP", group: "port", description: "双端 Middlebrook 环路增益探针 T(s) = -V(num)/V(den)，零电气负载" },
   { kind: "port_vcc", label: "电源端口 VCC", prefix: "VCC", group: "port", description: "全局电源网络端口标号" },
   { kind: "port_in", label: "输入端口 IN", prefix: "PIN", group: "port", description: "信号/电气输入端口旗帜" },
   { kind: "port_out", label: "输出端口 OUT", prefix: "POUT", group: "port", description: "信号/电气输出端口旗帜" },
@@ -69,6 +71,7 @@ export function isShuntToGround(el: CircuitElement, ground = "gnd"): boolean {
     el.kind === "inductor" ||
     el.kind === "vsource" ||
     el.kind === "isource" ||
+    el.kind === "ac_source" ||
     el.kind === "pwl_switch"
   ) {
     const pG = el.p === ground;
@@ -208,6 +211,11 @@ export function getDevicePorts(el: CircuitElement, ground = "gnd"): PortDef[] {
         { id: "n", label: "−", side: "right", role: "elec", polarity: "-" },
         { id: "control.signal", label: "G", side: "bottom", role: "signal", polarity: "in" },
       ];
+    case "bode_probe":
+      return [
+        { id: "num", label: "A", side: "left", role: "signal", polarity: "+" },
+        { id: "den", label: "B", side: "right", role: "signal", polarity: "-" },
+      ];
     case "net_label":
       return [{ id: "net", label: "", side: el.role === "out" ? "left" : "right", role: "elec" }];
     default:
@@ -241,7 +249,7 @@ export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
     for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "net"]) {
       if (typeof e[k] === "string" && e[k]) usedNodes.add(e[k]);
     }
-    for (const k of ["out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset"]) {
+    for (const k of ["out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset", "num", "den"]) {
       if (typeof e[k] === "string" && e[k]) usedSignals.add(e[k]);
     }
     if (Array.isArray(e.ins)) {
@@ -552,6 +560,35 @@ export function createElementInCircuit(
       el = { id, kind: "deadtime", in: inp, out_hi: hi, out_lo: lo, t_dead: 80e-9, vth: 0.5, voh: 1.0, vol: 0.0 };
       break;
     }
+    case "ac_source": {
+      nodes.add(pFree);
+      nodes.add(nFree);
+      el = {
+        id,
+        kind: "ac_source",
+        p: pFree,
+        n: nFree,
+        sourceType: "voltage",
+        acMag: 1.0,
+        acPhaseDeg: 0.0,
+      };
+      break;
+    }
+    case "bode_probe": {
+      const numNet = nodes.has("vout") ? "vout" : pFree;
+      const denNet = nodes.has("vfb") ? "vfb" : nFree;
+      if (!nodes.has(numNet)) nodes.add(numNet);
+      if (!nodes.has(denNet)) nodes.add(denNet);
+      const firstAc = circuit.elements.find((e) => e.kind === "ac_source")?.id;
+      el = {
+        id,
+        kind: "bode_probe",
+        num: numNet,
+        den: denNet,
+        ...(firstAc ? { source: firstAc } : {}),
+      };
+      break;
+    }
     case "net_label":
     case "port_vcc":
     case "port_in":
@@ -599,7 +636,13 @@ export function renameElementId(circuit: CircuitIR, oldId: string, rawNewId: str
   const newId = rawNewId.trim();
   if (!newId || newId === oldId) return null;
   if (circuit.elements.some((e) => e.id === newId)) return null;
-  const elements = circuit.elements.map((e) => (e.id === oldId ? { ...e, id: newId } : e));
+  const elements = circuit.elements.map((e) => {
+    const next: CircuitElement = e.id === oldId ? { ...e, id: newId } : { ...e };
+    if (next.kind === "bode_probe" && next.source === oldId) {
+      next.source = newId;
+    }
+    return next;
+  });
   const analyses = circuit.analyses.map((a) => {
     if (a.kind === "transient" && Array.isArray(a.probes)) {
       return {
@@ -617,7 +660,7 @@ export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: st
   if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
   const elements = circuit.elements.map((el) => {
     const next = { ...el };
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset", "net"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset", "net", "num", "den"]) {
       if (next[k] === oldNet) next[k] = newNet;
     }
     if (Array.isArray(next.ins)) {
@@ -1079,4 +1122,79 @@ export function alignElementsInCircuit(
   }
 
   return { ...circuit, layout };
+}
+
+/**
+ * One-click insert a SIMPLIS-style Middlebrook loop-gain Bode kit (`ac_source` + `bode_probe`)
+ * spliced cleanly between the converter output node (`vout`) and the feedback loop input.
+ */
+export function insertLoopBodeKit(circuit: CircuitIR): {
+  circuit: CircuitIR;
+  acId: string;
+  probeId: string;
+} {
+  const gnd = circuit.ground || "gnd";
+  const outNet = circuit.nodes.includes("vout")
+    ? "vout"
+    : circuit.nodes.find((n) => n !== gnd) ?? "vout";
+  const fbNet = nextUniqueNet(circuit, "vfb_inj");
+  const acId = nextUniqueId(circuit, "VAC");
+  const probeId = nextUniqueId(circuit, "BP");
+
+  let spliced = false;
+  const elements = circuit.elements.map((el) => {
+    if (el.kind === "compensator" && el.vfb === outNet) {
+      spliced = true;
+      return { ...el, vfb: fbNet };
+    }
+    if (el.kind === "summer" && Array.isArray(el.ins) && el.ins.includes(outNet)) {
+      spliced = true;
+      return { ...el, ins: el.ins.map((s: string) => (s === outNet ? fbNet : s)) };
+    }
+    if (el.kind === "comparator" && (el.inn === outNet || el.inp === outNet)) {
+      spliced = true;
+      return {
+        ...el,
+        inp: el.inp === outNet ? fbNet : el.inp,
+        inn: el.inn === outNet ? fbNet : el.inn,
+      };
+    }
+    return el;
+  });
+
+  // If no direct control block touched outNet, check if an upper feedback resistor R* connects to outNet
+  if (!spliced) {
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (el.kind === "resistor" && el.p === outNet && el.n !== gnd) {
+        elements[i] = { ...el, p: fbNet };
+        spliced = true;
+        break;
+      }
+    }
+  }
+
+  const vacEl: CircuitElement = {
+    id: acId,
+    kind: "ac_source",
+    p: fbNet,
+    n: outNet,
+    sourceType: "voltage",
+    acMag: 1.0,
+    acPhaseDeg: 0.0,
+  };
+  const bpEl: CircuitElement = {
+    id: probeId,
+    kind: "bode_probe",
+    num: outNet,
+    den: fbNet,
+    source: acId,
+  };
+
+  const next = pruneUnusedNets({
+    ...circuit,
+    nodes: Array.from(new Set([...circuit.nodes, outNet, fbNet])),
+    elements: [...elements, vacEl, bpEl],
+  });
+  return { circuit: next, acId, probeId };
 }

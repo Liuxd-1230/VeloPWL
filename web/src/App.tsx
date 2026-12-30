@@ -73,6 +73,7 @@ import {
   createElementInCircuit,
   createTemplateSchematic,
   deleteElementFromCircuit,
+  insertLoopBodeKit,
   deleteElementsFromCircuit,
   disconnectEdgeInCircuit,
   duplicateElementsInCircuit,
@@ -302,6 +303,18 @@ export default function App() {
     }
   }, []);
 
+  // Per-tab scope session ID isolates popout Scope windows across multiple workbench tabs (#24)
+  const scopeSessionId = useMemo(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const fromUrl = sp.get("session")?.trim();
+      if (fromUrl) return fromUrl;
+    } catch {
+      // ignore
+    }
+    return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }, []);
+
   const applyScopeSnapshot = useCallback((d: Record<string, any>) => {
     if (!d) return;
     if (d.circuit) setCircuit(d.circuit);
@@ -456,7 +469,7 @@ export default function App() {
         }
       },
       (snapEv) => {
-        if (isPopoutScope && snapEv.snapshot) {
+        if (isPopoutScope && snapEv.snapshot && (!snapEv.session || snapEv.session === scopeSessionId)) {
           applyScopeSnapshot(snapEv.snapshot);
         }
       }
@@ -515,7 +528,7 @@ export default function App() {
   useEffect(() => {
     if (isPopoutScope) {
       let active = true;
-      fetch("/api/scope/snapshot", { cache: "no-store" })
+      fetch(`/api/scope/snapshot?session=${encodeURIComponent(scopeSessionId)}`, { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
         .then((data: { snapshot?: Record<string, any> | null } | null) => {
           if (active && data?.snapshot) applyScopeSnapshot(data.snapshot);
@@ -694,15 +707,15 @@ export default function App() {
   );
 
   // Sync live waveform/circuit state across windows via BOTH BroadcastChannel and backend WS relay
-  // (works seamlessly between native WebView2 desktop app and external browser popout window!)
+  // Scoped strictly to `scopeSessionId` so multiple open workbench tabs never overwrite each other (#24)
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
-    const ch = new BroadcastChannel("velopwl-scope-sync");
+    const ch = new BroadcastChannel(`velopwl-scope-sync-${scopeSessionId}`);
     if (isPopoutScope) {
-      ch.postMessage({ type: "request_snapshot" });
+      ch.postMessage({ type: "request_snapshot", session: scopeSessionId });
       ch.onmessage = (ev) => {
         const d = ev.data;
-        if (!d || d.type !== "snapshot") return;
+        if (!d || d.type !== "snapshot" || (d.session && d.session !== scopeSessionId)) return;
         applyScopeSnapshot(d);
       };
     } else {
@@ -710,6 +723,7 @@ export default function App() {
         if (ev.data?.type === "request_snapshot") {
           ch.postMessage({
             type: "snapshot",
+            session: scopeSessionId,
             circuit,
             pop,
             transient,
@@ -728,6 +742,7 @@ export default function App() {
     return () => ch.close();
   }, [
     isPopoutScope,
+    scopeSessionId,
     applyScopeSnapshot,
     circuit,
     pop,
@@ -745,6 +760,7 @@ export default function App() {
   useEffect(() => {
     if (isPopoutScope || !circuit) return;
     const snap = {
+      session: scopeSessionId,
       circuit,
       pop,
       transient,
@@ -758,12 +774,12 @@ export default function App() {
       transientCfg,
     };
     if (typeof BroadcastChannel !== "undefined") {
-      const ch = new BroadcastChannel("velopwl-scope-sync");
+      const ch = new BroadcastChannel(`velopwl-scope-sync-${scopeSessionId}`);
       ch.postMessage({ type: "snapshot", ...snap });
       ch.close();
     }
     const timer = window.setTimeout(() => {
-      void fetch("/api/scope/snapshot", {
+      void fetch(`/api/scope/snapshot?session=${encodeURIComponent(scopeSessionId)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(snap),
@@ -772,6 +788,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [
     isPopoutScope,
+    scopeSessionId,
     circuit,
     pop,
     transient,
@@ -1140,12 +1157,16 @@ export default function App() {
   const handleSaveToLocalProjects = async () => {
     if (!circuit) return;
     const cleanName = circuit.meta?.name?.trim() || exId || `project-${Date.now()}`;
+    const existingProj = activeProjectId
+      ? savedProjects.find((p) => p.id === activeProjectId)
+      : undefined;
     try {
       const res = await saveProject({
         id: activeProjectId,
         name: cleanName,
         circuit,
         overwrite: Boolean(activeProjectId),
+        expectedVersion: existingProj?.version ?? null,
       });
       setSavedProjects(res.projects);
       setActiveProjectId(res.project.id);
@@ -1343,10 +1364,12 @@ export default function App() {
     setPaneCount((c) => Math.min(4, c + 1));
   }, []);
 
-  const vsourceIds = useMemo(
-    () => (circuit?.elements ?? []).filter((e) => e.kind === "vsource").map((e) => e.id),
-    [circuit]
-  );
+  const vsourceIds = useMemo(() => {
+    const els = circuit?.elements ?? [];
+    const acs = els.filter((e) => e.kind === "ac_source").map((e) => e.id);
+    const vs = els.filter((e) => e.kind === "vsource").map((e) => e.id);
+    return [...acs, ...vs];
+  }, [circuit]);
 
   const bodeNodeOptions = useMemo(() => {
     if (!circuit) return [];
@@ -2068,7 +2091,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.3"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.5.0"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -2208,8 +2231,8 @@ export default function App() {
             }
             onPopoutWindow={() => {
               window.open(
-                `${window.location.origin}/?view=scope`,
-                "velopwl-scope-window",
+                `${window.location.origin}/?view=scope&session=${encodeURIComponent(scopeSessionId)}`,
+                `velopwl-scope-${scopeSessionId}`,
                 "width=1280,height=780"
               );
             }}
@@ -2241,6 +2264,16 @@ export default function App() {
             if (nextOpen && dockH < 430) setDockH(430);
           }}
           onApplyCompensator={handleApplyCompensator}
+          onInsertBodeKit={() => {
+            if (!circuit) return;
+            const { circuit: nextCir, acId } = insertLoopBodeKit(circuit);
+            const nextAc = { ...acOpts, mode: "loop_gain" as AcMode, sourceId: acId };
+            setAcOpts(nextAc);
+            commitCircuitEdit(nextCir);
+            void apiAc(nextCir, overrides, nextAc).then((a) => setAc(a)).catch(() => {});
+            setGuideHint(`已串联物理 AC 扰动源 (${acId}) 与双端 Bode 探针，已切换至 Middlebrook T(s) 环路扫频`);
+            window.setTimeout(() => setGuideHint(null), 4500);
+          }}
           onOpenStepTest={() => {
             setSweepInitMode("step");
             setShowSweep(true);

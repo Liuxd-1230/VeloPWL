@@ -1236,21 +1236,68 @@ pub fn extract_pop_waveform_series(
     signal: &str,
     cycles: usize,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let diags = velopwl_ir::validate(ir);
+    if !diags.is_empty() {
+        return Err(diags
+            .into_iter()
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+            .join("; "));
+    }
     let net = Netlist::from_ir(ir)?;
-    let pop = solve_pop_with(&net, &PopOptions::default());
+    let mut pop = solve_pop_with(&net, &PopOptions::default());
+    if !pop.converged {
+        let relaxed = PopOptions {
+            tol: 5.0e-3,
+            rel_tol: 1.0e-3,
+            ..PopOptions::default()
+        };
+        let q = solve_pop_with(&net, &relaxed);
+        if q.converged {
+            pop = q;
+        }
+    }
     if !pop.converged {
         return Err("POP did not converge".into());
     }
-    let period = net
-        .switching_period()
+    let period = pop
+        .period
+        .or_else(|| net.switching_period())
         .ok_or_else(|| "circuit has no switching period".to_string())?;
     let n_cyc = cycles.clamp(1, 20);
-    let (samples, probe_names, probe_series) = if n_cyc == 1 && !pop.one_cycle_samples.is_empty() {
-        (
-            pop.one_cycle_samples,
-            pop.one_cycle_probe_names,
-            pop.one_cycle_probe_series,
-        )
+    let (samples, probe_names, probe_series) = if (n_cyc == 1 || pop.triggered) && !pop.one_cycle_samples.is_empty() {
+        if n_cyc == 1 {
+            (
+                pop.one_cycle_samples,
+                pop.one_cycle_probe_names,
+                pop.one_cycle_probe_series,
+            )
+        } else {
+            // Tile exact 1-cycle triggered POP waveform cleanly for multi-cycle FFT
+            let base = &pop.one_cycle_samples;
+            let t0 = base.first().map(|s| s.t).unwrap_or(0.0);
+            let mut ts = Vec::with_capacity(base.len() * n_cyc);
+            let mut ps: Vec<Vec<f64>> = pop
+                .one_cycle_probe_series
+                .iter()
+                .map(|v| Vec::with_capacity(v.len() * n_cyc))
+                .collect();
+            for c in 0..n_cyc {
+                let start = if c == 0 { 0 } else { 1 };
+                let off = (c as f64) * period;
+                for i in start..base.len() {
+                    let mut s = base[i];
+                    s.t = (s.t - t0) + off;
+                    ts.push(s);
+                    for (pi, series) in pop.one_cycle_probe_series.iter().enumerate() {
+                        if let Some(&val) = series.get(i) {
+                            ps[pi].push(val);
+                        }
+                    }
+                }
+            }
+            (ts, pop.one_cycle_probe_names, ps)
+        }
     } else {
         let st = crate::pop::state_from_vec(&net, &pop.steady_state_vec, net.options.t_start);
         let (tr, _) = crate::transient::run_transient_from(

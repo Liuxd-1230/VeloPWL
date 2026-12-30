@@ -410,6 +410,37 @@ pub fn export_spice_netlist(ir: &CircuitIR) -> ExportedNetlist {
                     sp_expr(k)
                 ));
             }
+            Element::AcSource {
+                id,
+                p,
+                n,
+                source_type,
+                ac_mag,
+                ac_phase_deg,
+            } => {
+                let prefix = if source_type.eq_ignore_ascii_case("current") {
+                    "I"
+                } else {
+                    "V"
+                };
+                let name = if id.to_ascii_uppercase().starts_with(prefix) {
+                    id.clone()
+                } else {
+                    format!("{prefix}_{id}")
+                };
+                out.push_str(&format!(
+                    "{name} {} {} DC 0 AC {} {}\n",
+                    sp_node(p, gnd),
+                    sp_node(n, gnd),
+                    ac_mag,
+                    ac_phase_deg
+                ));
+            }
+            Element::BodeProbe { id, num, den, .. } => {
+                out.push_str(&format!(
+                    "* BodeProbe {id}: T(s) = -V({num})/V({den})\n"
+                ));
+            }
             Element::NetLabel { .. } => {}
             other => {
                 warnings.push(format!(
@@ -497,6 +528,8 @@ pub fn export_ltspice_asc(ir: &CircuitIR) -> ExportedNetlist {
             | Element::Not { id, .. }
             | Element::SrLatch { id, .. }
             | Element::Deadtime { id, .. }
+            | Element::AcSource { id, .. }
+            | Element::BodeProbe { id, .. }
             | Element::NetLabel { id, .. } => id,
         });
 
@@ -602,6 +635,28 @@ pub fn export_ltspice_asc(ir: &CircuitIR) -> ExportedNetlist {
                     sp_expr(&on.r),
                     sp_expr(&off.r)
                 ));
+            }
+            Element::AcSource {
+                id,
+                p,
+                n,
+                source_type,
+                ac_mag,
+                ..
+            } => {
+                let sym = if source_type.eq_ignore_ascii_case("current") {
+                    "current"
+                } else {
+                    "voltage"
+                };
+                symbols.push(format!(
+                    "SYMBOL {sym} {x} {y} R0\nSYMATTR InstName {id}\nSYMATTR Value AC {ac_mag}\n"
+                ));
+                flags.push(format!("FLAG {x} {} {}", y + 16, sp_node(p, gnd)));
+                flags.push(format!("FLAG {x} {} {}", y + 96, sp_node(n, gnd)));
+            }
+            Element::BodeProbe { id, num, den, .. } => {
+                extra_directives.push(format!("* BodeProbe {id}: -V({num})/V({den})"));
             }
             Element::NetLabel { net, .. } => {
                 flags.push(format!("FLAG {x} {y} {}", sp_node(net, gnd)));

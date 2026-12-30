@@ -153,6 +153,15 @@ function VerticalGndSymbolSvg({
           {gndBars}
         </svg>
       );
+    case "ac_source":
+      return (
+        <svg width="44" height="74" viewBox="0 0 44 74" fill="none" aria-hidden="true">
+          <path d="M22 0v14M22 40v8" stroke="var(--ch3)" strokeWidth="1.8" strokeLinecap="round" />
+          <circle cx="22" cy="27" r="13" stroke="var(--ch3)" strokeWidth="1.9" fill="color-mix(in srgb, var(--ch3) 10%, transparent)" />
+          <path d="M15 27c2-5 5-5 7 0s5 5 7 0" stroke="var(--ch3)" strokeWidth="1.9" strokeLinecap="round" fill="none" />
+          {gndBars}
+        </svg>
+      );
     case "capacitor":
       return (
         <svg width="44" height="74" viewBox="0 0 44 74" fill="none" aria-hidden="true">
@@ -246,6 +255,23 @@ function HorizontalSymbolSvg({ kind }: { kind: string }) {
           <path d="M0 18h14M38 18h14" stroke={stroke} strokeWidth="1.8" strokeLinecap="round" />
           <circle cx="26" cy="18" r="12" stroke={stroke} strokeWidth="1.8" />
           <path d="M19 18h13m0 0-3.5-3.5M32 18l-3.5 3.5" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "ac_source":
+      return (
+        <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">
+          <path d="M0 18h14M38 18h14" stroke="var(--ch3)" strokeWidth="1.8" strokeLinecap="round" />
+          <circle cx="26" cy="18" r="12" stroke="var(--ch3)" strokeWidth="1.9" fill="color-mix(in srgb, var(--ch3) 10%, transparent)" />
+          <path d="M19 18c2-5 5-5 7 0s5 5 7 0" stroke="var(--ch3)" strokeWidth="1.9" strokeLinecap="round" fill="none" />
+        </svg>
+      );
+    case "bode_probe":
+      return (
+        <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">
+          <path d="M0 18h11M41 18h11" stroke="var(--ch3)" strokeWidth="1.7" strokeDasharray="3 2" />
+          <rect x="11" y="5" width="30" height="26" rx="6" stroke="var(--ch3)" strokeWidth="1.9" fill="color-mix(in srgb, var(--ch3) 12%, transparent)" />
+          <path d="M16 14h6l4 8h9" stroke="var(--ch1)" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+          <text x="15" y="27" fill="var(--ch3)" fontSize="7" fontWeight="700">A/B</text>
         </svg>
       );
     case "pwl_switch":

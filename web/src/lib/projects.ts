@@ -4,6 +4,7 @@ export interface SavedProject {
   id: string;
   name: string;
   updatedAt: number;
+  version?: number;
   circuit: CircuitIR;
 }
 
@@ -48,12 +49,19 @@ export async function fetchProjects(): Promise<SavedProject[]> {
         body: JSON.stringify({ projects: legacy }),
       });
       if (migRes.ok) {
-        try {
-          localStorage.setItem(MIGRATED_FLAG_KEY, "1");
-        } catch {
-          // ignore
+        const data = (await migRes.json()) as {
+          complete?: boolean;
+          skippedCapacity?: number;
+          projects?: SavedProject[];
+        };
+        // Only mark legacy localStorage migration complete when ZERO items were skipped due to capacity (#25)
+        if (data.complete !== false && !(data.skippedCapacity && data.skippedCapacity > 0)) {
+          try {
+            localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+          } catch {
+            // ignore
+          }
         }
-        const data = (await migRes.json()) as { projects?: SavedProject[] };
         if (Array.isArray(data.projects)) return data.projects;
       }
     }
@@ -77,6 +85,7 @@ export async function saveProject(opts: {
   name: string;
   circuit: CircuitIR;
   overwrite?: boolean;
+  expectedVersion?: number | null;
 }): Promise<{ project: SavedProject; projects: SavedProject[] }> {
   const cleanName = opts.name.trim() || opts.circuit.meta?.name || "未命名工程";
   const r = await fetch("/api/projects", {
@@ -87,6 +96,7 @@ export async function saveProject(opts: {
       name: cleanName,
       circuit: opts.circuit,
       overwrite: Boolean(opts.overwrite),
+      expectedVersion: opts.expectedVersion ?? undefined,
     }),
   });
   const data = (await r.json()) as {

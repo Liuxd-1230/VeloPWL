@@ -25,6 +25,8 @@ export interface CircuitElement {
     | "integrator"
     | "summer"
     | "compensator"
+    | "ac_source"
+    | "bode_probe"
     | string;
   [key: string]: any;
 }
@@ -153,7 +155,7 @@ export interface AcPoint {
   im: number;
 }
 
-export type AcMode = "auto" | "gvd" | "gvr" | "loop_gain";
+export type AcMode = "auto" | "gvd" | "gvr" | "loop_gain" | "gvg" | "zout";
 
 export interface AcResponse {
   mode: AcMode | string;
@@ -167,6 +169,9 @@ export interface AcResponse {
   fcHz: number | null;
   phaseMarginDeg: number | null;
   gainMarginDb: number | null;
+  fswHz?: number | null;
+  nyquistHz?: number | null;
+  aliasedBeyondNyquist?: boolean;
   diagnostics: Diagnostic[];
 }
 

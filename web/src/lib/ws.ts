@@ -28,7 +28,7 @@ export interface WsUiGuide {
     scope_source?: "pop" | "transient";
     view_layout?: "schematic" | "split" | "scope";
     focus_element?: string;
-    ac_mode?: "auto" | "gvd" | "gvr" | "loop_gain";
+    ac_mode?: "auto" | "gvd" | "gvr" | "loop_gain" | "gvg" | "zout";
     ac_source?: string;
     bode_probe?: string;
     run_ac?: boolean;
@@ -40,6 +40,7 @@ export interface WsUiGuide {
 
 export interface WsScopeSnapshot {
   type: "scope_snapshot";
+  session?: string;
   snapshot: Record<string, unknown>;
 }
 
@@ -161,7 +162,7 @@ export class SimWsClient {
     overrides: Record<string, number>,
     runAc: boolean,
     includeOneCycle = true,
-    acMode: "auto" | "gvd" | "gvr" | "loop_gain" = "auto",
+    acMode: "auto" | "gvd" | "gvr" | "loop_gain" | "gvg" | "zout" = "auto",
     extraProbes?: string[],
     sourceId?: string,
     outputNode?: string

@@ -138,8 +138,16 @@ pub fn compute_with_power(
     };
 
     let p_loss_w = (p_in_w - p_out_w).max(0.0);
+    let sim_span = samples
+        .last()
+        .zip(samples.first())
+        .map(|(l, f)| (l.t - f.t).max(0.0))
+        .unwrap_or(0.0);
     let (efficiency_valid, window_status, efficiency_pct) = if period.is_none() {
         (false, "no_switching".to_string(), 0.0)
+    } else if sim_span < period.unwrap() * 0.99 {
+        // Total simulation span is shorter than 1 full switching cycle (cold-start transient)
+        (false, "insufficient_cycles".to_string(), 0.0)
     } else if p_out_w > p_in_w * 1.005 + 1e-6 {
         // Output power exceeds input power -> stored L/C energy discharging, not periodic steady-state!
         (false, "transient_discharge".to_string(), 0.0)

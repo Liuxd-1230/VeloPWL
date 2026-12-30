@@ -11,21 +11,23 @@ pub mod stability_svc;
 pub mod updater;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Json as ExtractJson, State};
+use axum::extract::{Json as ExtractJson, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tower_http::services::{ServeDir, ServeFile};
 use velopwl_core::ac::{
-    sweep_control_to_node, sweep_control_to_output, sweep_loop_gain_to_node, sweep_vsource_to_node,
-    AcOptions, AcResult,
+    sweep_audio_susceptibility, sweep_bode_probe_loop_gain, sweep_control_to_node,
+    sweep_control_to_output, sweep_loop_gain_to_node, sweep_output_impedance,
+    sweep_vsource_to_node, AcOptions, AcResult,
 };
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::{solve_pop_with, state_labels, PopOptions, PopResult};
@@ -36,7 +38,7 @@ use velopwl_ir::CircuitIR;
 #[derive(Clone)]
 pub struct AppState {
     pub canvas: Arc<RwLock<Option<CircuitIR>>>,
-    pub scope_snapshot: Arc<RwLock<Option<Value>>>,
+    pub scope_snapshots: Arc<RwLock<HashMap<String, Value>>>,
     pub tx: broadcast::Sender<Value>,
     pub static_dir: Option<PathBuf>,
     pub api_token: Arc<String>,
@@ -52,7 +54,7 @@ impl AppState {
         let auth = auth::local_auth();
         Self {
             canvas: Arc::new(RwLock::new(None)),
-            scope_snapshot: Arc::new(RwLock::new(None)),
+            scope_snapshots: Arc::new(RwLock::new(HashMap::new())),
             tx,
             static_dir,
             api_token: Arc::new(auth.token().to_string()),
@@ -153,26 +155,56 @@ fn apply_extra_probes(ir: &mut CircuitIR, extra: Option<&Value>) {
         }
     }
 }
-fn apply_transient_overrides(ir: &mut CircuitIR, body: &Value) {
-    for a in &mut ir.analyses {
-        if let velopwl_ir::Analysis::Transient(ta) = a {
-            if let Some(ts) = body.get("tStart").and_then(|x| x.as_f64()) {
-                if ts >= 0.0 && ts.is_finite() {
+fn apply_transient_overrides(ir: &mut CircuitIR, body: &Value) -> Result<(), String> {
+    if let Some(raw) = body.get("tStart") {
+        if !raw.is_null() {
+            let Some(ts) = raw.as_f64() else {
+                return Err("tStart must be a finite number".into());
+            };
+            if !(ts.is_finite() && ts >= 0.0) {
+                return Err(format!("invalid tStart: {ts} (must be finite and >= 0)"));
+            }
+            for a in &mut ir.analyses {
+                if let velopwl_ir::Analysis::Transient(ta) = a {
                     ta.t_start = ts;
                 }
             }
-            if let Some(te) = body.get("tEnd").and_then(|x| x.as_f64()) {
-                if te > ta.t_start && te.is_finite() {
+        }
+    }
+    if let Some(raw) = body.get("tEnd") {
+        if !raw.is_null() {
+            let Some(te) = raw.as_f64() else {
+                return Err("tEnd must be a finite number".into());
+            };
+            if !(te.is_finite() && te > 0.0) {
+                return Err(format!("invalid tEnd: {te} (must be finite and > 0)"));
+            }
+            for a in &mut ir.analyses {
+                if let velopwl_ir::Analysis::Transient(ta) = a {
+                    if te <= ta.t_start {
+                        return Err(format!("invalid tEnd: {te} <= tStart {}", ta.t_start));
+                    }
                     ta.t_end = te;
                 }
             }
-            if let Some(hm) = body.get("hMax").and_then(|x| x.as_f64()) {
-                if hm > 0.0 && hm.is_finite() {
+        }
+    }
+    if let Some(raw) = body.get("hMax") {
+        if !raw.is_null() {
+            let Some(hm) = raw.as_f64() else {
+                return Err("hMax must be a finite number".into());
+            };
+            if !(hm.is_finite() && hm > 0.0) {
+                return Err(format!("invalid hMax: {hm} (must be finite and > 0)"));
+            }
+            for a in &mut ir.analyses {
+                if let velopwl_ir::Analysis::Transient(ta) = a {
                     ta.h_max = hm.max(ta.h_min);
                 }
             }
         }
     }
+    Ok(())
 }
 fn circuit_from_body(body: &Value) -> Result<CircuitIR, String> {
     parse_circuit(body.get("circuit").unwrap_or(body))
@@ -403,7 +435,7 @@ fn peak_downsample(
 fn api_transient_sync(body: Value) -> Result<Value, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
-    apply_transient_overrides(&mut ir, &body);
+    apply_transient_overrides(&mut ir, &body).map_err(bad)?;
     apply_extra_probes(&mut ir, body.get("extraProbes"));
     let d = velopwl_ir::validate(&ir);
     if !d.is_empty() {
@@ -441,16 +473,24 @@ fn ac_json(mode: &str, ac: &AcResult, source_label: &str, output_node: &str) -> 
         "converged": ac.converged, "points": pts, "dcGainDb": ac.dc_gain_db,
         "resonantPeakHz": ac.resonant_peak_hz, "maxMagDb": ac.max_mag_db, "fcHz": ac.fc_hz,
         "phaseMarginDeg": ac.phase_margin_deg, "gainMarginDb": ac.gain_margin_db,
+        "fswHz": ac.fsw_hz, "nyquistHz": ac.nyquist_hz,
+        "aliasedBeyondNyquist": ac.aliased_beyond_nyquist,
         "diagnostics": diag_json(&ac.diagnostics)})
 }
 
 fn api_ac_sync(body: Value) -> Result<Value, ApiErr> {
     let mut ir = circuit_from_body(&body).map_err(bad)?;
     apply_overrides(&mut ir, body.get("overrides"));
+    let diags = velopwl_ir::validate(&ir);
+    if !diags.is_empty() {
+        return Ok(json!({"converged": false, "points": [], "diagnostics": diag_json(&diags)}));
+    }
     let net = make_net(&ir).map_err(bad)?;
     let requested = body.get("mode").and_then(|x| x.as_str()).unwrap_or("auto");
     let chosen = if requested == "auto" {
-        if has_control(&ir) {
+        if net.primary_bode_probe().is_some() {
+            "loop_gain"
+        } else if has_control(&ir) {
             "gvr"
         } else {
             "gvd"
@@ -458,32 +498,77 @@ fn api_ac_sync(body: Value) -> Result<Value, ApiErr> {
     } else {
         requested
     };
-    let mut opt = AcOptions::default();
-    if let Some(x) = body.get("fStart").and_then(|x| x.as_f64()) {
-        opt.f_start = x;
-    }
-    if let Some(x) = body.get("fStop").and_then(|x| x.as_f64()) {
-        opt.f_stop = x;
-    }
-    if let Some(x) = body.get("pointsPerDecade").and_then(|x| x.as_u64()) {
-        opt.points_per_decade = x as u32;
-    }
     let p = pop_auto(&net);
-    let sid = body
+    let mut opt = stability_svc::default_ac_options_for(&net, &p);
+    if let Some(raw) = body.get("fStart") {
+        if !raw.is_null() {
+            let Some(x) = raw.as_f64() else {
+                return Err(bad("fStart must be a finite positive number"));
+            };
+            opt.f_start = x;
+        }
+    }
+    if let Some(raw) = body.get("fStop") {
+        if !raw.is_null() {
+            let Some(x) = raw.as_f64() else {
+                return Err(bad("fStop must be a finite positive number"));
+            };
+            opt.f_stop = x;
+        }
+    }
+    if let Some(raw) = body.get("pointsPerDecade") {
+        if !raw.is_null() {
+            let Some(x) = raw.as_u64() else {
+                return Err(bad("pointsPerDecade must be an integer in 1..=200"));
+            };
+            if x == 0 || x > 200 {
+                return Err(bad(format!("pointsPerDecade must be in 1..=200 (got {x})")));
+            }
+            opt.points_per_decade = x as u32;
+        }
+    }
+    if !(opt.f_start.is_finite()
+        && opt.f_stop.is_finite()
+        && opt.f_start > 0.0
+        && opt.f_stop > opt.f_start)
+    {
+        return Err(bad(format!(
+            "invalid AC frequency range: fStart={}, fStop={} (require 0 < fStart < fStop)",
+            opt.f_start, opt.f_stop
+        )));
+    }
+    let est_points = ((opt.f_stop / opt.f_start).log10() * (opt.points_per_decade as f64)).ceil();
+    if !est_points.is_finite() || est_points > 2000.0 {
+        return Err(bad(format!(
+            "AC sweep requests too many points ({est_points:.0} > max 2000); lower pointsPerDecade or narrow frequency span"
+        )));
+    }
+    let sid_req = body
         .get("sourceId")
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            ir.elements
-                .iter()
-                .find_map(|e| match e {
-                    velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let probe_id_req = body
+        .get("probeId")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sid = sid_req.map(|s| s.to_string()).unwrap_or_else(|| {
+        net.ac_sources
+            .first()
+            .map(|a| a.id.clone())
+            .or_else(|| {
+                ir.elements.iter().find_map(|e| match e {
+                    velopwl_ir::Element::Vsource { id, .. }
+                        if id.to_ascii_uppercase().contains("REF") =>
+                    {
                         Some(id.clone())
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| "VREF".to_string())
-        });
+            })
+            .unwrap_or_else(|| "VREF".to_string())
+    });
     let out_node_req = body.get("outputNode").and_then(|x| x.as_str());
     let out_node = out_node_req.map(|s| s.to_string()).unwrap_or_else(|| {
         net.node_names
@@ -491,21 +576,61 @@ fn api_ac_sync(body: Value) -> Result<Value, ApiErr> {
             .cloned()
             .unwrap_or_else(|| "vout".to_string())
     });
-    let (ac, src_label) = match chosen {
+    let (ac, src_label, resolved_out) = match chosen {
         "gvr" => (
             sweep_vsource_to_node(&net, &p, &sid, out_node_req, &opt),
             format!("V({sid})"),
+            out_node,
         ),
-        "loop_gain" => (
-            sweep_loop_gain_to_node(&net, &p, &sid, out_node_req, &opt),
-            format!("Loop({sid})"),
-        ),
+        "gvg" => {
+            let vin = sid_req
+                .map(str::to_string)
+                .or_else(|| net.input_vsource_id())
+                .unwrap_or_else(|| "V1".to_string());
+            (
+                sweep_audio_susceptibility(&net, &p, Some(&vin), out_node_req, &opt),
+                format!("Vin({vin})"),
+                out_node,
+            )
+        }
+        "zout" => {
+            let zsrc = sid_req.filter(|id| {
+                net.devices
+                    .iter()
+                    .any(|d| matches!(d, velopwl_core::netlist::Device::Isource { id: did, .. } if did == id))
+            });
+            let lbl = zsrc
+                .map(|id| format!("I({id})"))
+                .unwrap_or_else(|| format!("I_inj({out_node})"));
+            (
+                sweep_output_impedance(&net, &p, zsrc, out_node_req, &opt),
+                lbl,
+                out_node,
+            )
+        }
+        "loop_gain" => {
+            if let Some(probe) = probe_id_req
+                .and_then(|id| net.find_bode_probe(id))
+                .or_else(|| net.primary_bode_probe())
+            {
+                let res = sweep_bode_probe_loop_gain(&net, &p, Some(&probe.id), &opt);
+                let lbl = format!("Bode({}: -v({})/v({}))", probe.id, probe.num_name, probe.den_name);
+                (res, lbl, probe.num_name.clone())
+            } else {
+                (
+                    sweep_loop_gain_to_node(&net, &p, &sid, out_node_req, &opt),
+                    format!("Loop({sid})"),
+                    out_node,
+                )
+            }
+        }
         _ => (
             sweep_control_to_node(&net, &p, out_node_req, &opt),
             "Duty(SW)".to_string(),
+            out_node,
         ),
     };
-    Ok(ac_json(chosen, &ac, &src_label, &out_node))
+    Ok(ac_json(chosen, &ac, &src_label, &resolved_out))
 }
 
 async fn api_ac(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
@@ -588,6 +713,9 @@ async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
             } else {
                 return Err(bad("import needs text"));
             };
+            if text.trim().is_empty() {
+                return Err(bad("导入内容为空，请粘贴有效的 SPICE 或 SIMPLIS 网表文本"));
+            }
             if mode != "spice" || velopwl_importer::is_sxsch_content(&text) {
                 let res = velopwl_importer::import_sxsch(&text, file_name).map_err(bad)?;
                 let mut diags = velopwl_ir::validate(&res.circuit);
@@ -605,12 +733,16 @@ async fn api_import(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
                 })));
             }
             let r = velopwl_importer::import_spice(&text);
-            let cir = match r.circuit {
-                Some(c) => serde_json::to_value(c).unwrap_or(Value::Null),
-                None => Value::Null,
+            let ok = r.ok && !r.elements.is_empty();
+            let cir = if ok {
+                r.circuit
+                    .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
             };
             Ok(Json(
-                json!({"ok": r.ok, "elements": serde_json::to_value(&r.elements).unwrap_or(Value::Null),
+                json!({"ok": ok, "elements": serde_json::to_value(&r.elements).unwrap_or(Value::Null),
                 "circuit": cir, "metadata": r.metadata, "diagnostics": diag_json(&r.diagnostics)}),
             ))
         }
@@ -680,21 +812,56 @@ async fn api_canvas_sync(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn api_scope_snapshot_get(State(state): State<AppState>) -> Json<Value> {
-    let snap = state.scope_snapshot.read().unwrap().clone();
-    Json(json!({ "snapshot": snap }))
+#[derive(serde::Deserialize, Default)]
+struct ScopeSessionQuery {
+    #[serde(default)]
+    session: Option<String>,
+}
+
+fn normalize_scope_session(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("default").trim();
+    if s.is_empty() {
+        "default".to_string()
+    } else {
+        s.chars().take(64).collect()
+    }
+}
+
+async fn api_scope_snapshot_get(
+    State(state): State<AppState>,
+    Query(q): Query<ScopeSessionQuery>,
+) -> Json<Value> {
+    let sid = normalize_scope_session(q.session.as_deref());
+    let map = state.scope_snapshots.read().unwrap();
+    let snap = map.get(&sid).cloned();
+    Json(json!({ "session": sid, "snapshot": snap }))
 }
 
 async fn api_scope_snapshot_post(
     State(state): State<AppState>,
+    Query(q): Query<ScopeSessionQuery>,
     ExtractJson(body): ExtractJson<Value>,
 ) -> Json<Value> {
-    *state.scope_snapshot.write().unwrap() = Some(body.clone());
+    let sid = normalize_scope_session(
+        q.session
+            .as_deref()
+            .or_else(|| body.get("session").and_then(|v| v.as_str())),
+    );
+    {
+        let mut map = state.scope_snapshots.write().unwrap();
+        if map.len() >= 32 && !map.contains_key(&sid) {
+            if let Some(oldest) = map.keys().next().cloned() {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(sid.clone(), body.clone());
+    }
     let _ = state.tx.send(json!({
         "type": "scope_snapshot",
+        "session": sid,
         "snapshot": body
     }));
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "session": sid }))
 }
 
 fn ensure_canvas_circuit(state: &AppState) -> CircuitIR {
@@ -761,16 +928,23 @@ fn run_live_simulation(ir: &CircuitIR, mode: &str) -> Result<Value, String> {
             .get(net.output_node_index())
             .cloned()
             .unwrap_or_else(|| "vout".to_string());
-        let (ac_mode, ac, src_label) = if is_cl {
+        let ac_opt = stability_svc::default_ac_options_for(&net, &pop);
+        let (ac_mode, ac, src_label) = if let Some(probe) = net.primary_bode_probe() {
             (
                 "loop_gain",
-                sweep_loop_gain_to_node(&net, &pop, &sid, None, &AcOptions::default()),
+                sweep_bode_probe_loop_gain(&net, &pop, Some(&probe.id), &ac_opt),
+                format!("Bode({}: -v({})/v({}))", probe.id, probe.num_name, probe.den_name),
+            )
+        } else if is_cl {
+            (
+                "loop_gain",
+                sweep_loop_gain_to_node(&net, &pop, &sid, None, &ac_opt),
                 format!("Loop({sid})"),
             )
         } else {
             (
                 "gvd",
-                sweep_control_to_node(&net, &pop, None, &AcOptions::default()),
+                sweep_control_to_node(&net, &pop, None, &ac_opt),
                 "Duty(SW)".to_string(),
             )
         };
@@ -1408,7 +1582,9 @@ fn ws_run(msg: &Value) -> Value {
         if run_ac {
             let req_mode = msg.get("acMode").and_then(|x| x.as_str()).unwrap_or("auto");
             let chosen = if req_mode == "auto" {
-                if has_control(&ir) {
+                if net.primary_bode_probe().is_some() {
+                    "loop_gain"
+                } else if has_control(&ir) {
                     "gvr"
                 } else {
                     "gvd"
@@ -1416,14 +1592,18 @@ fn ws_run(msg: &Value) -> Value {
             } else {
                 req_mode
             };
-            let sid = msg
+            let ac_opt = stability_svc::default_ac_options_for(&net, &p);
+            let sid_req = msg
                 .get("sourceId")
                 .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    ir.elements
-                        .iter()
-                        .find_map(|e| match e {
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sid = sid_req.map(|s| s.to_string()).unwrap_or_else(|| {
+                net.ac_sources
+                    .first()
+                    .map(|a| a.id.clone())
+                    .or_else(|| {
+                        ir.elements.iter().find_map(|e| match e {
                             velopwl_ir::Element::Vsource { id, .. }
                                 if id.to_ascii_uppercase().contains("REF") =>
                             {
@@ -1431,8 +1611,9 @@ fn ws_run(msg: &Value) -> Value {
                             }
                             _ => None,
                         })
-                        .unwrap_or_else(|| "VREF".to_string())
-                });
+                    })
+                    .unwrap_or_else(|| "VREF".to_string())
+            });
             let out_node_req = msg.get("outputNode").and_then(|x| x.as_str());
             let out_node = out_node_req.map(|s| s.to_string()).unwrap_or_else(|| {
                 net.node_names
@@ -1442,15 +1623,38 @@ fn ws_run(msg: &Value) -> Value {
             });
             let (ac, src_label) = match chosen {
                 "gvr" => (
-                    sweep_vsource_to_node(&net, &p, &sid, out_node_req, &AcOptions::default()),
+                    sweep_vsource_to_node(&net, &p, &sid, out_node_req, &ac_opt),
                     format!("V({sid})"),
                 ),
-                "loop_gain" => (
-                    sweep_loop_gain_to_node(&net, &p, &sid, out_node_req, &AcOptions::default()),
-                    format!("Loop({sid})"),
+                "gvg" => {
+                    let vin = sid_req
+                        .map(str::to_string)
+                        .or_else(|| net.input_vsource_id())
+                        .unwrap_or_else(|| "V1".to_string());
+                    (
+                        sweep_audio_susceptibility(&net, &p, Some(&vin), out_node_req, &ac_opt),
+                        format!("Vin({vin})"),
+                    )
+                }
+                "zout" => (
+                    sweep_output_impedance(&net, &p, sid_req, out_node_req, &ac_opt),
+                    format!("I_inj({out_node})"),
                 ),
+                "loop_gain" => {
+                    if let Some(probe) = net.primary_bode_probe() {
+                        (
+                            sweep_bode_probe_loop_gain(&net, &p, Some(&probe.id), &ac_opt),
+                            format!("Bode({}: -v({})/v({}))", probe.id, probe.num_name, probe.den_name),
+                        )
+                    } else {
+                        (
+                            sweep_loop_gain_to_node(&net, &p, &sid, out_node_req, &ac_opt),
+                            format!("Loop({sid})"),
+                        )
+                    }
+                }
                 _ => (
-                    sweep_control_to_node(&net, &p, out_node_req, &AcOptions::default()),
+                    sweep_control_to_node(&net, &p, out_node_req, &ac_opt),
                     "Duty(SW)".to_string(),
                 ),
             };

@@ -249,9 +249,13 @@ fn eig2x2(a: f64, b: f64, c: f64, d: f64) -> Vec<(f64, f64)> {
 }
 
 pub fn analyze_ac_stability(mode: &str, ac: &AcResult) -> AcStabilitySummary {
+    let nyq_limit = ac.nyquist_hz.map_or(f64::INFINITY, |n| n * 1.0001);
     let mut crossings = 0usize;
     for i in 0..ac.points.len().saturating_sub(1) {
         let (p0, p1) = (&ac.points[i], &ac.points[i + 1]);
+        if p0.freq_hz > nyq_limit {
+            break;
+        }
         if p0.mag_db >= 0.0 && p1.mag_db < 0.0 {
             crossings += 1;
         }
@@ -259,6 +263,7 @@ pub fn analyze_ac_stability(mode: &str, ac: &AcResult) -> AcStabilitySummary {
     let min_phase_deg = ac
         .points
         .iter()
+        .filter(|p| p.freq_hz <= nyq_limit)
         .map(|p| p.phase_deg)
         .fold(f64::INFINITY, f64::min);
     let min_phase_deg = if min_phase_deg.is_finite() {
@@ -266,8 +271,10 @@ pub fn analyze_ac_stability(mode: &str, ac: &AcResult) -> AcStabilitySummary {
     } else {
         0.0
     };
+    let dc_phase_deg = ac.points.first().map(|p| p.phase_deg).unwrap_or(0.0);
+    let phase_drop_from_dc = dc_phase_deg - min_phase_deg;
     let peaking_db = (ac.max_mag_db - ac.dc_gain_db).max(0.0);
-    let rhpz_suspected = mode == "gvd" && min_phase_deg < -200.0;
+    let rhpz_suspected = mode == "gvd" && phase_drop_from_dc > 200.0;
     let secondary_crossing_risk = crossings >= 2;
     AcStabilitySummary {
         mode: mode.to_string(),

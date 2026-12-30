@@ -678,6 +678,7 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
     };
 
     // Pre-scan for VeloPWL lossless round-trip metadata (exported synthetic VCLK_* & COMP RC blocks)
+    // Verify private metadata against standard SIMPLIS_VALUE first so external edits ALWAYS win (#22)!
     let mut restored_clocks: HashMap<String, (f64, f64, f64)> = HashMap::new();
     let mut absorbed_comp_rc_refs: BTreeSet<String> = BTreeSet::new();
     let mut skip_vclk_refs: BTreeSet<String> = BTreeSet::new();
@@ -690,9 +691,36 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
                 ) {
-                    restored_clocks.insert(parts[0].to_string(), (f, d, ph));
-                    if let Some(r) = inst.props.get("REF") {
-                        skip_vclk_refs.insert(r.clone());
+                    // Compare standard SIMPLIS_VALUE against VELOPWL_CLK metadata
+                    let sv = inst
+                        .props
+                        .get("SIMPLIS_VALUE")
+                        .map(|s| parse_inline_kv_str(s))
+                        .unwrap_or_default();
+                    let std_freq = sv.get("_FREQ").and_then(|s| parse_si_number(s));
+                    let std_per = std_freq.filter(|&x| x > 0.0).map(|x| 1.0 / x);
+                    let std_duty = sv
+                        .get("_PWIDTH")
+                        .and_then(|s| parse_si_number(s))
+                        .zip(std_per)
+                        .map(|(pw, per)| pw / per)
+                        .or_else(|| {
+                            sv.get("_DRATIOX100")
+                                .and_then(|s| parse_si_number(s))
+                                .map(|dr| dr / 100.0)
+                        });
+                    let freq_matches = std_freq.map_or(true, |sf| (sf - f).abs() <= f.abs().max(1.0) * 1e-3);
+                    let duty_matches = std_duty.map_or(true, |sd| (sd - d).abs() <= 2e-3);
+                    if freq_matches && duty_matches {
+                        restored_clocks.insert(parts[0].to_string(), (f, d, ph));
+                        if let Some(r) = inst.props.get("REF") {
+                            skip_vclk_refs.insert(r.clone());
+                        }
+                    } else {
+                        let ref_name = inst.props.get("REF").map(String::as_str).unwrap_or("VCLK");
+                        warnings.push(format!(
+                            "检测到 {ref_name} 的标准 SIMPLIS_VALUE 已被外部修改，已忽略旧私有属性 VELOPWL_CLK 并采用修改后的脉冲源参数。"
+                        ));
                     }
                 }
             }
@@ -720,8 +748,24 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
         let mut pin = |ord: usize| canon_net(resolve_pin_net(i, ord), &net_alias);
 
         let maybe_el: Option<Element> = match sym_l.as_str() {
-            "gnd" | "term" | "probev_new" | "inlinecurrentprobe" | "periodic_op_v8" | "bode_probe2" => {
+            "gnd" | "term" | "probev_new" | "inlinecurrentprobe" | "periodic_op_v8" => {
                 None
+            }
+            "bode_probe2" => {
+                let id = alloc_id(ref_prop, "BP");
+                let num = pin(1);
+                let den = pin(2);
+                let source = inst
+                    .props
+                    .get("VELOPWL_SOURCE")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                Some(Element::BodeProbe {
+                    id,
+                    num,
+                    den,
+                    source,
+                })
             }
             "modport" => {
                 let net = canon_net(clean_net_name(val_prop), &net_alias);
@@ -832,13 +876,32 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
             }
             "ac_source" => {
                 let id = alloc_id(ref_prop, "VAC");
-                Some(Element::Vsource {
+                let source_type = inst
+                    .props
+                    .get("VELOPWL_AC_TYPE")
+                    .map(|s| s.to_ascii_lowercase())
+                    .filter(|s| s == "voltage" || s == "current")
+                    .unwrap_or_else(|| "voltage".to_string());
+                let ac_mag = inst
+                    .props
+                    .get("VELOPWL_AC_MAG")
+                    .and_then(|s| parse_si_number(s))
+                    .or_else(|| parse_si_number(val_prop))
+                    .unwrap_or(1.0)
+                    .abs()
+                    .max(1e-12);
+                let ac_phase_deg = inst
+                    .props
+                    .get("VELOPWL_AC_PHASE")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                Some(Element::AcSource {
                     id,
                     p: pin(1),
                     n: pin(2),
-                    waveform: Waveform::Dc {
-                        value: NumExpr::Number(0.0),
-                    },
+                    source_type,
+                    ac_mag,
+                    ac_phase_deg,
                 })
             }
             "vwave_v2" => {
@@ -1287,6 +1350,8 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 | Element::Comparator { id, .. }
                 | Element::SrLatch { id, .. }
                 | Element::And { id, .. }
+                | Element::AcSource { id, .. }
+                | Element::BodeProbe { id, .. }
                 | Element::NetLabel { id, .. } => id.clone(),
                 _ => String::new(),
             };
@@ -1344,6 +1409,7 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
             | Element::Inductor { p, n, .. }
             | Element::Vsource { p, n, .. }
             | Element::Isource { p, n, .. }
+            | Element::AcSource { p, n, .. }
             | Element::PwlSwitch { p, n, .. } => {
                 elec_nodes.insert(p.clone());
                 elec_nodes.insert(n.clone());
@@ -1396,6 +1462,14 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 all_signals.insert(out.clone());
                 for s in ins {
                     all_signals.insert(s.clone());
+                }
+            }
+            Element::BodeProbe { num, den, .. } => {
+                if !all_signals.contains(num) {
+                    elec_nodes.insert(num.clone());
+                }
+                if !all_signals.contains(den) {
+                    elec_nodes.insert(den.clone());
                 }
             }
             Element::NetLabel { net, .. } => {
@@ -1722,6 +1796,30 @@ Property name="TH" value="2.5" visible=0
 Property name="VOH" value="5" visible=0
 Property name="VOL" value="0" visible=0
 .EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="ac_source" description="AC Perturbation Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=120
+Segment x1=0 y1=360 x2=0 y2=480
+Arc l=-120 t=120 r=120 b=360 x1=-120 y1=240 x2=-120 y2=240
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=480 visible=0
+Property name="MODEL" value="V" visible=0
+Property name="REF" value="VAC?" visible=1
+Property name="VALUE" value="AC 1" visible=1
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="bode_probe2" description="Dual-Terminal Bode Probe" catalog="Probes" track=1
+Segment x1=0 y1=0 x2=120 y2=0
+Segment x1=240 y1=0 x2=360 y2=0
+Segment x1=120 y1=-60 x2=240 y2=-60
+Segment x1=120 y1=60 x2=240 y2=60
+Segment x1=120 y1=-60 x2=120 y2=60
+Segment x1=240 y1=-60 x2=240 y2=60
+Pin name="A" order=1 x=0 y=0 visible=0
+Pin name="B" order=2 x=360 y=0 visible=0
+Property name="REF" value="BP?" visible=1
+Property name="VALUE" value="BODE" visible=1
+.EndSymbol
 .EndSymbolLibrary
 "#;
 
@@ -1855,6 +1953,8 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
             | Element::Comparator { id, .. }
             | Element::SrLatch { id, .. }
             | Element::Gain { id, .. }
+            | Element::AcSource { id, .. }
+            | Element::BodeProbe { id, .. }
             | Element::NetLabel { id, .. } => id.as_str(),
             _ => "",
         };
@@ -2245,6 +2345,44 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                     sx_net(input, gnd)
                 ));
             }
+            Element::AcSource {
+                id,
+                p,
+                n,
+                source_type,
+                ac_mag,
+                ac_phase_deg,
+            } => {
+                let sp = sx_net(p, gnd);
+                let sn = sx_net(n, gnd);
+                let mag = ac_mag.abs().max(1e-12);
+                let model = if source_type.eq_ignore_ascii_case("current") {
+                    "I"
+                } else {
+                    "V"
+                };
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"ac_source\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"{model}\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"AC {mag}\" visible=1\nProperty name=\"VELOPWL_AC_TYPE\" value=\"{source_type}\" visible=0\nProperty name=\"VELOPWL_AC_MAG\" value=\"{mag}\" visible=0\nProperty name=\"VELOPWL_AC_PHASE\" value=\"{ac_phase_deg}\" visible=0\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                ));
+                emit_term_or_gnd(&mut out, x, y, p);
+                emit_term_or_gnd(&mut out, x, y + 480, n);
+            }
+            Element::BodeProbe {
+                id,
+                num,
+                den,
+                source,
+            } => {
+                let snum = sx_net(num, gnd);
+                let sden = sx_net(den, gnd);
+                let src_prop = source
+                    .as_deref()
+                    .map(|s| format!("Property name=\"VELOPWL_SOURCE\" value=\"{s}\" visible=0\n"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    ".Instance\nAttributes type=symbol name=\"bode_probe2\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"BODE\" visible=1\n{src_prop}Netnames pin1=\"{snum}\" pin2=\"{sden}\"\n.EndInstance\n"
+                ));
+            }
             Element::NetLabel { net, .. } => {
                 let sym = if ext == "sxcmp" { "modport" } else { "term" };
                 let snet = sx_net(net, gnd);
@@ -2408,6 +2546,30 @@ Attributes format=1.0 revision=8 name="ind" track=1
 Pin name="P" order=1 x=0 y=0 visible=0
 Pin name="N" order=2 x=480 y=0 visible=0
 .EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="ac_source" description="AC Perturbation Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=120
+Segment x1=0 y1=360 x2=0 y2=480
+Arc l=-120 t=120 r=120 b=360 x1=-120 y1=240 x2=-120 y2=240
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=480 visible=0
+Property name="MODEL" value="V" visible=0
+Property name="REF" value="VAC?" visible=1
+Property name="VALUE" value="AC 1" visible=1
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="bode_probe2" description="Dual-Terminal Bode Probe" catalog="Probes" track=1
+Segment x1=0 y1=0 x2=120 y2=0
+Segment x1=240 y1=0 x2=360 y2=0
+Segment x1=120 y1=-60 x2=240 y2=-60
+Segment x1=120 y1=60 x2=240 y2=60
+Segment x1=120 y1=-60 x2=120 y2=60
+Segment x1=240 y1=-60 x2=240 y2=60
+Pin name="A" order=1 x=0 y=0 visible=0
+Pin name="B" order=2 x=360 y=0 visible=0
+Property name="REF" value="BP?" visible=1
+Property name="VALUE" value="BODE" visible=1
+.EndSymbol
 .EndSymbolLibrary
 .Instance
 Attributes type=symbol name="res" x=0 y=0 orient=N0
@@ -2463,6 +2625,30 @@ Pin name="N" order=2 x=0 y=480 visible=0
 Attributes format=1.0 revision=8 name="buck_power_stage" track=1
 Pin name="VIN" order=1 x=0 y=0 visible=0
 Pin name="VOUT" order=2 x=480 y=0 visible=0
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="ac_source" description="AC Perturbation Source" catalog="Sources" track=1
+Segment x1=0 y1=0 x2=0 y2=120
+Segment x1=0 y1=360 x2=0 y2=480
+Arc l=-120 t=120 r=120 b=360 x1=-120 y1=240 x2=-120 y2=240
+Pin name="P" order=1 x=0 y=0 visible=0
+Pin name="N" order=2 x=0 y=480 visible=0
+Property name="MODEL" value="V" visible=0
+Property name="REF" value="VAC?" visible=1
+Property name="VALUE" value="AC 1" visible=1
+.EndSymbol
+.Symbol
+Attributes format=1.0 revision=8 name="bode_probe2" description="Dual-Terminal Bode Probe" catalog="Probes" track=1
+Segment x1=0 y1=0 x2=120 y2=0
+Segment x1=240 y1=0 x2=360 y2=0
+Segment x1=120 y1=-60 x2=240 y2=-60
+Segment x1=120 y1=60 x2=240 y2=60
+Segment x1=120 y1=-60 x2=120 y2=60
+Segment x1=240 y1=-60 x2=240 y2=60
+Pin name="A" order=1 x=0 y=0 visible=0
+Pin name="B" order=2 x=360 y=0 visible=0
+Property name="REF" value="BP?" visible=1
+Property name="VALUE" value="BODE" visible=1
 .EndSymbol
 .EndSymbolLibrary
 .Instance

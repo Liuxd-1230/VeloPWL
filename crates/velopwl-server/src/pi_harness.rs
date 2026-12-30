@@ -58,7 +58,8 @@ NEVER waste 15+ turns calling `add_element` one component at a time when buildin
 ### Proven ACOT / COT Sync-Buck Blueprint (500 kHz, 20 A, 18 V -> 1 V):\n\
 - Power stage: `V1` (`vin->gnd`), `CIN` (`vin->gnd`, esr=2mΩ), `S_HS` (`vin->sw`, signal `gate_hs`), `S_LS` (`sw->gnd`, signal `gate_ls`), `L1` (`sw->vout`, ic=`Iout`), `COUT` (`vout->gnd`, esr >= `Ton/(2*C)` for COT stability, ic=`Vout`), `Rload` (`vout->gnd`, r=`Vout/Iout`).\n\
 - Adaptive On-Time Timer: `VREF` (`vref->gnd`, value=`Vout`), `CMP_FB` (`inp:vref, inn:vout, out:cot_trig, hyst:0.002`), `SR_COT` (`set:cot_trig, reset:cot_timeout, out:gate_hs, out_bar:gate_ls`), `R_TON` (`vin->v_ton`), `C_TON` (`v_ton->gnd`, ic=0), `S_RST` (`v_ton->gnd`, on.r:0.1, signal:gate_ls`), `CMP_TON` (`inp:v_ton, inn:vout, out:cot_timeout`).\n\
-- Both Triggered POP + AC Bode (`VREF -> v(vout)`) and Transient work out of the box!";
+- Both Triggered POP + AC Bode (`VREF -> v(vout)`) and Transient work out of the box!\n\
+- Physical AC loop-injection devices (SIMPLIS-compatible): `ac_source` (`p`, `n`, `sourceType`: `\"voltage\"|\"current\"`, 0V short / 0A open in DC/POP) + dual-terminal `bode_probe` (`num`, `den`, `source`, computes exact Middlebrook `T(s) = -V(num)/V(den)`). Also supports `gvg` (Audio Susceptibility) and `zout` (Output Impedance, dBΩ).";
 
 #[derive(Debug, Deserialize)]
 pub struct PiStreamRequest {

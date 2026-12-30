@@ -400,6 +400,38 @@ pub enum Element {
         #[serde(default = "default_net_label_role")]
         role: String,
     },
+    /// Small-signal AC injection source (0 V ideal short for "voltage" or 0 A open for "current"
+    /// during large-signal Transient/POP; perturbed during AC/Bode sweep).
+    /// Matches SIMPLIS `AC_SOURCE` for Middlebrook series loop injection, Gvg, and Zout.
+    AcSource {
+        id: String,
+        p: String,
+        n: String,
+        #[serde(default = "default_ac_source_type")]
+        source_type: String,
+        #[serde(default = "default_one_f64")]
+        ac_mag: f64,
+        #[serde(default)]
+        ac_phase_deg: f64,
+    },
+    /// Dual-terminal differential Bode plot probe (matches SIMPLIS `BODE_PROBE2`).
+    /// Measures exact loop gain T(jw) = -V(num) / V(den) across a series `AcSource`
+    /// with zero circuit loading.
+    BodeProbe {
+        id: String,
+        num: String,
+        den: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+}
+
+pub fn default_ac_source_type() -> String {
+    "voltage".to_string()
+}
+
+pub fn default_one_f64() -> f64 {
+    1.0
 }
 
 pub fn default_net_label_role() -> String {
@@ -517,7 +549,9 @@ impl Element {
             | Element::SrLatch { id, .. }
             | Element::Deadtime { id, .. }
             | Element::Compensator { id, .. }
-            | Element::NetLabel { id, .. } => id,
+            | Element::NetLabel { id, .. }
+            | Element::AcSource { id, .. }
+            | Element::BodeProbe { id, .. } => id,
         }
     }
 }

@@ -5,7 +5,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use velopwl_core::ac::{sweep_control_to_output, sweep_loop_gain, sweep_vsource_to_output, AcOptions};
+use velopwl_core::ac::{
+    sweep_audio_susceptibility, sweep_bode_probe_loop_gain, sweep_control_to_output,
+    sweep_loop_gain, sweep_output_impedance, sweep_vsource_to_output, AcOptions,
+};
 use velopwl_core::metrics::Metrics;
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::{solve_pop, solve_pop_with, state_labels, PopOptions};
@@ -109,6 +112,8 @@ pub fn metrics_json(m: &Metrics) -> Value {
         "p_out_w": m.p_out_w,
         "p_loss_w": m.p_loss_w,
         "efficiency_pct": m.efficiency_pct,
+        "efficiency_valid": m.efficiency_valid,
+        "window_status": m.window_status,
         "loss_breakdown": {
             "switch_cond_w": m.loss_breakdown.switch_cond_w,
             "switch_sw_w": m.loss_breakdown.switch_sw_w,
@@ -272,7 +277,33 @@ pub fn validate_circuit(args: &Value) -> Result<Value, String> {
 }
 
 pub fn run_transient_tool(args: &Value) -> Result<Value, String> {
-    let ir = get_circuit(args)?;
+    let mut ir = get_circuit(args)?;
+    // Strictly validate optional override parameters (reject negative / non-numeric t_end/t_start/h_max!)
+    for (key_snake, key_camel) in [("t_start", "tStart"), ("t_end", "tEnd"), ("h_max", "hMax")] {
+        if let Some(raw) = args.get(key_snake).or_else(|| args.get(key_camel)) {
+            if !raw.is_null() {
+                let Some(val) = raw.as_f64() else {
+                    return Err(format!("invalid numeric argument `{key_snake}`: expected finite number"));
+                };
+                if !val.is_finite()
+                    || (key_snake == "t_start" && val < 0.0)
+                    || (key_snake != "t_start" && val <= 0.0)
+                {
+                    return Err(format!("invalid `{key_snake}` value: {val}"));
+                }
+                for a in &mut ir.analyses {
+                    if let velopwl_ir::Analysis::Transient(ta) = a {
+                        match key_snake {
+                            "t_start" => ta.t_start = val,
+                            "t_end" => ta.t_end = val,
+                            "h_max" => ta.h_max = val,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
     let diags = velopwl_ir::validate(&ir);
     if !diags.is_empty() {
         return Ok(
@@ -297,15 +328,38 @@ pub fn run_transient_tool(args: &Value) -> Result<Value, String> {
 
 pub fn run_pop_tool(args: &Value) -> Result<Value, String> {
     let ir = get_circuit(args)?;
+    let diags = velopwl_ir::validate(&ir);
+    if !diags.is_empty() {
+        return Ok(json!({
+            "converged": false,
+            "iterations": 0,
+            "metrics": null,
+            "diagnostics": diag_json(&diags)
+        }));
+    }
     let net = Netlist::from_ir(&ir).map_err(|e| format!("compile error: {e}"))?;
     let mut opt = PopOptions::default();
     if let Some(v) = args.get("tol").and_then(|v| v.as_f64()) {
+        if !(v.is_finite() && v > 0.0) {
+            return Err(format!("invalid tol: {v}"));
+        }
         opt.tol = v;
     }
     if let Some(v) = args.get("max_iter").and_then(|v| v.as_u64()) {
-        opt.max_iter = v as u32;
+        opt.max_iter = v.clamp(1, 200) as u32;
     }
-    let p = solve_pop_with(&net, &opt);
+    let mut p = solve_pop_with(&net, &opt);
+    if !p.converged && args.get("tol").is_none() {
+        let relaxed = PopOptions {
+            tol: 5.0e-3,
+            rel_tol: 1.0e-3,
+            ..opt
+        };
+        let q = solve_pop_with(&net, &relaxed);
+        if q.converged {
+            p = q;
+        }
+    }
     let stab = analyze_stability(&net, &p, None);
     let mut out = json!({
         "converged": p.converged, "iterations": p.iterations, "residual_norm": p.residual_norm,
@@ -331,6 +385,13 @@ pub fn run_pop_tool(args: &Value) -> Result<Value, String> {
 
 pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
     let ir = get_circuit(args)?;
+    let diags = velopwl_ir::validate(&ir);
+    if !diags.is_empty() {
+        return Ok(json!({
+            "converged": false,
+            "diagnostics": diag_json(&diags)
+        }));
+    }
     let net = Netlist::from_ir(&ir).map_err(|e| format!("compile error: {e}"))?;
     let mut pop = solve_pop(&net);
     if !pop.converged {
@@ -354,15 +415,37 @@ pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
     if let Some(v) = args.get("points_per_decade").and_then(|v| v.as_u64()) {
         opt.points_per_decade = v as u32;
     }
+    if !(opt.f_start.is_finite() && opt.f_stop.is_finite() && opt.f_start > 0.0 && opt.f_stop > opt.f_start) {
+        return Err(format!(
+            "invalid AC frequency range: f_start={}, f_stop={} (require 0 < f_start < f_stop)",
+            opt.f_start, opt.f_stop
+        ));
+    }
+    if opt.points_per_decade == 0 || opt.points_per_decade > 200 {
+        return Err(format!(
+            "points_per_decade must be in 1..=200 (got {})",
+            opt.points_per_decade
+        ));
+    }
+    let est_pts = ((opt.f_stop / opt.f_start).log10() * opt.points_per_decade as f64).ceil() as usize + 1;
+    if est_pts > 2000 {
+        return Err(format!(
+            "AC sweep requests {est_pts} points, exceeding maximum 2000"
+        ));
+    }
     let has_ctrl = ir.elements.iter().any(|e| {
         matches!(
             e,
-            velopwl_ir::Element::Comparator { .. } | velopwl_ir::Element::Sawtooth { .. }
+            velopwl_ir::Element::Comparator { .. }
+                | velopwl_ir::Element::Sawtooth { .. }
+                | velopwl_ir::Element::Compensator { .. }
         )
     });
     let req_mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
     let chosen = if req_mode == "auto" {
-        if has_ctrl {
+        if net.primary_bode_probe().is_some() {
+            "loop_gain"
+        } else if has_ctrl {
             "gvr"
         } else {
             "gvd"
@@ -370,19 +453,43 @@ pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
     } else {
         req_mode
     };
-    let ref_id = ir
-        .elements
-        .iter()
-        .find_map(|e| match e {
-            velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
-                Some(id.clone())
-            }
-            _ => None,
+    let source_arg = args
+        .get("source_id")
+        .or_else(|| args.get("sourceId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let out_node_arg = args
+        .get("output_node")
+        .or_else(|| args.get("outputNode"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ref_id = source_arg
+        .map(str::to_string)
+        .or_else(|| net.ac_sources.first().map(|a| a.id.clone()))
+        .or_else(|| {
+            ir.elements.iter().find_map(|e| match e {
+                velopwl_ir::Element::Vsource { id, .. }
+                    if id.to_ascii_uppercase().contains("REF") =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
         })
         .unwrap_or_else(|| "VREF".to_string());
     let ac = match chosen {
         "gvr" => sweep_vsource_to_output(&net, &pop, &ref_id, &opt),
-        "loop_gain" => sweep_loop_gain(&net, &pop, &ref_id, &opt),
+        "gvg" => sweep_audio_susceptibility(&net, &pop, source_arg, out_node_arg, &opt),
+        "zout" => sweep_output_impedance(&net, &pop, source_arg, out_node_arg, &opt),
+        "loop_gain" => {
+            if net.primary_bode_probe().is_some() {
+                sweep_bode_probe_loop_gain(&net, &pop, None, &opt)
+            } else {
+                sweep_loop_gain(&net, &pop, &ref_id, &opt)
+            }
+        }
         _ => sweep_control_to_output(&net, &pop, &opt),
     };
     let include = args
@@ -403,6 +510,8 @@ pub fn run_ac_bode_tool(args: &Value) -> Result<Value, String> {
         "resonant_peak_hz": ac.resonant_peak_hz, "max_mag_db": ac.max_mag_db,
         "fc_hz": ac.fc_hz, "phase_margin_deg": ac.phase_margin_deg,
         "gain_margin_db": ac.gain_margin_db,
+        "fsw_hz": ac.fsw_hz, "nyquist_hz": ac.nyquist_hz,
+        "aliased_beyond_nyquist": ac.aliased_beyond_nyquist,
         "stability": serde_json::to_value(&stab).unwrap_or(Value::Null),
         "diagnostics": diags
     });
@@ -578,8 +687,15 @@ pub fn analyze_stability_tool(args: &Value) -> Result<Value, String> {
             _ => None,
         })
         .unwrap_or_else(|| "VREF".to_string());
-    let opt = AcOptions::default();
-    let (mode, ac) = if has_ctrl {
+    let mut opt = AcOptions::default();
+    if let Some(per) = pop.period.or_else(|| net.switching_period()) {
+        if per > 0.0 && per.is_finite() {
+            opt.f_stop = ((1.0 / per) * 0.45).clamp(50_000.0, 250_000.0);
+        }
+    }
+    let (mode, ac) = if net.primary_bode_probe().is_some() {
+        ("loop_gain", sweep_bode_probe_loop_gain(&net, &pop, None, &opt))
+    } else if has_ctrl {
         ("loop_gain", sweep_loop_gain(&net, &pop, &ref_id, &opt))
     } else {
         ("gvd", sweep_control_to_output(&net, &pop, &opt))
