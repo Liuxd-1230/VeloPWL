@@ -43,30 +43,49 @@ export function formatTime(sec: number | null | undefined): string {
   return formatSI(sec, "s", 3);
 }
 
+const SI_UNIT_RE = /^(Hz|hz|HZ|F|H|V|A|W|s|S|Ω|ohm|Ohm|OHM|ohms|Ohms|OHMS)?$/;
+
+function siPrefixMultiplier(suf: string): number | null {
+  if (!suf) return 1;
+  if (/^meg/i.test(suf) && SI_UNIT_RE.test(suf.slice(3))) return 1e6;
+  // Case-sensitive SI prefixes so M (mega) stays distinct from m (milli).
+  // `f` is femto; a trailing `F` is the farad unit and is not stripped as femto.
+  const prefixes: Array<[string, number]> = [
+    ["G", 1e9],
+    ["M", 1e6],
+    ["k", 1e3],
+    ["K", 1e3],
+    ["m", 1e-3],
+    ["u", 1e-6],
+    ["U", 1e-6],
+    ["µ", 1e-6],
+    ["n", 1e-9],
+    ["p", 1e-12],
+    ["f", 1e-15],
+  ];
+  for (const [sym, mult] of prefixes) {
+    if (suf.startsWith(sym) && SI_UNIT_RE.test(suf.slice(sym.length))) {
+      return mult;
+    }
+  }
+  // Bare `g` / `G` already handled; allow lowercase giga only as `g` + unit, not as a unit name.
+  if (suf.startsWith("g") && SI_UNIT_RE.test(suf.slice(1))) return 1e9;
+  if (SI_UNIT_RE.test(suf)) return 1;
+  return null;
+}
+
 export function parseSIInput(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
   const direct = Number(s);
   if (Number.isFinite(direct)) return direct;
-  const m = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([a-zA-ZµΩ]+)?$/i);
+  const m = s.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-ZµΩ]+)?$/);
   if (!m) return null;
   const base = Number(m[1]);
   if (!Number.isFinite(base)) return null;
-  const suf = (m[2] ?? "").replace(/[ΩHzVAJFΩs]/gi, "").toLowerCase();
-  const mult: Record<string, number> = {
-    "": 1,
-    f: 1e-15,
-    p: 1e-12,
-    n: 1e-9,
-    u: 1e-6,
-    "µ": 1e-6,
-    m: 1e-3,
-    k: 1e3,
-    meg: 1e6,
-    g: 1e9,
-  };
-  if (suf in mult) return base * mult[suf];
-  return null;
+  const mult = siPrefixMultiplier(m[2] ?? "");
+  if (mult === null) return null;
+  return base * mult;
 }
 
 export function resolveNumExpr(

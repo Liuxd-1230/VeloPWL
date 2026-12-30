@@ -2,6 +2,7 @@
 
 pub mod datasheet;
 pub mod export;
+pub mod si;
 pub mod spice;
 pub mod sxsch;
 
