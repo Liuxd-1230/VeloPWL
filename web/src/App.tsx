@@ -258,6 +258,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [busyTransient, setBusyTransient] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const dirtyRef = useRef(false);
+  const AUTOSAVE_KEY = "velopwl.autosave.circuit";
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
 
   const [liveWs, setLiveWs] = useState(true);
@@ -516,6 +518,10 @@ export default function App() {
         setDiagnostics([...(p.diagnostics ?? []), ...(a.diagnostics ?? [])]);
         setLastLatencyMs(performance.now() - t0);
       } catch (e: any) {
+        setPop(null);
+        setAc(null);
+        setStability(null);
+        setTransient(null);
         setErr(String(e?.message ?? e));
       } finally {
         setBusy(false);
@@ -543,6 +549,24 @@ export default function App() {
       .then((list) => {
         if (!active) return;
         setExamples(list);
+        try {
+          const raw = localStorage.getItem(AUTOSAVE_KEY);
+          if (raw) {
+            const saved = JSON.parse(raw) as { circuit?: CircuitIR; overrides?: Record<string, number>; exId?: string };
+            if (saved?.circuit?.elements) {
+              setExId(saved.exId || "__custom__");
+              setCircuit(saved.circuit);
+              setOverrides(saved.overrides ?? {});
+              const trDef = defaultTracesFor(saved.circuit);
+              setTraces(trDef.traces);
+              setPaneCount(trDef.paneCount);
+              void runFullRest(saved.circuit, saved.overrides ?? {}, acOpts, collectExtraProbes(trDef.traces));
+              return;
+            }
+          }
+        } catch {
+          // ignore corrupt autosave
+        }
         if (list[0]) {
           const cir = list[0].circuit;
           const initTr = defaultTracesFor(cir);
@@ -572,7 +596,30 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [runFullRest, isPopoutScope, applyScopeSnapshot]);
+  }, [runFullRest, isPopoutScope, applyScopeSnapshot, acOpts]);
+
+  useEffect(() => {
+    if (!circuit) return;
+    dirtyRef.current = true;
+    try {
+      localStorage.setItem(
+        AUTOSAVE_KEY,
+        JSON.stringify({ circuit, overrides, exId, savedAt: Date.now() })
+      );
+    } catch {
+      // quota failures must not look like a successful save
+    }
+  }, [circuit, overrides, exId]);
+
+  useEffect(() => {
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      if (!dirtyRef.current) return;
+      ev.preventDefault();
+      ev.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
 
   const extraProbes = useMemo(() => collectExtraProbes(traces), [traces]);
   const probedExprs = useMemo(
@@ -638,6 +685,7 @@ export default function App() {
         const a = await apiAc(circuit, overrides, optsOverride);
         setAc(a);
       } catch (e: any) {
+        setAc(null);
         setErr(String(e?.message ?? e));
       } finally {
         setBusy(false);
@@ -656,6 +704,7 @@ export default function App() {
         setTransient(tr);
         setScopeSource("transient");
       } catch (e: any) {
+        setTransient(null);
         setErr(String(e?.message ?? e));
       } finally {
         setBusyTransient(false);
@@ -971,9 +1020,9 @@ export default function App() {
       for (const [id, p] of Object.entries(positions)) {
         layout[id] = { ...(layout[id] ?? {}), x: p.x, y: p.y };
       }
-      setCircuit({ ...circuit, layout });
+      commitCircuitEdit({ ...circuit, layout });
     },
-    [circuit]
+    [circuit, commitCircuitEdit]
   );
 
   const handleResetLayout = useCallback(() => {
@@ -1016,11 +1065,25 @@ export default function App() {
     [circuit, commitCircuitEdit]
   );
 
+  const wireOffsetBaseRef = useRef<CircuitIR | null>(null);
   const handleWireOffsetChange = useCallback(
     (edgeId: string, nextOffset: number) => {
-      setCircuit((prev) => (prev ? updateWireOffsetInCircuit(prev, edgeId, nextOffset) : prev));
+      setCircuit((prev) => {
+        if (!prev) return prev;
+        if (!wireOffsetBaseRef.current) wireOffsetBaseRef.current = prev;
+        return updateWireOffsetInCircuit(prev, edgeId, nextOffset);
+      });
     },
     []
+  );
+  const handleWireOffsetCommit = useCallback(
+    (edgeId: string, nextOffset: number) => {
+      const base = wireOffsetBaseRef.current ?? circuit;
+      wireOffsetBaseRef.current = null;
+      if (!base) return;
+      commitCircuitEdit(updateWireOffsetInCircuit(base, edgeId, nextOffset));
+    },
+    [circuit, commitCircuitEdit]
   );
 
   const handleGroupSubcircuit = useCallback(
@@ -2148,6 +2211,7 @@ export default function App() {
               onDeleteElements={handleDeleteElements}
               onDuplicateElements={handleDuplicateElements}
               onWireOffsetChange={handleWireOffsetChange}
+              onWireOffsetCommit={handleWireOffsetCommit}
               onGroupSubcircuit={handleGroupSubcircuit}
               onToggleSubcircuit={handleToggleSubcircuit}
               onUngroupSubcircuit={handleUngroupSubcircuit}
@@ -2334,6 +2398,12 @@ export default function App() {
         onClose={() => setShowImport(false)}
         onLoadCircuit={handleLoadCircuit}
         onAppendElements={handleAppendElements}
+        onImportFailed={() => {
+          setPop(null);
+          setAc(null);
+          setStability(null);
+          setTransient(null);
+        }}
       />
 
       <JsonEditorDialog

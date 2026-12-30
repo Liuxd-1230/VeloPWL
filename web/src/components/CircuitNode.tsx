@@ -482,10 +482,10 @@ function HorizontalSymbolSvg({ kind }: { kind: string }) {
 }
 
 function handleYFor(idx: number, count: number): number {
-  const CENTER_Y = 42; // 4px pad + 18px top label + 2px gap + 18px SVG centerline
+  const CENTER_Y = 40; // 8px-grid: 4px pad + 16px top label + 2px gap + 18px SVG centerline
   if (count <= 1) return CENTER_Y;
   if (count === 2) return idx === 0 ? CENTER_Y - 8 : CENTER_Y + 8;
-  const span = Math.min(34, (count - 1) * 11);
+  const span = Math.min(32, (count - 1) * 16);
   return CENTER_Y - span / 2 + (idx * span) / (count - 1);
 }
 
@@ -581,9 +581,9 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
 
     const topHandleStyle =
       effTopSide === "top"
-        ? { left: 22, top: 0 }
+        ? { left: 24, top: 0 }
         : effTopSide === "bottom"
-          ? { left: 22, bottom: 0 }
+          ? { left: 24, bottom: 0 }
           : effTopSide === "right"
             ? { right: 0, top: "50%" }
             : { left: 0, top: "50%" };
@@ -615,7 +615,7 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
             id={`pin:${leftPort.id}`}
             position={SIDE_TO_POS[effLeftSide]}
             className="shandle gate-handle"
-            style={effLeftSide === "left" || effLeftSide === "right" ? { top: 28 } : { left: 22 }}
+            style={effLeftSide === "left" || effLeftSide === "right" ? { top: 32 } : { left: 24 }}
             title={`控制端口 ${leftPort.id}`}
           />
         )}
@@ -632,15 +632,18 @@ export function CircuitNode({ id, data, selected }: NodeProps) {
             vertTransform
               ? {
                   transform: vertTransform,
-                  transformOrigin: "22px 37px",
-                  width: 44,
-                  height: 74,
+                  transformOrigin: "24px 40px",
+                  width: 48,
+                  height: 80,
                   display: "flex",
+                  justifyContent: "center",
                 }
               : undefined
           }
         >
-          <VerticalGndSymbolSvg kind={d.element.kind} diodePointsUp={diodePointsUp} />
+          <div style={{ width: 48, height: 80, display: "flex", justifyContent: "center" }}>
+            <VerticalGndSymbolSvg kind={d.element.kind} diodePointsUp={diodePointsUp} />
+          </div>
         </div>
 
         <div className="snode-vert-meta">

@@ -95,6 +95,7 @@ interface SchematicCanvasProps {
     layout: Record<string, ElementLayout>
   ) => string[];
   onWireOffsetChange: (edgeId: string, nextOffset: number) => void;
+  onWireOffsetCommit?: (edgeId: string, nextOffset: number) => void;
   onGroupSubcircuit: (memberIds: string[], name?: string) => void;
   onToggleSubcircuit: (groupId: string) => void;
   onUngroupSubcircuit: (groupId: string) => void;
@@ -129,6 +130,7 @@ export function SchematicCanvas({
   onDeleteElements,
   onDuplicateElements,
   onWireOffsetChange,
+  onWireOffsetCommit,
   onGroupSubcircuit,
   onToggleSubcircuit,
   onUngroupSubcircuit,
@@ -211,7 +213,7 @@ export function SchematicCanvas({
     });
   }, [lastAddedId]);
 
-  const { nodes: computedNodes, edges } = useMemo(
+  const { nodes: computedNodes, edges: rawEdges } = useMemo(
     () =>
       buildCircuitGraph(
         circuit,
@@ -243,6 +245,14 @@ export function SchematicCanvas({
       customPos,
       onWireOffsetChange,
     ]
+  );
+  const edges = useMemo(
+    () =>
+      rawEdges.map((e) => ({
+        ...e,
+        data: e.data ? { ...e.data, onWireOffsetCommit } : e.data,
+      })),
+    [rawEdges, onWireOffsetCommit]
   );
 
   const [nodes, setNodes] = useState<AnySchematicNode[]>(computedNodes);
@@ -375,7 +385,10 @@ export function SchematicCanvas({
       const batch: Record<string, { x: number; y: number }> = {};
       for (const n of draggedNodes) {
         if (!n.id.startsWith("__junc_")) {
-          batch[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+          batch[n.id] = {
+            x: Math.round(n.position.x / 8) * 8,
+            y: Math.round(n.position.y / 8) * 8,
+          };
         }
       }
       if (Object.keys(batch).length > 0) {
@@ -518,7 +531,10 @@ export function SchematicCanvas({
           const batch: Record<string, { x: number; y: number }> = {};
           for (const n of selNodes) {
             if (!n.id.startsWith("__junc_")) {
-              batch[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+              batch[n.id] = {
+            x: Math.round(n.position.x / 8) * 8,
+            y: Math.round(n.position.y / 8) * 8,
+          };
             }
           }
           if (Object.keys(batch).length > 0) onCommitPositions(batch);

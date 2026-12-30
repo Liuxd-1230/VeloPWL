@@ -1,22 +1,35 @@
 {
   "schemaVersion": "0.1.0",
   "meta": {
-    "name": "m7-flyback-48v12v-ccm",
+    "name": "Flyback 48V→12V CCM",
     "description": "48V -> 12V isolated Flyback converter in CCM using native coupled Transformer (Lm, N=0.25, DCR) with RHPZ",
-    "tags": ["m7", "flyback", "isolated", "transformer", "ccm", "rhpz"]
+    "tags": [
+      "m7",
+      "flyback",
+      "isolated",
+      "transformer",
+      "ccm",
+      "rhpz"
+    ]
   },
   "parameters": {
-    "Vin": 48.0,
+    "Vin": 48,
     "D": 0.5,
-    "fsw": 100000.0,
+    "fsw": 100000,
     "N": 0.25,
-    "Lm": 250e-6,
+    "Lm": 0.00025,
     "Rdcr": 0.04,
-    "C": 220e-6,
+    "C": 0.00022,
     "Resr": 0.04,
-    "Rload": 6.0
+    "Rload": 6
   },
-  "nodes": ["gnd", "vin", "sw", "sec", "vout"],
+  "nodes": [
+    "gnd",
+    "vin",
+    "sw",
+    "sec",
+    "vout"
+  ],
   "ground": "gnd",
   "signals": [],
   "elements": [
@@ -25,7 +38,10 @@
       "kind": "vsource",
       "p": "vin",
       "n": "gnd",
-      "waveform": { "type": "dc", "value": "$Vin" }
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
     },
     {
       "id": "TX1",
@@ -37,16 +53,25 @@
       "n_ratio": "$N",
       "lm": "$Lm",
       "dcr": "$Rdcr",
-      "ic": 0.0
+      "ic": 0
     },
     {
       "id": "S1",
       "kind": "pwl_switch",
       "p": "sw",
       "n": "gnd",
-      "on": { "r": 0.05 },
-      "off": { "r": 1e7 },
-      "control": { "type": "clock", "freq": "$fsw", "duty": "$D", "phaseDeg": 0.0 }
+      "on": {
+        "r": 0.05
+      },
+      "off": {
+        "r": 10000000
+      },
+      "control": {
+        "type": "clock",
+        "freq": "$fsw",
+        "duty": "$D",
+        "phaseDeg": 0
+      }
     },
     {
       "id": "D1",
@@ -55,7 +80,7 @@
       "cathode": "vout",
       "vf": 0.4,
       "ron": 0.02,
-      "roff": 1e8
+      "roff": 100000000
     },
     {
       "id": "C1",
@@ -63,7 +88,7 @@
       "p": "vout",
       "n": "gnd",
       "c": "$C",
-      "ic": 0.0,
+      "ic": 0,
       "esr": "$Resr"
     },
     {
@@ -83,7 +108,38 @@
       "hMin": 1e-12,
       "hMax": 1e-7,
       "metricsWindowCycles": 4,
-      "probes": ["v(vout)", "i(TX1)", "v(sw)", "v(sec)"]
+      "probes": [
+        "v(vout)",
+        "i(TX1)",
+        "v(sw)",
+        "v(sec)"
+      ]
     }
-  ]
+  ],
+  "layout": {
+    "V1": {
+      "x": 72,
+      "y": 96
+    },
+    "TX1": {
+      "x": 240,
+      "y": 56
+    },
+    "S1": {
+      "x": 200,
+      "y": 192
+    },
+    "D1": {
+      "x": 416,
+      "y": 56
+    },
+    "C1": {
+      "x": 552,
+      "y": 96
+    },
+    "R1": {
+      "x": 744,
+      "y": 96
+    }
+  }
 }

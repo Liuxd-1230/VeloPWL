@@ -509,8 +509,14 @@ export function WaveformDock({
     return [xs, cur];
   }, [ac, compDesignerOpen, predictedLoop]);
 
-  const isZoutMode = (ac?.mode ?? acOpts.mode) === "zout";
+  const acModeNow = ac?.mode ?? acOpts.mode;
+  const isZoutMode = acModeNow === "zout";
+  const isGvgMode = acModeNow === "gvg";
   const magUnit = isZoutMode ? "dBΩ" : "dB";
+  const peakPoint = ac?.points?.length
+    ? ac.points.reduce((best, p) => (p.magDb > best.magDb ? p : best), ac.points[0])
+    : null;
+  const dbToLin = (db: number) => Math.pow(10, db / 20);
 
   const bodeMagSeries = useMemo<ChartSeriesSpec[]>(
     () =>
@@ -1658,35 +1664,73 @@ export function WaveformDock({
                     </strong>
                   </div>
                   <div className="metric-card">
-                    <span className="m-label">{isZoutMode ? "低频阻抗 Zdc" : "DC 增益"}</span>
+                    <span className="m-label">
+                      {isZoutMode ? "低频阻抗 Zdc" : isGvgMode ? "DC 音频抑制" : "DC 增益"}
+                    </span>
                     <strong className="m-val numeric">
-                      {ac ? `${ac.dcGainDb.toFixed(2)} ${magUnit}` : "—"}
-                    </strong>
-                  </div>
-                  <div className="metric-card">
-                    <span className="m-label">谐振峰 f0</span>
-                    <strong className="m-val numeric">
-                      {ac?.resonantPeakHz ? formatFreq(ac.resonantPeakHz) : "—"}
-                    </strong>
-                  </div>
-                  <div className="metric-card">
-                    <span className="m-label">穿越频率 fc</span>
-                    <strong className="m-val numeric">
-                      {ac?.fcHz ? formatFreq(ac.fcHz) : "—"}
-                    </strong>
-                  </div>
-                  <div className="metric-card">
-                    <span className="m-label">相位 / 增益裕度</span>
-                    <strong className="m-val numeric">
-                      {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
-                        ? `${ac.phaseMarginDeg.toFixed(1)}°`
-                        : "—"}{" "}
-                      /{" "}
-                      {ac?.gainMarginDb !== null && ac?.gainMarginDb !== undefined
-                        ? `${ac.gainMarginDb.toFixed(1)} dB`
+                      {ac
+                        ? isZoutMode
+                          ? `${dbToLin(ac.dcGainDb).toFixed(3)} Ω (${ac.dcGainDb.toFixed(2)} dBΩ)`
+                          : `${ac.dcGainDb.toFixed(2)} ${magUnit}`
                         : "—"}
                     </strong>
                   </div>
+                  <div className="metric-card">
+                    <span className="m-label">{isZoutMode ? "峰值阻抗频率" : "谐振峰 f0"}</span>
+                    <strong className="m-val numeric">
+                      {isZoutMode
+                        ? peakPoint
+                          ? formatFreq(peakPoint.freqHz)
+                          : "—"
+                        : ac?.resonantPeakHz
+                          ? formatFreq(ac.resonantPeakHz)
+                          : "—"}
+                    </strong>
+                  </div>
+                  {isZoutMode ? (
+                    <div className="metric-card">
+                      <span className="m-label">峰值输出阻抗 Zout,max</span>
+                      <strong className="m-val numeric">
+                        {peakPoint
+                          ? `${dbToLin(peakPoint.magDb).toFixed(3)} Ω @ ${formatFreq(peakPoint.freqHz)}`
+                          : ac
+                            ? `${dbToLin(ac.maxMagDb).toFixed(3)} Ω`
+                            : "—"}
+                      </strong>
+                    </div>
+                  ) : isGvgMode ? (
+                    <div className="metric-card">
+                      <span className="m-label">峰值音频抑制</span>
+                      <strong className="m-val numeric">
+                        {peakPoint
+                          ? `${peakPoint.magDb.toFixed(2)} dB @ ${formatFreq(peakPoint.freqHz)}`
+                          : ac
+                            ? `${ac.maxMagDb.toFixed(2)} dB`
+                            : "—"}
+                      </strong>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="metric-card">
+                        <span className="m-label">穿越频率 fc</span>
+                        <strong className="m-val numeric">
+                          {ac?.fcHz ? formatFreq(ac.fcHz) : "—"}
+                        </strong>
+                      </div>
+                      <div className="metric-card">
+                        <span className="m-label">相位 / 增益裕度</span>
+                        <strong className="m-val numeric">
+                          {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
+                            ? `${ac.phaseMarginDeg.toFixed(1)}°`
+                            : "—"}{" "}
+                          /{" "}
+                          {ac?.gainMarginDb !== null && ac?.gainMarginDb !== undefined
+                            ? `${ac.gainMarginDb.toFixed(1)} dB`
+                            : "—"}
+                        </strong>
+                      </div>
+                    </>
+                  )}
                 </aside>
               ))}
             </>

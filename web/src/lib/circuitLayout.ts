@@ -59,6 +59,7 @@ export interface CircuitEdgeData extends Record<string, unknown> {
   obstacles?: RouteBox[];
   verticalCrossings?: Array<{ x: number; y1: number; y2: number; net: string }>;
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
+  onWireOffsetCommit?: (edgeId: string, nextOffset: number) => void;
 }
 
 const CONTROL_KINDS = new Set([
@@ -81,6 +82,7 @@ const CONTROL_KINDS = new Set([
 
 export function isControlElement(el: CircuitElement): boolean {
   if (CONTROL_KINDS.has(el.kind)) return true;
+  if (el.kind === "bode_probe" || el.kind === "ac_source") return true;
   const uid = el.id.toUpperCase();
   if (
     el.kind === "vsource" &&
@@ -95,6 +97,67 @@ export function isControlElement(el: CircuitElement): boolean {
     return true;
   }
   return false;
+}
+
+/** 8px minor / 16px major schematic grid. */
+export const SCH_GRID = 8;
+export const RAIL_Y = 96;
+export const VERT_W = 48;
+export const VERT_H = 80;
+export const VERT_CENTER_X = 24;
+export const HORIZ_W = 96;
+export const HORIZ_H = 80;
+export const HORIZ_CENTER_OFFSET = 40;
+export const VERT_DROP_Y = RAIL_Y;
+export const CTRL_Y = 336;
+export const COL_STEP = 192;
+export const CTRL_COL_STEP = 320;
+export const CTRL_ROW_STEP = 128;
+export const JUNC_SIZE = 16;
+
+export function snapToGrid(v: number, grid = SCH_GRID): number {
+  return Math.round(v / grid) * grid;
+}
+
+export function estimateTextWidth(text: string, pxPerChar = 7): number {
+  return Math.max(24, Math.ceil((text?.length ?? 0) * pxPerChar));
+}
+
+export function elementBoundingBox(
+  id: string,
+  pos: { x: number; y: number },
+  data: Pick<CircuitNodeData, "isVerticalGnd" | "primaryValue" | "secondaryInfo" | "element">
+): { id: string; x: number; y: number; w: number; h: number } {
+  if (data.isVerticalGnd) {
+    const labelW = Math.max(
+      estimateTextWidth(data.element.id),
+      estimateTextWidth(data.primaryValue, 6),
+      data.secondaryInfo.includes("ESR") || data.secondaryInfo.includes("DCR") || data.secondaryInfo.includes("ESL")
+        ? estimateTextWidth(data.secondaryInfo, 6)
+        : 0
+    );
+    const parasiticH =
+      data.secondaryInfo.includes("ESR") || data.secondaryInfo.includes("DCR") || data.secondaryInfo.includes("ESL")
+        ? 16
+        : 0;
+    return {
+      id,
+      x: pos.x,
+      y: pos.y,
+      w: VERT_W + 8 + labelW,
+      h: VERT_H + parasiticH,
+    };
+  }
+  const textW = Math.max(
+    HORIZ_W,
+    estimateTextWidth(data.element.id) + 16,
+    estimateTextWidth(data.primaryValue, 6) + 16
+  );
+  const parasiticH =
+    data.secondaryInfo.includes("ESR") || data.secondaryInfo.includes("DCR") || data.secondaryInfo.includes("ESL")
+      ? 16
+      : 0;
+  return { id, x: pos.x, y: pos.y, w: textW, h: HORIZ_H + parasiticH };
 }
 
 export function getElementPins(el: CircuitElement, ground: string): {
@@ -386,13 +449,6 @@ function getProbeMeta(
   return {};
 }
 
-// Exact pixel constants matching CircuitNode.tsx so wires are mathematically 0px-skew straight!
-const RAIL_Y = 86;
-const HORIZ_CENTER_OFFSET = 42; // 4px pad + 18px label + 2px gap + 18px SVG center
-const VERT_CENTER_X = 22;
-const VERT_DROP_Y = RAIL_Y + 34;
-const CTRL_Y = 312; // Leaves spacious 118px central routing corridor (y=204..272) between Power and Control!
-
 export function buildCircuitGraph(
   circuit: CircuitIR | null,
   overrides: Record<string, number>,
@@ -481,47 +537,50 @@ export function buildCircuitGraph(
   // Shift downstream columns cleanly right whenever multiple input shunts (e.g. V1 + CIN) exist
   // so auxiliary series elements (e.g. ACOT R_TON) never overlap CIN.
   const hasTransformer = powerEls.some((e) => e.kind === "transformer");
-  const inputExtraSpread = Math.max(0, inputShunts.length - 1) * 104;
-  const extraMidSpread = Math.max(0, midShunts.length - 1) * 115;
+  const inputExtraSpread = Math.max(0, inputShunts.length - 1) * 128;
+  const extraMidSpread = Math.max(0, midShunts.length - 1) * 160;
   inputShunts.forEach((el, i) => {
-    const cx = 84 + i * 108;
-    positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+    const cx = 96 + i * 112;
+    positions.set(el.id, { x: snapToGrid(cx - VERT_CENTER_X), y: VERT_DROP_Y });
   });
   seriesStage1.forEach((el, i) => {
-    const xPos = hasTransformer ? 235 + inputExtraSpread : 176 + inputExtraSpread;
-    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 96 });
+    const xPos = hasTransformer ? 240 + inputExtraSpread : 192 + inputExtraSpread;
+    positions.set(el.id, { x: snapToGrid(xPos), y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 96 });
   });
   midShunts.forEach((el, i) => {
     if (hasTransformer) {
       // Flyback primary low-side switch sits cleanly under primary side of TX1 (no crossing with secondary sec rail!)
-      const cx = 175 + inputExtraSpread + i * 100;
-      positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y + 30 });
+      const cx = 224 + inputExtraSpread + i * 128;
+      positions.set(el.id, { x: snapToGrid(cx - VERT_CENTER_X), y: VERT_DROP_Y + 96 });
     } else {
-      const cx = 340 + inputExtraSpread + i * 115;
-      positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+      const cx = 384 + inputExtraSpread + i * 160;
+      positions.set(el.id, { x: snapToGrid(cx - VERT_CENTER_X), y: VERT_DROP_Y });
     }
   });
   seriesStage2.forEach((el, i) => {
     const xPos = hasTransformer
-      ? 395 + inputExtraSpread
+      ? 416 + inputExtraSpread
       : midShunts.length > 0
-        ? 420 + inputExtraSpread + extraMidSpread
-        : 330 + inputExtraSpread;
-    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 96 });
+        ? 512 + inputExtraSpread + extraMidSpread
+        : 384 + inputExtraSpread;
+    positions.set(el.id, { x: snapToGrid(xPos), y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 96 });
   });
   const outStartX = hasTransformer
-    ? 560 + inputExtraSpread
+    ? 576 + inputExtraSpread
     : midShunts.length > 0
-      ? 590 + inputExtraSpread + extraMidSpread
+      ? 672 + inputExtraSpread + extraMidSpread
       : seriesStage2.length > 0
-        ? 500 + inputExtraSpread
-        : 356 + inputExtraSpread;
+        ? 576 + inputExtraSpread
+        : 416 + inputExtraSpread;
   outShunts.forEach((el, i) => {
-    const cx = outStartX + i * 145;
-    positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
+    const cx = outStartX + i * COL_STEP;
+    positions.set(el.id, { x: snapToGrid(cx - VERT_CENTER_X), y: VERT_DROP_Y });
   });
   otherPower.forEach((el, i) => {
-    positions.set(el.id, { x: outStartX + (outShunts.length + i) * 145, y: RAIL_Y - HORIZ_CENTER_OFFSET });
+    positions.set(el.id, {
+      x: snapToGrid(outStartX + (outShunts.length + i) * COL_STEP),
+      y: RAIL_Y - HORIZ_CENTER_OFFSET,
+    });
   });
 
   // Control & Digital Logic DAG layout below power stage
@@ -588,15 +647,58 @@ export function buildCircuitGraph(
         return bary(a) - bary(b);
       });
     }
-    list.forEach((el, idx) => {
-      const shunt = isShuntToGround(el, gnd);
-      if (shunt) {
-        const cx = 84 + d * 184;
-        positions.set(el.id, { x: cx - VERT_CENTER_X, y: CTRL_Y + 24 + idx * 124 });
-      } else {
-        positions.set(el.id, { x: 64 + d * 184, y: CTRL_Y - HORIZ_CENTER_OFFSET + idx * 124 });
-      }
+    // Place same-depth control parts in a 2-D cluster: shunt sources that share a net
+    // sit side-by-side so high-fanout nets (clk/vref/pwm) never pierce a vertical stack.
+    const shunts = list.filter((el) => isShuntToGround(el, gnd));
+    const blocks = list.filter((el) => !isShuntToGround(el, gnd));
+    const shuntNets = new Map<string, CircuitElement[]>();
+    for (const el of shunts) {
+      const pins = getElementPins(el, gnd);
+      const net = pins.elecNodes.find((n) => n !== gnd) ?? el.id;
+      if (!shuntNets.has(net)) shuntNets.set(net, []);
+      shuntNets.get(net)!.push(el);
+    }
+    let shuntRow = 0;
+    for (const group of shuntNets.values()) {
+      group.forEach((el, col) => {
+        const cx = 96 + d * CTRL_COL_STEP + col * 112;
+        positions.set(el.id, {
+          x: snapToGrid(cx - VERT_CENTER_X),
+          y: CTRL_Y + shuntRow * CTRL_ROW_STEP,
+        });
+      });
+      shuntRow += 1;
+    }
+    blocks.forEach((el, idx) => {
+      const row = shuntRow + idx;
+      positions.set(el.id, {
+        x: snapToGrid(80 + d * CTRL_COL_STEP),
+        y: CTRL_Y - HORIZ_CENTER_OFFSET + row * CTRL_ROW_STEP,
+      });
     });
+  }
+
+  // Loop Bode Kit: keep VAC/BP on the feedback path instead of dumping them on the power rail.
+  const summers = circuit.elements.filter((e) => e.kind === "summer" || e.kind === "compensator");
+  const fbAnchor = summers[0] ? positions.get(summers[0].id) : undefined;
+  const powerXs = powerEls.map((e) => positions.get(e.id)?.x ?? 0);
+  const rightPower = Math.max(640, ...powerXs);
+  const maxCtrlX = Math.max(
+    640,
+    ...circuit.elements
+      .filter((e) => isControlElement(e) && e.kind !== "ac_source" && e.kind !== "bode_probe")
+      .map((e) => positions.get(e.id)?.x ?? 0)
+  );
+  for (const el of circuit.elements) {
+    if (el.kind === "ac_source") {
+      positions.set(el.id, { x: snapToGrid(rightPower + 192), y: RAIL_Y - HORIZ_CENTER_OFFSET });
+    }
+    if (el.kind === "bode_probe") {
+      positions.set(el.id, {
+        x: snapToGrid(Math.max(rightPower, maxCtrlX) + 192),
+        y: CTRL_Y - HORIZ_CENTER_OFFSET,
+      });
+    }
   }
 
   // Helper to get current placed position of an element (transient drag > persisted layout > auto-layout)
@@ -747,12 +849,9 @@ export function buildCircuitGraph(
     .filter((n) => n.type === "circuit" || n.type === "subcircuit")
     .map((n) => {
       if (n.type === "subcircuit") {
-        return { id: n.id, x: n.position.x, y: n.position.y, w: 152, h: 80 };
+        return { id: n.id, x: n.position.x, y: n.position.y, w: 160, h: 80 };
       }
-      const cd = n.data as CircuitNodeData;
-      return cd.isVerticalGnd
-        ? { id: n.id, x: n.position.x, y: n.position.y, w: 44, h: 74 }
-        : { id: n.id, x: n.position.x, y: n.position.y, w: 84, h: 72 };
+      return elementBoundingBox(n.id, n.position, n.data as CircuitNodeData);
     });
 
   // Collect vertical drop wire segments for SVG bridge jump arcs on perpendicular crossings
@@ -820,6 +919,13 @@ export function buildCircuitGraph(
   }
 
   const nodePosOf = (id: string) => groupPositions.get(id) ?? posOf(id);
+  const committedPosOf = (id: string) => {
+    const lay = circuit.layout?.[id];
+    if (lay && typeof lay.x === "number" && typeof lay.y === "number") {
+      return { x: lay.x, y: lay.y };
+    }
+    return positions.get(id) ?? nodePosOf(id);
+  };
 
   // Track primary junction node per net so control feedback wires tap cleanly off the rail dot!
   const netTapNode = new Map<string, { id: string; handle: string }>();
@@ -896,13 +1002,13 @@ export function buildCircuitGraph(
       const swPos = nodePosOf(swM.nodeId);
       const txPos = nodePosOf(txM.nodeId);
       const cornerX = swPos.x + VERT_CENTER_X;
-      const cornerY = txPos.y + HORIZ_CENTER_OFFSET + 8;
+      const cornerY = snapToGrid(txPos.y + HORIZ_CENTER_OFFSET + 8);
       const jId = `__junc_${netName}_tx`;
       const stBase = makeNetEdgeStyle(netName, false);
       nodes.push({
         id: jId,
         type: "junction",
-        position: { x: cornerX - 5, y: cornerY - 5 },
+        position: { x: cornerX - JUNC_SIZE / 2, y: cornerY - JUNC_SIZE / 2 },
         draggable: false,
         selectable: false,
         data: { netName, isBode: stBase.isBodeNode, isProbed: stBase.isNetProbed },
@@ -948,7 +1054,22 @@ export function buildCircuitGraph(
       continue;
     }
 
-    const railY = sorted.every((m) => isControlElement(m.el)) ? CTRL_Y : RAIL_Y;
+    const powerMembers = sorted.filter(
+      (m) => m.isGroup || !isControlElement(m.el) || m.el.kind === "ac_source"
+    );
+    const railMembers = powerMembers.length > 0 ? powerMembers : sorted;
+    const horizPinYs = railMembers
+      .filter((m) => !m.isVert)
+      .map((m) => snapToGrid(committedPosOf(m.nodeId).y + HORIZ_CENTER_OFFSET));
+    const vertPinYs = railMembers.filter((m) => m.isVert).map((m) => snapToGrid(committedPosOf(m.nodeId).y));
+    const railY =
+      horizPinYs.length > 0
+        ? horizPinYs.slice().sort((a, b) => a - b)[Math.floor(horizPinYs.length / 2)]
+        : vertPinYs.length > 0
+          ? vertPinYs.slice().sort((a, b) => a - b)[Math.floor(vertPinYs.length / 2)]
+          : sorted.every((m) => isControlElement(m.el))
+            ? CTRL_Y
+            : RAIL_Y;
     const isNetProbed = probedExprs.has(`v(${netName})`);
     const isBodeNode = showAcMarkers && acVisual?.outputNode === netName;
 
@@ -960,8 +1081,9 @@ export function buildCircuitGraph(
       const p = nodePosOf(m.nodeId);
       if (m.isVert) {
         const cx = p.x + VERT_CENTER_X;
+        const pinY = snapToGrid(p.y);
         const jId = `__junc_${netName}_${jIdx++}`;
-        const jPos = customPositions?.[jId] ?? { x: cx - 5, y: railY - 5 };
+        const jPos = customPositions?.[jId] ?? { x: cx - JUNC_SIZE / 2, y: railY - JUNC_SIZE / 2 };
         nodes.push({
           id: jId,
           type: "junction",
@@ -973,17 +1095,23 @@ export function buildCircuitGraph(
         const dropEid = `net-${netName}-${jId}-${m.nodeId}`;
         const isSel = selectedEdgeId === dropEid;
         const st = makeNetEdgeStyle(netName, isSel);
-        verticalCrossings.push({ x: cx, y1: railY, y2: p.y, net: netName });
+        verticalCrossings.push({ x: cx, y1: railY, y2: pinY, net: netName });
         addEdge({
           id: dropEid,
           source: jId,
-          sourceHandle: "bottom",
+          sourceHandle: pinY < railY ? "top" : "bottom",
           target: m.nodeId,
           targetHandle: m.pinHandle,
           type: "orthogonal",
           selected: isSel,
           className: isSel ? "edge-selected" : undefined,
-          data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(dropEid), onWireOffsetChange },
+          data: {
+            edgeKind: "net",
+            netName,
+            wireOffset: wireOffsetOf(dropEid),
+            corridorY: pinY !== railY && pinY < railY ? pinY : undefined,
+            onWireOffsetChange,
+          },
           interactionWidth: 20,
           style: { stroke: st.stroke, strokeWidth: st.strokeWidth },
         });
@@ -996,24 +1124,34 @@ export function buildCircuitGraph(
           nodeId: m.nodeId,
           leftHandle: m.pinHandle,
           rightHandle: m.pinHandle,
-          x: p.x + 40,
+          x: p.x + HORIZ_W / 2,
         });
       }
     }
 
-    // Connect bus anchors horizontally left-to-right along railY (dead-straight horizontal line!)
-    busAnchors.sort((a, b) => a.x - b.x);
+    // Keep bus order stable by committed/auto X so swapping a dragged part does not
+    // jump the feedback tap onto a different shunt.
+    const layoutXOf = (id: string) => {
+      const lay = circuit.layout?.[id];
+      if (lay && typeof lay.x === "number") return lay.x;
+      return positions.get(id)?.x ?? nodePosOf(id).x;
+    };
+    busAnchors.sort((a, b) => {
+      const ax = a.nodeId.startsWith("__junc_") ? a.x : layoutXOf(a.nodeId);
+      const bx = b.nodeId.startsWith("__junc_") ? b.x : layoutXOf(b.nodeId);
+      return ax - bx;
+    });
     // If any control element senses this power rail (e.g. vout feedback), tap from a clean right-end rail stub
     // past the last shunt so the feedback drop NEVER slices through C1 or R1!
     const isSensedByControl = circuit.elements.some((e) => {
       if (!isControlElement(e)) return false;
       return getElementPins(e, gnd).signalInputs.includes(netName);
     });
-    if (isSensedByControl && busAnchors.length > 0 && railY === RAIL_Y) {
+    if (isSensedByControl && busAnchors.length > 0) {
       const lastA = busAnchors[busAnchors.length - 1];
-      const tapX = lastA.x + 56;
+      const tapX = snapToGrid(lastA.x + 128);
       const tapId = `__junc_${netName}_tap`;
-      const tapPos = customPositions?.[tapId] ?? { x: tapX - 5, y: railY - 5 };
+      const tapPos = customPositions?.[tapId] ?? { x: tapX - JUNC_SIZE / 2, y: railY - JUNC_SIZE / 2 };
       nodes.push({
         id: tapId,
         type: "junction",
@@ -1059,12 +1197,12 @@ export function buildCircuitGraph(
       if (m.isVert) {
         const p = nodePosOf(m.nodeId);
         const cx = p.x + VERT_CENTER_X;
-        const railY = isControlElement(m.el) ? CTRL_Y : RAIL_Y;
+        const railY = snapToGrid(p.y);
         const jId = `__junc_${netName}_0`;
         nodes.push({
           id: jId,
           type: "junction",
-          position: { x: cx - 5, y: railY - 5 },
+          position: { x: cx - JUNC_SIZE / 2, y: railY - JUNC_SIZE / 2 },
           draggable: false,
           selectable: false,
           data: { netName, isBode: false, isProbed: probedExprs.has(`v(${netName})`) },
@@ -1090,18 +1228,30 @@ export function buildCircuitGraph(
   // Control & Logic Signal Edges with dedicated Central & Lower Track-Allocated Corridors (ZERO tangles!)
   const midTracks = new TrackAllocator();
   const lowTracks = new TrackAllocator();
-  const powerMaxY = obstacles
-    .filter((b) => {
-      const el = circuit.elements.find((e) => e.id === b.id);
-      return el && !isControlElement(el);
-    })
-    .reduce((m, b) => Math.max(m, b.y + b.h), 194);
-  const ctrlMaxY = obstacles
-    .filter((b) => {
-      const el = circuit.elements.find((e) => e.id === b.id);
-      return el && isControlElement(el);
-    })
-    .reduce((m, b) => Math.max(m, b.y + b.h), CTRL_Y + 64);
+  // Corridor Y is derived from committed/auto layout, never from live drag positions,
+  // so moving R1/L1 cannot shove unrelated gate/feedback wires.
+  const committedBox = (id: string): RouteBox | undefined => {
+    const auto = positions.get(id);
+    const lay = circuit.layout?.[id];
+    const x = typeof lay?.x === "number" ? lay.x : auto?.x;
+    const y = typeof lay?.y === "number" ? lay.y : auto?.y;
+    if (typeof x !== "number" || typeof y !== "number") return obstacles.find((b) => b.id === id);
+    const live = obstacles.find((b) => b.id === id);
+    return { id, x, y, w: live?.w ?? HORIZ_W, h: live?.h ?? HORIZ_H };
+  };
+  const localCorridorBase = (_srcId: string, _dstId: string, belowControl: boolean) => {
+    if (!belowControl) {
+      // Gate / current-sense wires stay in the gap between the power GND rail and the control row.
+      return snapToGrid(RAIL_Y + VERT_H + 32);
+    }
+    const ctrlBottom = circuit.elements
+      .filter((e) => isControlElement(e) && e.kind !== "ac_source" && e.kind !== "bode_probe")
+      .reduce((m, e) => {
+        const box = committedBox(e.id);
+        return Math.max(m, box ? box.y + box.h : CTRL_Y + 80);
+      }, CTRL_Y + 80);
+    return snapToGrid(ctrlBottom + 24);
+  };
 
   for (const el of circuit.elements) {
     const pins = getElementPins(el, gnd);
@@ -1137,6 +1287,7 @@ export function buildCircuitGraph(
       else if (el.kind === "comparator") targetHandle = sig === el.inn ? "pin:inn" : "pin:inp";
       else if (el.kind === "compensator") targetHandle = sig === el.vfb ? "pin:vfb" : "pin:vref";
       else if (el.kind === "sr_latch") targetHandle = sig === el.reset ? "pin:reset" : "pin:set";
+      else if (el.kind === "bode_probe") targetHandle = sig === el.den ? "pin:den" : "pin:num";
       else if (Array.isArray(el.ins)) targetHandle = `pin:ins:${sIdx}`;
       else if ("in" in el) targetHandle = "pin:in";
 
@@ -1146,15 +1297,15 @@ export function buildCircuitGraph(
       const isBackward = dp.x < sp.x - 16;
       let corridorY: number | undefined;
       if (isGateDrive || isCurrSense) {
-        const lane = midTracks.alloc(sp.x, dp.x, 18);
-        corridorY = powerMaxY + 22 + lane * 16;
+        const lane = midTracks.alloc(sp.x, dp.x, 16);
+        corridorY = localCorridorBase(effSrcId, effDstId, false) + lane * 16;
       } else if (isElecFeedback && isBackward) {
         // Feedback from right-side output (e.g. vout) back to left-side compensator runs cleanly below control stage!
-        const lane = lowTracks.alloc(sp.x, dp.x, 18);
-        corridorY = ctrlMaxY + 24 + lane * 16;
+        const lane = lowTracks.alloc(sp.x, dp.x, 16);
+        corridorY = localCorridorBase(effSrcId, effDstId, true) + lane * 16;
       } else if (isBackward) {
-        const lane = midTracks.alloc(sp.x, dp.x, 18);
-        corridorY = powerMaxY + 22 + lane * 16;
+        const lane = midTracks.alloc(sp.x, dp.x, 16);
+        corridorY = localCorridorBase(effSrcId, effDstId, false) + lane * 16;
       }
 
       const color = isSelected
@@ -1201,4 +1352,40 @@ export function buildCircuitGraph(
   }
 
   return { nodes, edges };
+}
+
+export function pinWorldPos(
+  node: AnySchematicNode,
+  handle: string | null | undefined
+): { x: number; y: number; side: "left" | "right" | "top" | "bottom" } {
+  const x = node.position.x;
+  const y = node.position.y;
+  if (node.type === "junction") {
+    const cx = x + JUNC_SIZE / 2;
+    const cy = y + JUNC_SIZE / 2;
+    if (handle === "left") return { x: cx, y: cy, side: "left" };
+    if (handle === "right") return { x: cx, y: cy, side: "right" };
+    if (handle === "top") return { x: cx, y: cy, side: "top" };
+    return { x: cx, y: cy, side: "bottom" };
+  }
+  const data = node.data as CircuitNodeData;
+  if (data.isVerticalGnd) {
+    if (handle?.includes("control")) return { x, y: y + 32, side: "left" };
+    return { x: x + VERT_CENTER_X, y, side: "top" };
+  }
+  if (handle === "pin:n" || handle === "pin:cathode" || handle === "pin:out" || handle === "pin:den" || handle === "pin:out_hi") {
+    return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET, side: "right" };
+  }
+  if (handle === "pin:control.signal") {
+    return { x: x + HORIZ_W / 2, y: y + HORIZ_H, side: "bottom" };
+  }
+  if (handle?.startsWith("pin:ins:") || handle === "pin:inp" || handle === "pin:vref" || handle === "pin:in" || handle === "pin:set" || handle === "pin:num" || handle === "pin:p" || handle === "pin:anode") {
+    const idx = handle.startsWith("pin:ins:") ? Number(handle.slice(8)) || 0 : 0;
+    const dy = handle.startsWith("pin:ins:") ? (idx === 0 ? -8 : 8) : 0;
+    return { x, y: y + HORIZ_CENTER_OFFSET + dy, side: "left" };
+  }
+  if (handle === "pin:inn" || handle === "pin:vfb" || handle === "pin:reset" || handle === "pin:out_lo") {
+    return { x, y: y + HORIZ_CENTER_OFFSET + 8, side: "left" };
+  }
+  return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET, side: "right" };
 }

@@ -90,7 +90,15 @@ export function SweepDialog({
   useEffect(() => {
     if (open && initialMode) setMode(initialMode);
   }, [open, initialMode]);
-  const paramNames = useMemo(() => Object.keys(circuit?.parameters ?? {}), [circuit]);
+  const paramNames = useMemo(() => {
+    const names = Object.keys(circuit?.parameters ?? {});
+    const hasEsrParam = names.some((n) => n.toLowerCase().includes("esr"));
+    const capHasEsr = (circuit?.elements ?? []).some(
+      (e) => e.kind === "capacitor" && e.esr !== undefined && e.esr !== null && e.esr !== 0
+    );
+    if (!hasEsrParam && capHasEsr && !names.includes("Resr")) names.push("Resr");
+    return names;
+  }, [circuit]);
 
   // ── 1. Sweep state ──
   const [param, setParam] = useState<string>("Rload");
@@ -240,7 +248,18 @@ export function SweepDialog({
     try {
       const vmin = mcVoutMin.trim() ? Number(mcVoutMin) : undefined;
       const vmax = mcVoutMax.trim() ? Number(mcVoutMax) : undefined;
-      const res = await apiMonteCarlo(circuit, activeTols, mcSamples, mcSeed, mcIncludeStab, {
+      let mcCircuit = circuit;
+      if (activeTols.some((t) => t.param === "Resr") && circuit.parameters?.Resr === undefined) {
+        const cap = circuit.elements.find((e) => e.kind === "capacitor" && typeof e.esr === "number" && e.esr > 0);
+        if (cap) {
+          mcCircuit = {
+            ...circuit,
+            parameters: { ...circuit.parameters, Resr: Number(cap.esr) },
+            elements: circuit.elements.map((e) => (e.id === cap.id ? { ...e, esr: "$Resr" } : e)),
+          };
+        }
+      }
+      const res = await apiMonteCarlo(mcCircuit, activeTols, mcSamples, mcSeed, mcIncludeStab, {
         voutMin: Number.isFinite(vmin) ? vmin : undefined,
         voutMax: Number.isFinite(vmax) ? vmax : undefined,
         requireStable: mcIncludeStab,
@@ -602,6 +621,7 @@ export function SweepDialog({
                 value={mcSamples}
                 onChange={(e) => setMcSamples(Number(e.target.value))}
               >
+                <option value={16}>16 次</option>
                 <option value={20}>20 次</option>
                 <option value={40}>40 次</option>
                 <option value={100}>100 次</option>
@@ -780,6 +800,26 @@ export function SweepDialog({
                   {Object.entries(mcRes.worstRippleSample.params)
                     .map(([k, v]) => `${k}=${formatSI(v, paramUnitHint(k), 3)}`)
                     .join(", ")}
+                </div>
+              )}
+
+              {mcRes.samples.some((s) => !s.passed) && (
+                <div className="mc-fail-list" style={{ marginTop: 8 }}>
+                  <div className="section-label">失败 / 未收敛样本</div>
+                  {mcRes.samples
+                    .filter((s) => !s.passed)
+                    .map((s) => (
+                      <div key={s.index} className="alert-err" style={{ marginTop: 4, fontSize: 12 }}>
+                        #{s.index + 1}
+                        {s.converged ? "" : " 未收敛"}
+                        {": "}
+                        {(s.failReasons ?? []).length > 0
+                          ? s.failReasons.join("；")
+                          : s.converged
+                            ? "未通过规格"
+                            : "求解未收敛"}
+                      </div>
+                    ))}
                 </div>
               )}
             </div>
