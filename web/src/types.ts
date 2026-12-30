@@ -110,6 +110,9 @@ export interface PopResponse {
   converged: boolean;
   iterations: number;
   residualNorm: number;
+  period?: number | null;
+  switchingFreqHz?: number | null;
+  triggered?: boolean;
   elapsedMs: number;
   metrics: SimMetrics;
   steadyStateVec?: number[];
@@ -132,6 +135,8 @@ export interface SolveStats {
 
 export interface TransientResponse {
   converged: boolean;
+  detectedPeriod?: number | null;
+  detectedFreqHz?: number | null;
   metrics: SimMetrics;
   stats: SolveStats;
   diagnostics: Diagnostic[];

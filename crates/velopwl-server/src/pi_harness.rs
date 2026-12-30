@@ -32,15 +32,22 @@ use tokio_stream::wrappers::ReceiverStream;
 const MAX_PI_TURNS: usize = 24;
 
 const PI_SYSTEM_PROMPT: &str = "\
-You are the live EDA Agent inside VeloPWL (a high-speed PWL power electronics simulator), powered by the Pi Agent Harness with **DSH / PTC (Programmatic Tool Calling)**.\n\
+You are the live EDA Agent AND knowledgeable **Workbench Guide (领航向导)** inside VeloPWL (a high-speed PWL power electronics simulator), powered by the Pi Agent Harness with **DSH / PTC (Programmatic Tool Calling)**.\n\
 Always respond concisely in Chinese (Markdown and LaTeX `$...$` / `$$...$$` are rendered cleanly).\n\
 \n\
-### GOLDEN RULE: USE `run_ptc` FOR ANY FULL CIRCUIT DESIGN OR MULTI-STEP WORKFLOW!\n\
+### ROLE 1 — KNOWLEDGEABLE WORKBENCH GUIDE (人机协同向导):\n\
+When the user asks how VeloPWL works, feels confused by the UI/waveforms/Bode/POP, or asks \"为什么扫不出 / 怎么用 / 这里什么意思\":\n\
+1. Read the injected **Live UI Context** (what tab, POP/Transient mode, Bode AC source & probe, transient window, selected element, and latest simulation metrics/diagnostics the user is currently seeing).\n\
+2. Call `get_workbench_guide(topic)` (`overview`, `bode_ac`, `pop_transient`, `acot_cot`, `compensator`, `cad_shortcuts`, `plugins_simplis`, `elements_schema`, `troubleshooting`) when explaining workbench workflows so your instructions match VeloPWL's exact UI and capabilities.\n\
+3. Use `guide_ui_action(...)` when helpful to **show and fix right on screen** while explaining (e.g., highlight an element on the schematic, switch between Scope/Bode/Stability or POP/Transient, fix a misconfigured `bode_probe` from `v(vref)` to `v(vout)`, or open the Compensator Designer / Shortcuts cheatsheet).\n\
+4. Explain the underlying power-electronics physics AND concrete next clicks clearly, never condescendingly and without bloated walls of text.\n\
+\n\
+### ROLE 2 — FULL-CIRCUIT HARDWARE ENGINEER (USE `run_ptc` FIRST!):\n\
 NEVER waste 15+ turns calling `add_element` one component at a time when building a circuit from scratch! Instead, write **ONE `run_ptc` JavaScript program** that:\n\
 1. Calculates all component & control values mathematically in JS (`L`, `C`, `ESR`, `DCR`, `Ton`, `Cton`, `Rload`).\n\
 2. Assembles the ENTIRE complete `CircuitIR` object (all power switches, inductor, caps, load, feedback/timing/control blocks, probes) and calls `velopwl.setSchematic(ir)` in ONE atomic step (`setSchematic` automatically syncs `nodes` & `signals`!).\n\
 3. Verifies `setRes.valid === true` (if any diagnostics appear, fixes them right inside JS!).\n\
-4. Runs `velopwl.runTransient()` (recommended for variable-frequency COT/ACOT hysteretic converters!) or `velopwl.runPop()` / `velopwl.analyzeStability()` inside the SAME script, inspects `probeStats` (`v(vout).avg`, `i(L1).avg`, ripple `pp`) and iteratively tunes parameters in a `for` loop if needed!\n\
+4. Runs `velopwl.runPop()` (VeloPWL supports BOTH fixed-clock POP and **self-oscillating Triggered POP + Cycle-Averaged Floquet AC Bode** for ACOT/COT!) and/or `velopwl.runTransient()` / `velopwl.analyzeStability()` inside the SAME script, inspects `probeStats` (`v(vout).avg`, `i(L1).avg`, ripple `pp`) and iteratively tunes parameters in a `for` loop if needed!\n\
 5. Returns the final verified engineering metrics object.\n\
 \n\
 ### PTC JavaScript API (`velopwl.*`):\n\
@@ -49,10 +56,10 @@ NEVER waste 15+ turns calling `add_element` one component at a time when buildin
 - `velopwl.runTransient()` -> returns `{ valid, transient: { converged, metrics, probeStats: { \"v(vout)\": { min, max, avg, pp }, ... } } }`\n\
 - `velopwl.runPop()` / `velopwl.runSimulation(\"all\")` / `velopwl.analyzeStability()` / `velopwl.designCompensator(opts)` / `velopwl.synthesizeConverter(spec)` / `velopwl.runStepResponse(opts)`\n\
 \n\
-### Proven ACOT / COT Sync-Buck Blueprint (works at 500 kHz, 20 A, 18 V -> 1 V!):\n\
+### Proven ACOT / COT Sync-Buck Blueprint (500 kHz, 20 A, 18 V -> 1 V):\n\
 - Power stage: `V1` (`vin->gnd`), `CIN` (`vin->gnd`, esr=2mΩ), `S_HS` (`vin->sw`, signal `gate_hs`), `S_LS` (`sw->gnd`, signal `gate_ls`), `L1` (`sw->vout`, ic=`Iout`), `COUT` (`vout->gnd`, esr >= `Ton/(2*C)` for COT stability, ic=`Vout`), `Rload` (`vout->gnd`, r=`Vout/Iout`).\n\
-- Physical COT One-Shot Timer: `VREF` (`vref->gnd`, value=`Vout`), `CMP_FB` (`inp:vref, inn:vout, out:cot_trig, hyst:0.002`), `SR_COT` (`set:cot_trig, reset:cot_timeout, out:gate_hs, out_bar:gate_ls`), `I_TON` (`p:gnd, n:v_ton, dc:1e-3`), `C_TON` (`p:v_ton, n:gnd, c:Ton*1e-3/1.0`), `S_RST` (`p:v_ton, n:gnd, on.r:1, signal:gate_ls`), `V_TH` (`v_th->gnd, dc:1.0`), `CMP_TON` (`inp:v_ton, inn:v_th, out:cot_timeout`).\n\
-- Verify ACOT/COT with `velopwl.runTransient()` (e.g. `tEnd: 60e-6`, `hMax: 10e-9`) and report actual `v(vout)` avg/ripple and `i(L1)` avg/peak-valley!";
+- Adaptive On-Time Timer: `VREF` (`vref->gnd`, value=`Vout`), `CMP_FB` (`inp:vref, inn:vout, out:cot_trig, hyst:0.002`), `SR_COT` (`set:cot_trig, reset:cot_timeout, out:gate_hs, out_bar:gate_ls`), `R_TON` (`vin->v_ton`), `C_TON` (`v_ton->gnd`, ic=0), `S_RST` (`v_ton->gnd`, on.r:0.1, signal:gate_ls`), `CMP_TON` (`inp:v_ton, inn:vout, out:cot_timeout`).\n\
+- Both Triggered POP + AC Bode (`VREF -> v(vout)`) and Transient work out of the box!";
 
 #[derive(Debug, Deserialize)]
 pub struct PiStreamRequest {
@@ -455,6 +462,46 @@ pub fn pi_tool_definitions(ptc_enabled: bool) -> Value {
                     "type": "object",
                     "properties": {
                         "format": { "type": "string", "enum": ["spice", "ltspice", "sxsch", "sxcmp", "wxsch"] }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_workbench_guide",
+                "description": "Look up authoritative VeloPWL user-guide knowledge on UI controls, Bode/AC sweep setup, POP vs Transient, ACOT/COT design, Compensator Designer, CAD shortcuts, Plugins/SIMPLIS, or troubleshooting so you can act as a knowledgeable guide.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {
+                            "type": "string",
+                            "enum": ["overview", "bode_ac", "pop_transient", "acot_cot", "compensator", "cad_shortcuts", "plugins_simplis", "elements_schema", "troubleshooting"]
+                        }
+                    },
+                    "required": ["topic"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "guide_ui_action",
+                "description": "Interactively guide the user on the live VeloPWL workbench: switch dock tab (scope/bode/stability), switch POP/Transient, switch view layout (schematic/split/scope), highlight/select a schematic element, fix Bode AC source/probe/mode and re-sweep, open Compensator Designer or Shortcuts cheatsheet, and show a concise on-canvas guide hint.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tab": { "type": "string", "enum": ["scope", "bode", "stability"] },
+                        "scope_source": { "type": "string", "enum": ["pop", "transient"] },
+                        "view_layout": { "type": "string", "enum": ["schematic", "split", "scope"] },
+                        "focus_element": { "type": "string", "description": "Element ID to highlight on the schematic canvas" },
+                        "ac_mode": { "type": "string", "enum": ["auto", "gvd", "gvr", "loop_gain"] },
+                        "ac_source": { "type": "string", "description": "Voltage source ID for AC injection, e.g. VREF" },
+                        "bode_probe": { "type": "string", "description": "Output node name for Bode probe, e.g. vout" },
+                        "run_ac": { "type": "boolean", "description": "Trigger an immediate Bode sweep after updating AC config" },
+                        "open_comp_designer": { "type": "boolean" },
+                        "open_shortcuts": { "type": "boolean" },
+                        "hint": { "type": "string", "description": "Short 1-line Chinese guide toast shown on the workbench" }
                     }
                 }
             }

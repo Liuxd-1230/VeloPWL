@@ -31,9 +31,36 @@ import {
 import type { CircuitIR, StabilityReport } from "../types";
 import { RichMarkdown } from "./RichMarkdown";
 
+export interface AgentUiContext {
+  viewLayout: "schematic" | "split" | "scope";
+  dockTab: "scope" | "bode" | "stability";
+  scopeSource: "pop" | "transient";
+  selectedId: string | null;
+  acOpts: {
+    mode: string;
+    sourceId: string;
+    outputNode: string;
+    fStart: number;
+    fStop: number;
+  };
+  transientCfg: {
+    tStart: number;
+    tEnd: number;
+    hMax: number;
+    windowCycles: number;
+  };
+  popSummary?: string;
+  acSummary?: string;
+  transientSummary?: string;
+  diagnosticsSummary?: string;
+}
+
 interface AgentPanelProps {
   circuit: CircuitIR | null;
   stability: StabilityReport | null;
+  uiContext?: AgentUiContext;
+  pendingPrompt?: string | null;
+  onPendingPromptConsumed?: () => void;
   onClose: () => void;
 }
 
@@ -191,7 +218,14 @@ function buildMcpSnippet(mcpExePath: string): string {
 }`;
 }
 
-export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
+export function AgentPanel({
+  circuit,
+  stability,
+  uiContext,
+  pendingPrompt,
+  onPendingPromptConsumed,
+  onClose,
+}: AgentPanelProps) {
   const [tab, setTab] = useState<"chat" | "config">("chat");
   const [cfg, setCfg] = useState<LlmConfig>(loadLocalLlmConfig);
   const [envProviders, setEnvProviders] = useState<DetectedLlmProvider[]>([]);
@@ -442,6 +476,19 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
     }
   };
 
+  // Auto-dispatch context-aware guide prompts triggered from anywhere in the workbench
+  useEffect(() => {
+    if (!pendingPrompt || running) return;
+    setTab("chat");
+    if (isConfigured) {
+      void handleSend(pendingPrompt);
+    } else {
+      setInput(pendingPrompt);
+    }
+    onPendingPromptConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPrompt, running, isConfigured]);
+
   const handleStop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -482,9 +529,12 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
     setRunning(true);
     setLiveStatus("Pi Harness 连接流式通道…");
 
+    const uiLines = uiContext
+      ? ` Live UI state: layout=${uiContext.viewLayout}, bottomTab=${uiContext.dockTab}, scopeSource=${uiContext.scopeSource}, selectedElement=${uiContext.selectedId ?? "none"}, bodeConfig={mode:${uiContext.acOpts.mode}, acSource:${uiContext.acOpts.sourceId}, bodeProbe:v(${uiContext.acOpts.outputNode}), f:${uiContext.acOpts.fStart}-${uiContext.acOpts.fStop}Hz}, transientCfg={tEnd:${uiContext.transientCfg.tEnd}, hMax:${uiContext.transientCfg.hMax}, windowCycles:${uiContext.transientCfg.windowCycles}}. POP=${uiContext.popSummary ?? "none"}; AC=${uiContext.acSummary ?? "none"}; Transient=${uiContext.transientSummary ?? "none"}; Diagnostics=${uiContext.diagnosticsSummary ?? "none"}.`
+      : "";
     const contextSummary = circuit
-      ? `Current schematic "${circuit.meta?.name ?? "untitled"}": ${circuit.elements.length} elements, nodes=[${circuit.nodes.join(", ")}], params=${JSON.stringify(circuit.parameters)}. Latest stability=${stability ? `${stability.overall_health}, |λ|max=${stability.max_floquet_mag.toFixed(4)}, ζ=${stability.dominant_damping_ratio?.toFixed(3) ?? "n/a"}, subharmonic=${stability.subharmonic_risk}, multi_toggle=${stability.cycle_events.multi_toggle_detected}` : "not run yet"}.`
-      : "No schematic loaded yet.";
+      ? `Current schematic "${circuit.meta?.name ?? "untitled"}": ${circuit.elements.length} elements, nodes=[${circuit.nodes.join(", ")}], params=${JSON.stringify(circuit.parameters)}. Latest stability=${stability ? `${stability.overall_health}, |λ|max=${stability.max_floquet_mag.toFixed(4)}, ζ=${stability.dominant_damping_ratio?.toFixed(3) ?? "n/a"}, subharmonic=${stability.subharmonic_risk}, multi_toggle=${stability.cycle_events.multi_toggle_detected}` : "not run yet"}.${uiLines}`
+      : `No schematic loaded yet.${uiLines}`;
 
     const ac = new AbortController();
     abortRef.current = ac;
@@ -679,9 +729,10 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                   <div className="agent-empty-stage">
                     <div className="agent-prompts">
                       {[
-                        "分析当前电路稳定性与裕度",
-                        "新建 24V→12V Buck 并仿真",
-                        "综合 10 kHz / 60° Type III 补偿",
+                        "🧭 带我快速熟悉 VeloPWL 界面与核心功能",
+                        "🔍 结合当前界面帮我诊断电路与波形",
+                        "📈 波特图扫频和补偿器应该怎么配？",
+                        "⚡ 搭一个 18V→1V 20A 500kHz ACOT Buck",
                       ].map((q) => (
                         <button
                           key={q}
@@ -720,7 +771,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
                               <XCircle size={11} />
                             )}
                             <span className="numeric">
-                              {t.name === "run_ptc" ? "⚡ PTC" : t.name}
+                              {t.name === "run_ptc"
+                                ? "⚡ PTC"
+                                : t.name === "get_workbench_guide"
+                                  ? "🧭 查阅向导"
+                                  : t.name === "guide_ui_action"
+                                    ? "🧭 界面指引"
+                                    : t.name}
                             </span>
                             {t.summary && <span className="muted">· {t.summary}</span>}
                             {t.elapsedMs !== undefined && (

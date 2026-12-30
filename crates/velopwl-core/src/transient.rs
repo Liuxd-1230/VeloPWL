@@ -34,6 +34,13 @@ pub struct SolveStats {
     pub diode_toggles: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PopTrigger {
+    pub comp_idx: usize,
+    pub to_on: bool,
+    pub min_dt: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct EventRecord {
     pub time: f64,
@@ -922,10 +929,33 @@ fn record_point(
 
 pub fn run_transient_from(
     net: &Netlist,
-    mut st: State,
+    st: State,
     t_end: f64,
     record_samples: bool,
 ) -> (TransientResult, State) {
+    let (res, st_end, _) = run_transient_from_inner(net, st, t_end, record_samples, None);
+    (res, st_end)
+}
+
+pub fn run_transient_until_trigger(
+    net: &Netlist,
+    st: State,
+    t_end: f64,
+    record_samples: bool,
+    trigger: PopTrigger,
+) -> (TransientResult, State, Option<f64>) {
+    run_transient_from_inner(net, st, t_end, record_samples, Some(trigger))
+}
+
+fn run_transient_from_inner(
+    net: &Netlist,
+    mut st: State,
+    t_end: f64,
+    record_samples: bool,
+    trigger: Option<PopTrigger>,
+) -> (TransientResult, State, Option<f64>) {
+    let t_start_run = st.t;
+    let mut triggered_dt: Option<f64> = None;
     let opt = &net.options;
     let mut stats = SolveStats::default();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -1067,6 +1097,7 @@ pub fn run_transient_from(
                     probe_series,
                 },
                 st,
+                None,
             );
         }
         let rem_end = t_end - st.t;
@@ -1152,13 +1183,20 @@ pub fn run_transient_from(
                     let thr = if high { -*hyst * 0.5 } else { *hyst * 0.5 };
                     let g0 = d0 - thr;
                     let g1 = d1 - thr;
-                    let hit = if high {
+                    let crossed = if high {
                         g1 < 0.0 && g0 >= 0.0
                     } else {
                         g1 > 0.0 && g0 <= 0.0
                     };
-                    if hit {
-                        let hpart = if g0.abs() > 1e-9 && (g0 > 0.0) != (g1 > 0.0) {
+                    // Recover zero-hysteresis comparators when bracket landing left g0 within 1e-5
+                    // of the threshold on the opposite side and the signal then drives decisively away.
+                    let near_zero_escape = if high {
+                        g0 < 0.0 && g0 >= -1e-5 && g1 < -1e-5
+                    } else {
+                        g0 > 0.0 && g0 <= 1e-5 && g1 > 1e-5
+                    };
+                    if crossed || near_zero_escape {
+                        let hpart = if crossed && g0.abs() > 1e-9 && (g0 > 0.0) != (g1 > 0.0) {
                             bracket_comp_h(net, &st, bi, high, g0, g1, hstep, method)
                         } else {
                             opt.h_min
@@ -1246,6 +1284,15 @@ pub fn run_transient_from(
                             &mut power_samples,
                             &mut probe_series,
                         );
+                    }
+                }
+                if let Some(trig) = trigger {
+                    if bi == trig.comp_idx && new_high == trig.to_on {
+                        let dt = tau - t_start_run;
+                        if dt >= trig.min_dt {
+                            triggered_dt = Some(dt);
+                            break;
+                        }
                     }
                 }
                 continue;
@@ -1402,7 +1449,10 @@ pub fn run_transient_from(
         }
     }
 
-    let period = net.switching_period();
+    let period = net
+        .switching_period()
+        .or(triggered_dt)
+        .or_else(|| detect_switching_period_from_parts(net, &events, &samples));
     let mut mets = metrics::compute_with_power(&samples, &power_samples, period, opt.metrics_window_cycles);
     if has_dyn_sw && !sw_energy_events.is_empty() && samples.len() >= 2 {
         let end = samples[samples.len() - 1].t;
@@ -1439,7 +1489,122 @@ pub fn run_transient_from(
             probe_series,
         },
         st,
+        triggered_dt,
     )
+}
+
+/// Detect the primary self-oscillating switching trigger comparator and natural switching period
+/// from comparator rising-edge events (used by both Triggered POP and transient window slicing).
+pub fn detect_primary_trigger(net: &Netlist, events: &[EventRecord]) -> Option<(usize, f64)> {
+    use std::collections::BTreeMap;
+    let mut by_comp: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    for ev in events {
+        if ev.kind == "comp" && ev.to_on {
+            by_comp.entry(ev.device).or_default().push(ev.time);
+        }
+    }
+    // Prefer a comparator whose output directly drives an SrLatch.set (e.g. CMP_FB in ACOT/COT)
+    // or drives a PwlSwitch directly; tie-break by clean steady-state edge count.
+    let mut best: Option<(i32, usize, f64)> = None;
+    for (bi, times) in by_comp {
+        if times.len() < 4 {
+            continue;
+        }
+        let start = times.len() / 2;
+        let tail = &times[start..];
+        let mut dts: Vec<f64> = tail
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&dt| dt.is_finite() && dt > 1e-10)
+            .collect();
+        if dts.len() < 2 {
+            continue;
+        }
+        dts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = dts[dts.len() / 2];
+        if !(med > 1e-10) {
+            continue;
+        }
+        let comp_out = match net.controls.get(bi) {
+            Some(ControlBlock::Comparator { out, .. }) => Some(*out),
+            _ => None,
+        };
+        let mut score = 0i32;
+        if let Some(sig) = comp_out {
+            // Driving SrLatch.set is the canonical turn-on trigger in COT/ACOT
+            if net.controls.iter().any(|c| {
+                matches!(c, ControlBlock::SrLatch { set: crate::netlist::SignalRef::Signal(s), .. } if *s == sig)
+            }) {
+                score += 100;
+            }
+            // Directly driving a PwlSwitch
+            if net.devices.iter().any(|d| {
+                matches!(d, Device::PwlSwitch { control: SwitchControlSpec::Signal { signal, .. }, .. } if *signal == sig)
+            }) {
+                score += 50;
+            }
+        }
+        // Prefer lower jitter
+        let spread = (dts[dts.len() - 1] - dts[0]) / med;
+        if spread < 0.05 {
+            score += 20;
+        }
+        score += (times.len().min(30)) as i32;
+        if best.map_or(true, |(bs, _, _)| score > bs) {
+            best = Some((score, bi, med));
+        }
+    }
+    best.map(|(_, bi, per)| (bi, per))
+}
+
+pub fn detect_switching_period_from_parts(
+    net: &Netlist,
+    events: &[EventRecord],
+    samples: &[Sample],
+) -> Option<f64> {
+    if let Some((_, per)) = detect_primary_trigger(net, events) {
+        return Some(per);
+    }
+    // Fallback: midpoint rising-edge crossings of inductor current i(L) in the last 50% of samples
+    if samples.len() < 20 {
+        return None;
+    }
+    let tail = &samples[samples.len() / 2..];
+    let mut imin = f64::INFINITY;
+    let mut imax = f64::NEG_INFINITY;
+    for s in tail {
+        imin = imin.min(s.il);
+        imax = imax.max(s.il);
+    }
+    if !(imax - imin > 1e-6) {
+        return None;
+    }
+    let mid = 0.5 * (imin + imax);
+    let mut crossings = Vec::new();
+    for w in tail.windows(2) {
+        if w[0].il <= mid && w[1].il > mid && w[1].t > w[0].t {
+            let frac = (mid - w[0].il) / (w[1].il - w[0].il);
+            crossings.push(w[0].t + frac * (w[1].t - w[0].t));
+        }
+    }
+    if crossings.len() < 3 {
+        return None;
+    }
+    let mut dts: Vec<f64> = crossings
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|&dt| dt.is_finite() && dt > 1e-10)
+        .collect();
+    if dts.is_empty() {
+        return None;
+    }
+    dts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(dts[dts.len() / 2])
+}
+
+pub fn detect_switching_period(net: &Netlist, res: &TransientResult) -> Option<f64> {
+    net.switching_period()
+        .or_else(|| detect_switching_period_from_parts(net, &res.events, &res.samples))
 }
 
 fn record_switch_transitions(

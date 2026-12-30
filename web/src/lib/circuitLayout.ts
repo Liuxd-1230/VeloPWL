@@ -460,37 +460,44 @@ export function buildCircuitGraph(
   outShunts.sort((a, b) => outOrder(a) - outOrder(b));
 
   // Position power stage elements with mathematically aligned rail Y & shunt X
+  // Shift downstream columns cleanly right whenever multiple input shunts (e.g. V1 + CIN) exist
+  // so auxiliary series elements (e.g. ACOT R_TON) never overlap CIN.
   const hasTransformer = powerEls.some((e) => e.kind === "transformer");
+  const inputExtraSpread = Math.max(0, inputShunts.length - 1) * 104;
   const extraMidSpread = Math.max(0, midShunts.length - 1) * 115;
   inputShunts.forEach((el, i) => {
-    const cx = 84 + i * 110;
+    const cx = 84 + i * 108;
     positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
   });
   seriesStage1.forEach((el, i) => {
-    const xPos = hasTransformer ? 235 : 170;
-    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
+    const xPos = hasTransformer ? 235 + inputExtraSpread : 176 + inputExtraSpread;
+    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 96 });
   });
   midShunts.forEach((el, i) => {
     if (hasTransformer) {
       // Flyback primary low-side switch sits cleanly under primary side of TX1 (no crossing with secondary sec rail!)
-      const cx = 175 + i * 100;
+      const cx = 175 + inputExtraSpread + i * 100;
       positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y + 30 });
     } else {
-      const cx = 335 + i * 115;
+      const cx = 340 + inputExtraSpread + i * 115;
       positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });
     }
   });
   seriesStage2.forEach((el, i) => {
-    const xPos = hasTransformer ? 395 : midShunts.length > 0 ? 415 + extraMidSpread : 325;
-    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 95 });
+    const xPos = hasTransformer
+      ? 395 + inputExtraSpread
+      : midShunts.length > 0
+        ? 420 + inputExtraSpread + extraMidSpread
+        : 330 + inputExtraSpread;
+    positions.set(el.id, { x: xPos, y: RAIL_Y - HORIZ_CENTER_OFFSET + i * 96 });
   });
   const outStartX = hasTransformer
-    ? 560
+    ? 560 + inputExtraSpread
     : midShunts.length > 0
-      ? 585 + extraMidSpread
+      ? 590 + inputExtraSpread + extraMidSpread
       : seriesStage2.length > 0
-        ? 495
-        : 350;
+        ? 500 + inputExtraSpread
+        : 356 + inputExtraSpread;
   outShunts.forEach((el, i) => {
     const cx = outStartX + i * 145;
     positions.set(el.id, { x: cx - VERT_CENTER_X, y: VERT_DROP_Y });

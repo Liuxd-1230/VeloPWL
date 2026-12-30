@@ -290,6 +290,21 @@ pub fn normalize_element_json(mut el_json: Value) -> Value {
                     obj.insert("control".to_string(), json!({"type": "signal", "signal": sig, "vth": 0.5}));
                 }
             }
+            if let Some(ctrl) = obj.get_mut("control").and_then(|v| v.as_object_mut()) {
+                let ctype = ctrl
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ctype == "signal" {
+                    alias_key(ctrl, "signal", &["gate", "net", "name", "in"]);
+                    ensure_default(ctrl, "vth", json!(0.5));
+                } else if ctype == "clock" {
+                    alias_key(ctrl, "freq", &["f", "fsw"]);
+                    alias_key(ctrl, "duty", &["d"]);
+                    ensure_default(ctrl, "phaseDeg", json!(0.0));
+                }
+            }
         }
         "vsource" | "isource" => {
             alias_key(obj, "p", &["pos", "a", "n1"]);

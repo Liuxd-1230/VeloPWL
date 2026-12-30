@@ -20,6 +20,24 @@ export interface WsCanvasSync {
   };
 }
 
+export interface WsUiGuide {
+  type: "ui_guide";
+  hint?: string;
+  action: {
+    tab?: "scope" | "bode" | "stability";
+    scope_source?: "pop" | "transient";
+    view_layout?: "schematic" | "split" | "scope";
+    focus_element?: string;
+    ac_mode?: "auto" | "gvd" | "gvr" | "loop_gain";
+    ac_source?: string;
+    bode_probe?: string;
+    run_ac?: boolean;
+    open_comp_designer?: boolean;
+    open_shortcuts?: boolean;
+    hint?: string;
+  };
+}
+
 export type WsStatus = "connecting" | "open" | "closed";
 
 export class SimWsClient {
@@ -28,6 +46,7 @@ export class SimWsClient {
   private resultCb: (r: WsSimResult) => void;
   private errorCb: (msg: string) => void;
   private canvasSyncCb?: (ev: WsCanvasSync) => void;
+  private uiGuideCb?: (ev: WsUiGuide) => void;
   private reconnectTimer: number | null = null;
   private closedByUser = false;
   private inFlight = false;
@@ -37,12 +56,14 @@ export class SimWsClient {
     onStatus: (s: WsStatus) => void,
     onResult: (r: WsSimResult) => void,
     onError: (msg: string) => void,
-    onCanvasSync?: (ev: WsCanvasSync) => void
+    onCanvasSync?: (ev: WsCanvasSync) => void,
+    onUiGuide?: (ev: WsUiGuide) => void
   ) {
     this.statusCb = onStatus;
     this.resultCb = onResult;
     this.errorCb = onError;
     this.canvasSyncCb = onCanvasSync;
+    this.uiGuideCb = onUiGuide;
     this.connect();
   }
 
@@ -71,6 +92,10 @@ export class SimWsClient {
           const data = JSON.parse(String(ev.data));
           if (data.type === "canvas_sync") {
             this.canvasSyncCb?.(data as WsCanvasSync);
+            return;
+          }
+          if (data.type === "ui_guide") {
+            this.uiGuideCb?.(data as WsUiGuide);
             return;
           }
           this.inFlight = false;

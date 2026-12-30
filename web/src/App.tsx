@@ -45,7 +45,7 @@ import {
   getExamples,
   type RemoteUpdateInfo,
 } from "./api";
-import { AgentPanel } from "./components/AgentPanel";
+import { AgentPanel, type AgentUiContext } from "./components/AgentPanel";
 import { ComponentPalette } from "./components/ComponentPalette";
 import { DesignWizardDialog, type DesignDialogTab } from "./components/DesignWizardDialog";
 import { ImportDialog } from "./components/ImportDialog";
@@ -280,6 +280,16 @@ export default function App() {
   const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
   const [newName, setNewName] = useState("my-converter");
   const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
+  const [pendingAgentPrompt, setPendingAgentPrompt] = useState<string | null>(null);
+  const [guideHint, setGuideHint] = useState<string | null>(null);
+  const latestSimStateRef = useRef({ circuit, overrides, acOpts });
+  latestSimStateRef.current = { circuit, overrides, acOpts };
+
+  const askWorkbenchGuide = useCallback((prompt: string) => {
+    setRightPane("agent");
+    if (viewLayout === "scope") setViewLayout("split");
+    setPendingAgentPrompt(prompt);
+  }, [viewLayout]);
 
   // Quiet background check for remote GitHub Releases updates
   useEffect(() => {
@@ -320,17 +330,85 @@ export default function App() {
       (msg) => setErr(msg),
       (syncEv) => {
         if (syncEv.circuit) {
-          setCircuit(syncEv.circuit);
+          const cir = syncEv.circuit;
+          setCircuit(cir);
           setExId("__custom__");
-          const trDef = defaultTracesFor(syncEv.circuit);
+          const trDef = defaultTracesFor(cir);
           setTraces(trDef.traces);
           setPaneCount(trDef.paneCount);
+          setTransientCfg(defaultTransientCfgFor(cir));
+          const hasLoop = cir.elements.some(
+            (e) => e.kind === "compensator" || e.kind === "comparator" || e.kind === "sawtooth"
+          );
+          const gnd = cir.ground || "gnd";
+          const preferredOut = cir.nodes.includes("vout")
+            ? "vout"
+            : cir.nodes.find((n) => n !== gnd && !n.toLowerCase().includes("ref")) ??
+              cir.nodes.find((n) => n !== gnd) ??
+              "vout";
+          setAcOpts((prev) => ({
+            ...prev,
+            mode: hasLoop ? "loop_gain" : "auto",
+            sourceId: defaultRefSource(cir),
+            outputNode: preferredOut,
+            fStop: hasLoop ? 150000 : prev.fStop,
+          }));
         }
         if (syncEv.simulation?.pop) setPop(syncEv.simulation.pop);
         if (syncEv.simulation?.ac) setAc(syncEv.simulation.ac);
         if (syncEv.simulation?.transient) setTransient(syncEv.simulation.transient);
         if (syncEv.simulation?.stability) setStability(syncEv.simulation.stability);
         setErr(null);
+      },
+      (guideEv) => {
+        const act = guideEv.action ?? {};
+        if (act.view_layout === "schematic" || act.view_layout === "split" || act.view_layout === "scope") {
+          setViewLayout(act.view_layout);
+          setDockOpen(act.view_layout !== "schematic");
+        }
+        if (act.tab === "scope" || act.tab === "bode" || act.tab === "stability") {
+          setDockTab(act.tab);
+          setDockOpen(true);
+        }
+        if (act.scope_source === "pop" || act.scope_source === "transient") {
+          setScopeSource(act.scope_source);
+        }
+        if (typeof act.focus_element === "string" && act.focus_element.trim()) {
+          setSelectedId(act.focus_element.trim());
+        }
+        if (act.open_comp_designer === true) {
+          setDockTab("bode");
+          setDockOpen(true);
+          setCompDesignerOpen(true);
+          setDockH((h) => Math.max(h, 430));
+        }
+        if (act.open_shortcuts === true) {
+          setShowShortcuts(true);
+        }
+        if (act.ac_mode || act.ac_source || act.bode_probe || act.run_ac) {
+          const cur = latestSimStateRef.current;
+          const nextAc = {
+            ...cur.acOpts,
+            ...(act.ac_mode ? { mode: act.ac_mode } : {}),
+            ...(act.ac_source ? { sourceId: act.ac_source } : {}),
+            ...(act.bode_probe ? { outputNode: act.bode_probe } : {}),
+          };
+          setAcOpts(nextAc);
+          if (act.run_ac && cur.circuit) {
+            setDockTab("bode");
+            setDockOpen(true);
+            void apiAc(cur.circuit, cur.overrides, nextAc)
+              .then((a) => setAc(a))
+              .catch(() => {});
+          }
+        }
+        const hintText = guideEv.hint || act.hint;
+        if (typeof hintText === "string" && hintText.trim()) {
+          setGuideHint(hintText.trim());
+          window.setTimeout(() => {
+            setGuideHint((cur) => (cur === hintText.trim() ? null : cur));
+          }, 5000);
+        }
       }
     );
     wsRef.current = client;
@@ -1141,7 +1219,17 @@ export default function App() {
   const bodeNodeOptions = useMemo(() => {
     if (!circuit) return [];
     const gnd = circuit.ground || "gnd";
-    return circuit.nodes.filter((n) => n !== gnd);
+    const list = circuit.nodes.filter((n) => n !== gnd);
+    // Prioritize output node first and reference nodes last so Bode probe never defaults to v(vref)
+    return list.sort((a, b) => {
+      const score = (s: string) => {
+        const low = s.toLowerCase();
+        if (low === "vout" || low === "out") return 0;
+        if (low.includes("ref")) return 2;
+        return 1;
+      };
+      return score(a) - score(b);
+    });
   }, [circuit]);
 
   const hasControlLoop = !!circuit?.elements.some(
@@ -1260,6 +1348,45 @@ export default function App() {
       })();
     },
     [circuit, acOpts, pop, overrides, traces]
+  );
+
+  const agentUiContext = useMemo<AgentUiContext>(
+    () => ({
+      viewLayout,
+      dockTab,
+      scopeSource,
+      selectedId,
+      acOpts: {
+        mode: acOpts.mode,
+        sourceId: acOpts.sourceId,
+        outputNode: acOpts.outputNode,
+        fStart: acOpts.fStart,
+        fStop: acOpts.fStop,
+      },
+      transientCfg: {
+        tStart: transientCfg.tStart,
+        tEnd: transientCfg.tEnd,
+        hMax: transientCfg.hMax,
+        windowCycles: transientCfg.windowCycles,
+      },
+      popSummary: pop
+        ? `converged=${pop.converged}, triggered=${Boolean(pop.triggered)}, fsw=${pop.switchingFreqHz ? `${(pop.switchingFreqHz / 1e3).toFixed(1)}kHz` : "n/a"}, vout=${pop.metrics?.vout_avg?.toFixed(4) ?? "n/a"}V, ripple=${pop.metrics?.vout_ripple_pp ? `${(pop.metrics.vout_ripple_pp * 1e3).toFixed(2)}mV` : "n/a"}`
+        : "not run",
+      acSummary: ac
+        ? `converged=${ac.converged}, mode=${ac.mode}, ${ac.sourceLabel ?? ""}->v(${ac.outputNode ?? "vout"}), pts=${ac.points?.length ?? 0}, fc=${ac.fcHz ? `${(ac.fcHz / 1e3).toFixed(2)}kHz` : "n/a"}, PM=${ac.phaseMarginDeg !== null ? `${ac.phaseMarginDeg.toFixed(1)}deg` : "n/a"}${ac.diagnostics?.length ? `, diag=${ac.diagnostics.map((d) => d.message).join("; ")}` : ""}`
+        : "not run",
+      transientSummary: transient
+        ? `converged=${transient.converged}, fsw=${transient.detectedFreqHz ? `${(transient.detectedFreqHz / 1e3).toFixed(1)}kHz` : "n/a"}, vout=${transient.metrics?.vout_avg?.toFixed(4) ?? "n/a"}V, ripple=${transient.metrics?.vout_ripple_pp ? `${(transient.metrics.vout_ripple_pp * 1e3).toFixed(2)}mV` : "n/a"}`
+        : "not run",
+      diagnosticsSummary:
+        diagnostics.length > 0
+          ? diagnostics
+              .slice(0, 4)
+              .map((d) => `${d.code}:${d.message}`)
+              .join("; ")
+          : "none",
+    }),
+    [viewLayout, dockTab, scopeSource, selectedId, acOpts, transientCfg, pop, ac, transient, diagnostics]
   );
 
   const effectiveAcVisual = useMemo(() => {
@@ -1797,7 +1924,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.1"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.2"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -1860,6 +1987,19 @@ export default function App() {
               onSaveSubcircuitMacro={handleSaveSubcircuitMacro}
               onAlignElements={handleAlignElements}
             />
+            {guideHint && (
+              <div className="toast-guide" role="status">
+                <span>🧭 {guideHint}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setGuideHint(null)}
+                  aria-label="关闭向导提示"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             {err && (
               <div className="toast-err" role="alert">
                 <span>{err}</span>
@@ -1906,6 +2046,9 @@ export default function App() {
             <AgentPanel
               circuit={circuit}
               stability={stability}
+              uiContext={agentUiContext}
+              pendingPrompt={pendingAgentPrompt}
+              onPendingPromptConsumed={() => setPendingAgentPrompt(null)}
               onClose={() => setRightPane("inspector")}
             />
           )}
@@ -1958,6 +2101,7 @@ export default function App() {
             setSweepInitMode("step");
             setShowSweep(true);
           }}
+          onAskGuide={askWorkbenchGuide}
           onToggleOpen={() => setDockOpen((v) => !v)}
           onResize={setDockH}
           onTabChange={(t) => {

@@ -3,7 +3,10 @@
 use crate::metrics::{Metrics, Sample};
 use crate::mna::MnaSystem;
 use crate::netlist::{ControlBlock, Device, Netlist};
-use crate::transient::{initial_state, run_transient_from, State};
+use crate::transient::{
+    detect_primary_trigger, initial_state, run_transient_from, run_transient_until_trigger,
+    PopTrigger, State,
+};
 use std::time::Instant;
 use velopwl_ir::Diagnostic;
 
@@ -31,6 +34,9 @@ pub struct PopResult {
     pub converged: bool,
     pub iterations: u32,
     pub residual_norm: f64,
+    pub period: Option<f64>,
+    pub triggered: bool,
+    pub trigger: Option<PopTrigger>,
     pub steady_state_vec: Vec<f64>,
     pub steady_state: State,
     pub monodromy_phi: Vec<Vec<f64>>,
@@ -186,6 +192,51 @@ pub fn state_from_vec(net: &Netlist, x_vec: &[f64], t0: f64) -> State {
     st
 }
 
+/// Build a State at time t0 whose dynamic states equal x_vec while preserving the exact
+/// discrete trigger-entry mode (comparator/latch/switch states) of a Poincare section template.
+pub fn state_from_vec_like(net: &Netlist, x_vec: &[f64], template: &State, t0: f64) -> State {
+    let mut st = State {
+        t: t0,
+        x: vec![0.0; net.n_x],
+        diode_on: template.diode_on.clone(),
+        switch_on: template.switch_on.clone(),
+        cap_i: vec![0.0; net.devices.len()],
+        ind_v: vec![0.0; net.devices.len()],
+        integrator_y: vec![0.0; net.controls.len()],
+        comp_high: template.comp_high.clone(),
+        dt_in_high: template.dt_in_high.clone(),
+        dt_edge_time: vec![f64::NEG_INFINITY; net.controls.len()],
+        comp_x: vec![[0.0; 3]; net.controls.len()],
+    };
+    set_cap_voltages(net, &mut st.x, x_vec);
+    for (k, s) in state_layout(net).iter().enumerate() {
+        match s {
+            StateSlot::Inductor(i) => {
+                if let Device::Inductor { branch, .. } = &net.devices[*i] {
+                    st.x[*branch] = x_vec[k];
+                }
+            }
+            StateSlot::Integrator(i) => {
+                st.integrator_y[*i] = x_vec[k];
+            }
+            StateSlot::Compensator(i, slot) => {
+                st.comp_x[*i][*slot] = x_vec[k];
+            }
+            _ => {}
+        }
+    }
+    // Sync algebraic node voltages (vout, vref, vin behind ESR/Vsource) so step-0 comparator
+    // evaluations see true physical potentials instead of 0.0 V.
+    if let Some(xc) = crate::transient::solve_linear(net, &st, net.options.h_min, crate::netlist::IntegrationMethod::BackwardEuler) {
+        for i in 0..net.n_v {
+            if st.x[i] == 0.0 {
+                st.x[i] = xc[i];
+            }
+        }
+    }
+    st
+}
+
 /// One-period Poincare map P(x) = vec_from_state(run_transient_from(x, t0+T)).
 pub fn poincare_map(net: &Netlist, x_vec: &[f64], t0: f64) -> Option<Vec<f64>> {
     let period = net.switching_period()?;
@@ -240,29 +291,274 @@ pub fn solve_pop(net: &Netlist) -> PopResult {
     solve_pop_with(net, &PopOptions::default())
 }
 
+fn poincare_map_triggered(
+    net: &Netlist,
+    x_vec: &[f64],
+    template: &State,
+    trig: PopTrigger,
+    max_dt: f64,
+) -> Option<(Vec<f64>, f64, State)> {
+    let st = state_from_vec_like(net, x_vec, template, 0.0);
+    let (res, st_end, dt_opt) = run_transient_until_trigger(net, st, max_dt, false, trig);
+    if !res.converged {
+        return None;
+    }
+    let dt = dt_opt?;
+    Some((vec_from_state(net, &st_end), dt, st_end))
+}
+
+fn monodromy_triggered(
+    net: &Netlist,
+    x: &[f64],
+    template: &State,
+    trig: PopTrigger,
+    max_dt: f64,
+) -> Option<Vec<Vec<f64>>> {
+    let ns = x.len();
+    let mut phi = vec![vec![0.0; ns]; ns];
+    for j in 0..ns {
+        let eps = (1.0e-5 * x[j].abs()).max(1.0e-5);
+        let mut xp = x.to_vec();
+        xp[j] += eps;
+        let mut xm = x.to_vec();
+        xm[j] -= eps;
+        let (pp, _, _) = poincare_map_triggered(net, &xp, template, trig, max_dt)?;
+        let (pm, _, _) = poincare_map_triggered(net, &xm, template, trig, max_dt)?;
+        for i in 0..ns {
+            phi[i][j] = (pp[i] - pm[i]) / (2.0 * eps);
+        }
+    }
+    Some(phi)
+}
+
+fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopResult {
+    let empty_fail = |code: &str, msg: String| PopResult {
+        converged: false,
+        iterations: 0,
+        residual_norm: f64::NAN,
+        period: None,
+        triggered: true,
+        trigger: None,
+        steady_state_vec: vec![],
+        steady_state: initial_state(net),
+        monodromy_phi: vec![],
+        one_cycle_samples: vec![],
+        one_cycle_probe_names: vec![],
+        one_cycle_probe_series: vec![],
+        one_cycle_events: vec![],
+        one_cycle_diode_toggles: 0,
+        metrics: Metrics::default(),
+        diagnostics: vec![Diagnostic::error(code, msg)],
+        warmup_cycles: 0,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    };
+
+    if net.comparator_indices().is_empty() {
+        return empty_fail("POP-NO-CLOCK", "no PwlSwitch clock period or trigger comparator".into());
+    }
+
+    // Fast warm-up transient to settle onto the self-oscillating limit cycle and detect trigger
+    let mut warm_net = net.clone();
+    if warm_net.options.h_max > 25e-9 {
+        warm_net.options.h_max = 25e-9;
+    }
+    let mut detected: Option<(usize, f64, State)> = None;
+    let mut last_warm_diag = String::new();
+    for t_warm in [
+        net.options.t_end.clamp(80e-6, 250e-6),
+        net.options.t_end.clamp(400e-6, 1.5e-3),
+    ] {
+        let est_steps = ((t_warm / warm_net.options.h_max).ceil() as u64).saturating_mul(6).saturating_add(50_000);
+        warm_net.options.max_steps = warm_net.options.max_steps.max(est_steps);
+        let (wres, wend) = run_transient_from(&warm_net, initial_state(&warm_net), t_warm, false);
+        let comp_edges = wres.events.iter().filter(|e| e.kind == "comp" && e.to_on).count();
+        last_warm_diag = format!(
+            "t_warm={t_warm:.2e} converged={} steps={} events={} comp_rising={}",
+            wres.converged, wres.stats.steps, wres.events.len(), comp_edges
+        );
+        if std::env::var("POP_TRACE").is_ok() {
+            eprintln!("TRIG_WARM: {last_warm_diag}");
+        }
+        if wres.converged {
+            if let Some((bi, t_est)) = detect_primary_trigger(&warm_net, &wres.events) {
+                if std::env::var("POP_TRACE").is_ok() {
+                    eprintln!("TRIG_DETECT: comp_idx={bi} t_est={t_est:.3e} f_est={:.1}Hz", 1.0 / t_est);
+                }
+                detected = Some((bi, t_est, wend));
+                break;
+            }
+        }
+    }
+    let Some((comp_idx, t_est, warm_end)) = detected else {
+        return empty_fail(
+            "POP-NO-CLOCK",
+            format!("no fixed clock and no periodic self-oscillating trigger detected ({last_warm_diag})"),
+        );
+    };
+
+    // Capture a clean trigger-entry state right on a fresh rising edge of `comp_idx`
+    let cap_trig = PopTrigger {
+        comp_idx,
+        to_on: true,
+        min_dt: 0.0,
+    };
+    let cap_end = warm_end.t + (3.5 * t_est).max(1e-6);
+    let (_, mut template_st, cap_dt) =
+        run_transient_until_trigger(net, warm_end, cap_end, false, cap_trig);
+    if std::env::var("POP_TRACE").is_ok() {
+        eprintln!("TRIG_CAP: cap_dt={:?} x0={:?}", cap_dt, vec_from_state(net, &template_st));
+    }
+    if cap_dt.is_none() {
+        return empty_fail(
+            "POP-TRIGGER-MISS",
+            "failed to lock onto self-oscillating trigger edge".into(),
+        );
+    }
+
+    let trig = PopTrigger {
+        comp_idx,
+        to_on: true,
+        min_dt: (0.2 * t_est).max(net.options.h_min * 10.0),
+    };
+    let max_dt = (4.0 * t_est).max(2e-6);
+    let ns = state_dim(net);
+    let mut x = vec_from_state(net, &template_st);
+    let mut t_period = t_est;
+    let mut warmup_used = 0u32;
+
+    // A few triggered free-run cycles to land tightly on the Poincare section
+    for _ in 0..opt.warmup_cycles.min(6) {
+        if let Some((y, dt, st_next)) = poincare_map_triggered(net, &x, &template_st, trig, max_dt) {
+            x = y;
+            t_period = dt;
+            template_st = st_next;
+            warmup_used += 1;
+        }
+    }
+
+    let mut iterations = 0u32;
+    let mut phi = vec![vec![0.0; ns]; ns];
+    let mut residual_norm = f64::INFINITY;
+    let mut converged = false;
+
+    loop {
+        let Some((p_x, dt, st_next)) = poincare_map_triggered(net, &x, &template_st, trig, max_dt) else {
+            break;
+        };
+        t_period = dt;
+        let f: Vec<f64> = p_x.iter().zip(&x).map(|(a, b)| a - b).collect();
+        let nrm = inf_norm(&f);
+        residual_norm = nrm;
+        let xscale = x.iter().fold(1.0_f64, |a, b| a.max(b.abs()));
+        if nrm <= opt.tol && nrm / xscale <= opt.rel_tol {
+            template_st = st_next;
+            converged = true;
+            break;
+        }
+        if iterations >= opt.max_iter {
+            break;
+        }
+
+        let Some(p) = monodromy_triggered(net, &x, &template_st, trig, max_dt) else {
+            // Fall back to triggered free-run contraction
+            x = p_x;
+            template_st = st_next;
+            warmup_used += 1;
+            iterations += 1;
+            continue;
+        };
+        phi = p;
+        let mut jmat = vec![vec![0.0; ns]; ns];
+        for i in 0..ns {
+            for j in 0..ns {
+                jmat[i][j] = phi[i][j] - if i == j { 1.0 } else { 0.0 };
+            }
+        }
+        let rhs: Vec<f64> = f.iter().map(|v| -v).collect();
+        let Some(delta) = solve_dense(&jmat, &rhs) else {
+            x = p_x;
+            template_st = st_next;
+            warmup_used += 1;
+            iterations += 1;
+            continue;
+        };
+
+        let mut accepted = false;
+        for alpha in [1.0_f64, 0.5, 0.25, 0.125, 0.0625] {
+            let xt: Vec<f64> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
+            if let Some((pt, dt_t, _)) = poincare_map_triggered(net, &xt, &template_st, trig, max_dt) {
+                let fnew: Vec<f64> = pt.iter().zip(&xt).map(|(a, b)| a - b).collect();
+                if inf_norm(&fnew) < nrm {
+                    x = xt;
+                    t_period = dt_t;
+                    accepted = true;
+                    break;
+                }
+            }
+        }
+        iterations += 1;
+        if !accepted {
+            x = p_x;
+            template_st = st_next;
+            warmup_used += 1;
+        }
+    }
+
+    if let Some((p_x, dt, _)) = poincare_map_triggered(net, &x, &template_st, trig, max_dt) {
+        t_period = dt;
+        let f: Vec<f64> = p_x.iter().zip(&x).map(|(a, b)| a - b).collect();
+        residual_norm = inf_norm(&f);
+    }
+    if let Some(p) = monodromy_triggered(net, &x, &template_st, trig, max_dt) {
+        phi = p;
+    }
+
+    let st_ss = state_from_vec_like(net, &x, &template_st, 0.0);
+    let (last, _, dt_final) = run_transient_until_trigger(
+        net,
+        state_from_vec_like(net, &x, &template_st, 0.0),
+        max_dt,
+        true,
+        trig,
+    );
+    if let Some(dtf) = dt_final {
+        t_period = dtf;
+    }
+    let mut diagnostics = Vec::new();
+    if !converged {
+        diagnostics.push(Diagnostic::error(
+            "POP-NOT-CONVERGED",
+            format!("Triggered POP did not converge: residual={residual_norm:e}, iterations={iterations}"),
+        ));
+    }
+
+    PopResult {
+        converged,
+        iterations,
+        residual_norm,
+        period: Some(t_period),
+        triggered: true,
+        trigger: Some(trig),
+        steady_state_vec: x,
+        steady_state: st_ss,
+        monodromy_phi: phi,
+        one_cycle_samples: last.samples,
+        one_cycle_probe_names: last.probe_names,
+        one_cycle_probe_series: last.probe_series,
+        one_cycle_events: last.events,
+        one_cycle_diode_toggles: last.stats.diode_toggles,
+        metrics: last.metrics,
+        diagnostics,
+        warmup_cycles: warmup_used,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
 pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
     let start = Instant::now();
     let period = match net.switching_period() {
         Some(p) => p,
-        None => {
-            return PopResult {
-                converged: false,
-                iterations: 0,
-                residual_norm: f64::NAN,
-                steady_state_vec: vec![],
-                steady_state: initial_state(net),
-                monodromy_phi: vec![],
-                one_cycle_samples: vec![],
-                one_cycle_probe_names: vec![],
-                one_cycle_probe_series: vec![],
-                one_cycle_events: vec![],
-                one_cycle_diode_toggles: 0,
-                metrics: Metrics::default(),
-                diagnostics: vec![Diagnostic::error("POP-NO-CLOCK", "no PwlSwitch clock period")],
-                warmup_cycles: 0,
-                elapsed_ms: 0.0,
-            };
-        }
+        None => return solve_triggered_pop(net, opt, start),
     };
     let t0 = net.options.t_start;
     let ns = state_dim(net);
@@ -378,6 +674,9 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         converged,
         iterations,
         residual_norm,
+        period: Some(period),
+        triggered: false,
+        trigger: None,
         steady_state_vec: x,
         steady_state: st_ss,
         monodromy_phi: phi,

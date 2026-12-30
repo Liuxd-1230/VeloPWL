@@ -1,8 +1,8 @@
 //! M2-b: switching-circuit direct AC sweep by Floquet / sampled-data linearization.
 
-use crate::netlist::{Device, IntegrationMethod, Netlist, SwitchControlSpec};
-use crate::pop::{state_dim, state_from_vec, vec_from_state, PopResult};
-use crate::transient::{run_transient_from, solve_linear};
+use crate::netlist::{CompiledProbe, Device, IntegrationMethod, Netlist, ProbeTarget, SwitchControlSpec};
+use crate::pop::{state_dim, state_from_vec, state_from_vec_like, vec_from_state, PopResult};
+use crate::transient::{run_transient_from, run_transient_until_trigger, solve_linear};
 use velopwl_ir::Diagnostic;
 
 #[derive(Clone, Debug)]
@@ -306,7 +306,19 @@ fn sweep_from_gamma(
             diagnostics: vec![Diagnostic::error("AC-NO-OUTPUT", "no output observation available")],
         };
     };
-    let period = net.switching_period().unwrap();
+    let Some(period) = pop.period.or_else(|| net.switching_period()) else {
+        return AcResult {
+            converged: false,
+            points: vec![],
+            dc_gain_db: 0.0,
+            fc_hz: None,
+            phase_margin_deg: None,
+            gain_margin_db: None,
+            resonant_peak_hz: None,
+            max_mag_db: 0.0,
+            diagnostics: vec![Diagnostic::error("AC-NO-PERIOD", "no switching period available")],
+        };
+    };
     let npts = ((opt.f_stop / opt.f_start).log10() * opt.points_per_decade as f64).round() as usize + 1;
     let mut pts: Vec<AcPoint> = Vec::with_capacity(npts);
     for k in 0..npts {
@@ -840,6 +852,205 @@ pub fn sweep_vsource_to_output(net: &Netlist, pop: &PopResult, source_id: &str, 
     sweep_vsource_to_node(net, pop, source_id, None, opt)
 }
 
+/// Trapezoidal cycle-average of a target node voltage over one triggered switching cycle.
+fn cycle_avg_node_voltage(
+    net: &Netlist,
+    res: &crate::transient::TransientResult,
+    probe_idx: Option<usize>,
+) -> Option<f64> {
+    let n = res.samples.len();
+    if n < 2 {
+        return None;
+    }
+    let dt_tot = res.samples[n - 1].t - res.samples[0].t;
+    if !(dt_tot > 0.0) {
+        return None;
+    }
+    let mut area = 0.0;
+    if let Some(pi) = probe_idx {
+        let series = res.probe_series.get(pi)?;
+        if series.len() != n {
+            return None;
+        }
+        for i in 0..(n - 1) {
+            let dt = res.samples[i + 1].t - res.samples[i].t;
+            area += 0.5 * (series[i] + series[i + 1]) * dt;
+        }
+    } else {
+        let _ = net;
+        for i in 0..(n - 1) {
+            let dt = res.samples[i + 1].t - res.samples[i].t;
+            area += 0.5 * (res.samples[i].vout + res.samples[i + 1].vout) * dt;
+        }
+    }
+    Some(area / dt_tot)
+}
+
+/// Cycle-averaged Floquet AC sweep for self-oscillating / variable-frequency converters
+/// (ACOT, COT, Hysteretic) around their Triggered POP operating point:
+///   G(jw) = C_avg * (e^{j*w*T*}*I - Phi_trig)^{-1} * Gamma_v + D_avg
+/// Using cycle-averaged output observation captures true ACOT dynamics (ESR zero, modulator
+/// phase lag, double-pole near fsw/2) instead of trivially reading the valley-pinned trigger instant.
+fn sweep_triggered_vsource_to_node(
+    net: &Netlist,
+    pop: &PopResult,
+    source_id: &str,
+    output_node: Option<&str>,
+    opt: &AcOptions,
+) -> AcResult {
+    let fail = |code: &str, msg: String| AcResult {
+        converged: false,
+        points: vec![],
+        dc_gain_db: 0.0,
+        fc_hz: None,
+        phase_margin_deg: None,
+        gain_margin_db: None,
+        resonant_peak_hz: None,
+        max_mag_db: 0.0,
+        diagnostics: vec![Diagnostic::error(code, msg)],
+    };
+    let (Some(period), Some(trig)) = (pop.period, pop.trigger) else {
+        return fail("AC-NO-TRIGGER", "missing triggered POP metadata".into());
+    };
+    let exists = net
+        .devices
+        .iter()
+        .any(|d| matches!(d, Device::Vsource { id, .. } if id == source_id));
+    if !exists {
+        return fail("AC-NO-SOURCE", format!("voltage source '{source_id}' not found"));
+    }
+
+    let out_node = output_node
+        .and_then(|name| {
+            net.node_names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or_else(|| net.output_node_index());
+    let use_custom_probe = out_node != net.output_node_index();
+    let mut eval_net = net.clone();
+    let probe_idx = if use_custom_probe {
+        eval_net.probes = vec![CompiledProbe {
+            name: format!("v({})", eval_net.node_names[out_node]),
+            target: ProbeTarget::NodeVoltage(out_node),
+        }];
+        Some(0)
+    } else {
+        eval_net.probes.clear();
+        None
+    };
+
+    let ns = state_dim(&eval_net);
+    let x = &pop.steady_state_vec;
+    if ns == 0 || x.len() != ns {
+        return fail("AC-NO-STATES", "empty dynamic state vector".into());
+    }
+    let max_dt = (4.0 * period).max(2e-6);
+
+    // Compute (Phi_trig, C_avg) by central difference on each dynamic state
+    let mut phi = vec![vec![0.0; ns]; ns];
+    let mut c_avg = vec![0.0; ns];
+    for j in 0..ns {
+        let eps = (1e-5 * x[j].abs()).max(1e-5);
+        let mut xp = x.clone();
+        xp[j] += eps;
+        let mut xm = x.clone();
+        xm[j] -= eps;
+        let sp = state_from_vec_like(&eval_net, &xp, &pop.steady_state, 0.0);
+        let sm = state_from_vec_like(&eval_net, &xm, &pop.steady_state, 0.0);
+        let (rp, ep, dtp) = run_transient_until_trigger(&eval_net, sp, max_dt, true, trig);
+        let (rm, em, dtm) = run_transient_until_trigger(&eval_net, sm, max_dt, true, trig);
+        if !rp.converged || !rm.converged || dtp.is_none() || dtm.is_none() {
+            return fail("AC-TRIG-PHI-FAIL", "failed to evaluate triggered monodromy".into());
+        }
+        let vp = vec_from_state(&eval_net, &ep);
+        let vm = vec_from_state(&eval_net, &em);
+        for i in 0..ns {
+            phi[i][j] = (vp[i] - vm[i]) / (2.0 * eps);
+        }
+        let Some(ap) = cycle_avg_node_voltage(&eval_net, &rp, probe_idx) else {
+            return fail("AC-TRIG-OBS-FAIL", "failed to integrate cycle average".into());
+        };
+        let Some(am) = cycle_avg_node_voltage(&eval_net, &rm, probe_idx) else {
+            return fail("AC-TRIG-OBS-FAIL", "failed to integrate cycle average".into());
+        };
+        c_avg[j] = (ap - am) / (2.0 * eps);
+    }
+
+    // Compute (Gamma_v, D_avg) by central difference on source_id
+    let delta = 1e-4_f64;
+    let mut np = eval_net.clone();
+    let mut nm = eval_net.clone();
+    for d in &mut np.devices {
+        if let Device::Vsource { id, waveform, .. } = d {
+            if id == source_id {
+                waveform.offset_by(delta);
+            }
+        }
+    }
+    for d in &mut nm.devices {
+        if let Device::Vsource { id, waveform, .. } = d {
+            if id == source_id {
+                waveform.offset_by(-delta);
+            }
+        }
+    }
+    let sp = state_from_vec_like(&np, x, &pop.steady_state, 0.0);
+    let sm = state_from_vec_like(&nm, x, &pop.steady_state, 0.0);
+    let (rp, ep, dtp) = run_transient_until_trigger(&np, sp, max_dt, true, trig);
+    let (rm, em, dtm) = run_transient_until_trigger(&nm, sm, max_dt, true, trig);
+    if !rp.converged || !rm.converged || dtp.is_none() || dtm.is_none() {
+        return fail("AC-GAMMA-V-FAIL", "failed to evaluate triggered Gamma_v".into());
+    }
+    let vp = vec_from_state(&np, &ep);
+    let vm = vec_from_state(&nm, &em);
+    let gamma: Vec<f64> = vp
+        .iter()
+        .zip(&vm)
+        .map(|(a, b)| (a - b) / (2.0 * delta))
+        .collect();
+    let Some(ap) = cycle_avg_node_voltage(&np, &rp, probe_idx) else {
+        return fail("AC-TRIG-OBS-FAIL", "failed to integrate Gamma_v cycle average".into());
+    };
+    let Some(am) = cycle_avg_node_voltage(&nm, &rm, probe_idx) else {
+        return fail("AC-TRIG-OBS-FAIL", "failed to integrate Gamma_v cycle average".into());
+    };
+    let d_avg = (ap - am) / (2.0 * delta);
+
+    let mut diagnostics = Vec::new();
+    let npts = ((opt.f_stop / opt.f_start).log10() * opt.points_per_decade as f64).round() as usize + 1;
+    let mut pts: Vec<AcPoint> = Vec::with_capacity(npts);
+    for k in 0..npts {
+        let f = opt.f_start * 10.0_f64.powf(k as f64 / opt.points_per_decade as f64);
+        let th = 2.0 * std::f64::consts::PI * f * period;
+        let z = C64::new(th.cos(), th.sin());
+        let mut a = vec![vec![C64::default(); ns]; ns];
+        for i in 0..ns {
+            for j in 0..ns {
+                a[i][j] = C64::new(-phi[i][j], 0.0);
+            }
+            a[i][i] = a[i][i].add(z);
+        }
+        let b: Vec<C64> = gamma.iter().map(|g| C64::new(*g, 0.0)).collect();
+        let Some(xh) = csolve(a, b) else {
+            diagnostics.push(Diagnostic::error("AC-SINGULAR", format!("singular at f={f}")));
+            continue;
+        };
+        let mut g = C64::new(d_avg, 0.0);
+        for j in 0..ns {
+            g = g.add(C64::new(c_avg[j] * xh[j].re, c_avg[j] * xh[j].im));
+        }
+        pts.push(AcPoint {
+            freq_hz: f,
+            mag_db: 20.0 * g.abs().max(1e-300).log10(),
+            phase_deg: 0.0,
+            re: g.re,
+            im: g.im,
+        });
+    }
+    finalize_points(pts, diagnostics, npts)
+}
+
 pub fn sweep_vsource_to_node(
     net: &Netlist,
     pop: &PopResult,
@@ -859,6 +1070,9 @@ pub fn sweep_vsource_to_node(
             max_mag_db: 0.0,
             diagnostics: vec![Diagnostic::error("AC-NO-POP", "POP is not converged")],
         };
+    }
+    if pop.triggered {
+        return sweep_triggered_vsource_to_node(net, pop, source_id, output_node, opt);
     }
     let delta = 1e-4_f64;
     let Some(gamma) = gamma_vsource(net, pop, source_id, delta) else {

@@ -289,7 +289,7 @@ pub fn analyze_stability(
     pop: &PopResult,
     ac: Option<(&str, &AcResult)>,
 ) -> StabilityReport {
-    let period = net.switching_period();
+    let period = pop.period.or_else(|| net.switching_period());
     let fsw = period.map(|t| 1.0 / t);
 
     let raw_eigs = eigenvalues_real_matrix(&pop.monodromy_phi);

@@ -33,13 +33,44 @@ fn json_to_js(val: &Value, ctx: &mut Context) -> JsValue {
     JsValue::from_json(val, ctx).unwrap_or(JsValue::undefined())
 }
 
+/// Panic-free JS -> serde_json::Value conversion.
+/// Uses ECMAScript's own `JSON.stringify` so nested `undefined`, `NaN`, `Infinity`,
+/// functions, and Symbols NEVER trigger `boa_engine`'s `todo!("undefined to JSON")` panic.
 fn js_to_json(val: &JsValue, ctx: &mut Context) -> Value {
     if val.is_undefined() || val.is_null() {
         return Value::Null;
     }
-    val.to_json(ctx)
-        .ok()
-        .unwrap_or_else(|| Value::String(val.display().to_string()))
+    if let Some(b) = val.as_boolean() {
+        return Value::Bool(b);
+    }
+    if let Some(n) = val.as_number() {
+        return serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+    }
+    if let Some(s) = val.as_string() {
+        return Value::String(s.to_std_string_escaped());
+    }
+    if let Ok(json_obj) = ctx.global_object().get(js_string!("JSON"), ctx) {
+        if let Some(obj) = json_obj.as_object() {
+            if let Ok(stringify_val) = obj.get(js_string!("stringify"), ctx) {
+                if let Some(stringify_fn) = stringify_val.as_callable() {
+                    if let Ok(res) = stringify_fn.call(&json_obj, std::slice::from_ref(val), ctx) {
+                        if res.is_undefined() || res.is_null() {
+                            return Value::Null;
+                        }
+                        if let Some(s) = res.as_string() {
+                            let raw = s.to_std_string_escaped();
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                                return parsed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Value::String(val.display().to_string())
 }
 
 fn js_err(msg: impl Into<String>) -> JsError {
@@ -91,6 +122,29 @@ fn summarize_sim_value(raw: Value) -> Value {
 /// access to VeloPWL's live canvas and PWL/POP/AC/Transient/Stability engines.
 pub fn execute_ptc_blocking(state: AppState, code: String) -> PtcExecutionOutput {
     let t0 = Instant::now();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_ptc_inner(state, code, t0)
+    })) {
+        Ok(out) => out,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "PTC runtime panic".to_string());
+            PtcExecutionOutput {
+                ok: false,
+                result: Value::Null,
+                logs: vec![],
+                tool_calls: vec![],
+                elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                error: Some(format!("PTC sandbox recovered from internal panic: {msg}")),
+            }
+        }
+    }
+}
+
+fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecutionOutput {
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let tool_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -459,6 +513,81 @@ mod tests {
         assert!(
             (il - 20.0).abs() < 2.0,
             "20A load current should regulate near 20A, got {il:.2}A"
+        );
+    }
+
+    #[test]
+    fn ptc_undefined_does_not_panic_and_acot_v2_supports_triggered_pop_and_bode() {
+        let state = AppState::new();
+        // 1) Returning undefined / nested undefined / NaN must NEVER panic boa_engine
+        let undef_out = execute_ptc_blocking(
+            state.clone(),
+            r#"const x = { a: undefined, b: [1, undefined, NaN], ok: true }; return x;"#.into(),
+        );
+        assert!(undef_out.ok, "undefined return failed: {:?}", undef_out.error);
+        assert_eq!(undef_out.result["ok"], true);
+
+        // 2) Exact user ACOT v2 script (VIN-fed RC ramp, omitting vth on pwl_switch)
+        let script = r#"
+            const Vin=18,Vout=1,Iout=20,fsw=500e3,Rhs=.004,Rls=.0016,DCR=.001,Rload=Vout/Iout;
+            const duty=(Vout+Iout*(Rls+DCR))/(Vin-Iout*(Rhs-Rls)),Ton=duty/fsw;
+            const L=0.47e-6,C=470e-6,ESR=Math.max(.002,Ton/(2*C)),Rton=1e4,Rreset=.1;
+            const Vreset=Vin*Rreset/(Rton+Rreset),Cton=Ton/(Rton*Math.log((Vin-Vreset)/(Vin-Vout)));
+            const dc=(id,p,value)=>({id,kind:'vsource',p,n:'gnd',waveform:{type:'dc',value}});
+            const sw=(id,p,n,r,signal)=>({id,kind:'pwl_switch',p,n,on:{r},off:{r:1e8},control:{type:'signal',signal}});
+            const ir={
+              schemaVersion:'0.1.0',
+              meta:{name:'ACOT v2 | 18 V -> 1 V | 500 kHz',description:'VIN-fed RC ramp ACOT'},
+              ground:'gnd',nodes:[],signals:[],
+              parameters:{Vin,Vref:Vout,Cton,L,C,ESR,DCR,Rload,Rton},
+              elements:[
+                dc('V1','vin','$Vin'),
+                {id:'CIN',kind:'capacitor',p:'vin',n:'gnd',c:100e-6,esr:.002,ic:Vin},
+                sw('S_HS','vin','sw',Rhs,'gate_hs'),
+                sw('S_LS','sw','gnd',Rls,'gate_ls'),
+                {id:'L1',kind:'inductor',p:'sw',n:'vout',l:'$L',dcr:'$DCR',ic:Iout},
+                {id:'COUT',kind:'capacitor',p:'vout',n:'gnd',c:'$C',esr:'$ESR',ic:Vout},
+                {id:'RLOAD',kind:'resistor',p:'vout',n:'gnd',r:'$Rload'},
+                dc('VREF','vref','$Vref'),
+                {id:'CMP_FB',kind:'comparator',inp:'vref',inn:'vout',out:'cot_trig',hyst:.002},
+                {id:'SR_COT',kind:'sr_latch',set:'cot_trig',reset:'cot_timeout',out:'gate_hs',out_bar:'gate_ls'},
+                {id:'R_TON',kind:'resistor',p:'vin',n:'v_ton',r:'$Rton'},
+                {id:'C_TON',kind:'capacitor',p:'v_ton',n:'gnd',c:'$Cton',ic:0},
+                sw('S_RST','v_ton','gnd',Rreset,'gate_ls'),
+                {id:'CMP_TON',kind:'comparator',inp:'v_ton',inn:'vout',out:'cot_timeout',hyst:0}
+              ],
+              analyses:[{id:'tran',kind:'transient',tStart:0,tEnd:70e-6,hInit:1e-9,hMax:5e-9,hMin:1e-12,metricsWindowCycles:8,probes:['v(vout)','i(L1)','v(sw)','v(v_ton)','s(gate_hs)']}]
+            };
+            const setRes = velopwl.setSchematic(ir);
+            return { valid: setRes.valid, pop: setRes.simulation?.pop, ac: setRes.simulation?.ac };
+        "#;
+        let out = execute_ptc_blocking(state.clone(), script.into());
+        assert!(out.ok, "ACOT v2 PTC failed: {:?}", out.error);
+        assert_eq!(out.result["valid"], true);
+        let pop = &out.result["pop"];
+        assert_eq!(pop["converged"], true, "Triggered POP should converge on ACOT v2: {pop}");
+        assert_eq!(pop["triggered"], true);
+        let fsw = pop["switchingFreqHz"].as_f64().unwrap_or(0.0);
+        assert!(
+            fsw > 350e3 && fsw < 650e3,
+            "ACOT v2 POP fsw should be near 500 kHz, got {fsw:.1} Hz"
+        );
+        let ac = &out.result["ac"];
+        assert_eq!(ac["converged"], true, "AC Bode should converge on ACOT v2: {ac}");
+        assert!(
+            ac["points"].as_array().map(|a| a.len()).unwrap_or(0) > 50,
+            "AC Bode should contain full sweep points"
+        );
+        // Also verify transient auto-period detection for 末4周期 slicing
+        let ir = state.canvas.read().unwrap().clone().unwrap();
+        let net = crate::make_net(&ir).unwrap();
+        let tr = velopwl_core::transient::run_transient(&net);
+        let per = velopwl_core::transient::detect_switching_period(&net, &tr)
+            .expect("should detect ACOT switching period from transient");
+        assert!(
+            (1.0 / per) > 350e3 && (1.0 / per) < 650e3,
+            "Detected transient fsw should be near 500 kHz, got {:.1} Hz",
+            1.0 / per
         );
     }
 }

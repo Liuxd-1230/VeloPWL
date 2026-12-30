@@ -79,6 +79,7 @@ interface WaveformDockProps {
   onCompDesignerOpenChange: (open: boolean) => void;
   onApplyCompensator: (state: CompDesignState) => void;
   onOpenStepTest?: () => void;
+  onAskGuide?: (prompt: string) => void;
   fullPage?: boolean;
   onToggleFullPage?: () => void;
   onPopoutWindow?: () => void;
@@ -205,6 +206,7 @@ export function WaveformDock({
   onCompDesignerOpenChange,
   onApplyCompensator,
   onOpenStepTest,
+  onAskGuide,
   fullPage = false,
   onToggleFullPage,
   onPopoutWindow,
@@ -1169,6 +1171,11 @@ export function WaveformDock({
                   <option value={0}>全量</option>
                 </select>
               </label>
+              {transient?.detectedFreqHz && (
+                <span className="muted numeric" title="自动测得自激/实际开关频率">
+                  fsw≈{formatFreq(transient.detectedFreqHz)}
+                </span>
+              )}
               <button
                 type="button"
                 className="btn btn-xs primary"
@@ -1358,17 +1365,33 @@ export function WaveformDock({
                         </>
                       )}
                     </span>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onScopeSourceChange("transient");
-                        onRunTransient();
-                      }}
-                    >
-                      切「瞬态」查看真实发散波形
-                    </button>
+                    <div className="btn-group">
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onScopeSourceChange("transient");
+                          onRunTransient();
+                        }}
+                      >
+                        切「瞬态」查看波形
+                      </button>
+                      {onAskGuide && (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onAskGuide(
+                              "当前电路 POP 提示未收敛或不稳定，请结合画布与当前配置解释原因，并指导我如何排查或修复。"
+                            );
+                          }}
+                        >
+                          🧭 问向导
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
                 {panes.map((pane) => (
@@ -1477,6 +1500,21 @@ export function WaveformDock({
                       {compDesignerOpen ? " · 实线=当前 / 虚线=补偿预测" : ""}
                       {compDesignerOpen && compPickTarget ? ` · 点击放置 ${compPickTarget}` : ""}
                     </span>
+                    {onAskGuide && (!ac?.points?.length || ac?.outputNode?.toLowerCase().includes("ref")) && (
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        style={{ marginLeft: 8 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onAskGuide(
+                            "我当前在波特图页面，为什么扫不出波特图或曲线异常？请检查我的 ~AC 源、Bode 探针和电路状态，必要时直接帮我配好并解释原理。"
+                          );
+                        }}
+                      >
+                        🧭 问向导排查
+                      </button>
+                    )}
                   </div>
                   <UplotChart
                     data={bodeMagData}

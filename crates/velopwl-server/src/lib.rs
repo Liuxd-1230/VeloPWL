@@ -1,5 +1,6 @@
 //! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
 
+pub mod guide;
 pub mod llm;
 pub mod pi_harness;
 pub mod plugins;
@@ -174,8 +175,10 @@ fn pop_auto(net: &Netlist) -> PopResult {
 }
 
 fn pop_response(net: &Netlist, p: &PopResult, include_one: bool) -> Value {
+    let eff_period = p.period.or_else(|| net.switching_period());
     let mut v = json!({
         "converged": p.converged, "iterations": p.iterations, "residualNorm": p.residual_norm,
+        "period": eff_period, "switchingFreqHz": eff_period.map(|t| 1.0 / t), "triggered": p.triggered,
         "elapsedMs": p.elapsed_ms, "metrics": metrics_json(&p.metrics), "steadyStateVec": p.steady_state_vec,
         "stateLabels": state_labels(net), "diagnostics": diag_json(&p.diagnostics)
     });
@@ -369,14 +372,19 @@ async fn api_transient(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr> 
     let maxp = body.get("maxPoints").and_then(|x| x.as_u64()).unwrap_or(4000) as usize;
     let window_cycles = body.get("windowCycles").and_then(|x| x.as_u64()).unwrap_or(0);
     let r = run_transient(&net);
+    let eff_period = velopwl_core::transient::detect_switching_period(&net, &r);
     let t_win = if window_cycles > 0 {
-        net.switching_period()
-            .and_then(|per| r.samples.last().map(|last| (last.t - per * window_cycles as f64).max(0.0)))
+        eff_period.and_then(|per| {
+            r.samples
+                .last()
+                .map(|last| (last.t - per * window_cycles as f64).max(0.0))
+        })
     } else {
         body.get("viewStart").and_then(|x| x.as_f64())
     };
     Ok(Json(
-        json!({"converged": r.converged, "metrics": metrics_json(&r.metrics), "stats": stats_json(&r.stats),
+        json!({"converged": r.converged, "detectedPeriod": eff_period, "detectedFreqHz": eff_period.map(|p| 1.0 / p),
+        "metrics": metrics_json(&r.metrics), "stats": stats_json(&r.stats),
         "diagnostics": diag_json(&r.diagnostics), "waveform": peak_downsample(&r.samples, &r.probe_names, &r.probe_series, maxp, t_win)}),
     ))
 }
@@ -854,6 +862,29 @@ pub(crate) fn execute_canvas_tool_sync(
                     "toolCalls": out.tool_calls,
                     "elapsedMs": out.elapsed_ms,
                     "error": out.error
+                }))
+            }
+            "get_workbench_guide" => {
+                let topic = args
+                    .get("topic")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("overview");
+                Ok(crate::guide::lookup_guide(topic))
+            }
+            "guide_ui_action" => {
+                let mut payload = json!({
+                    "type": "ui_guide",
+                    "action": args
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Some(hint) = args.get("hint") {
+                        obj.insert("hint".into(), hint.clone());
+                    }
+                }
+                let _ = state.tx.send(payload);
+                Ok(json!({
+                    "ok": true,
+                    "applied": args
                 }))
             }
             "add_element" => {
