@@ -7,11 +7,22 @@ export interface SavedProject {
   circuit: CircuitIR;
 }
 
-const STORAGE_KEY = "velopwl.projects.v1";
+export class ProjectStoreError extends Error {
+  code: string;
+  existingId?: string;
+  constructor(message: string, code: string, existingId?: string) {
+    super(message);
+    this.code = code;
+    this.existingId = existingId;
+  }
+}
 
-export function listLocalProjects(): SavedProject[] {
+const LEGACY_STORAGE_KEY = "velopwl.projects.v1";
+const MIGRATED_FLAG_KEY = "velopwl.projects.migrated.v2";
+
+export function listLegacyLocalProjects(): SavedProject[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return [];
     const arr = JSON.parse(raw);
     if (!Array.isArray(arr)) return [];
@@ -23,34 +34,84 @@ export function listLocalProjects(): SavedProject[] {
   }
 }
 
-export function saveLocalProject(name: string, circuit: CircuitIR): SavedProject[] {
-  const cleanName = name.trim() || circuit.meta?.name || "未命名工程";
-  const all = listLocalProjects();
-  const existingIdx = all.findIndex((p) => p.name === cleanName);
-  const entry: SavedProject = {
-    id: existingIdx >= 0 ? all[existingIdx].id : `proj_${Date.now()}`,
-    name: cleanName,
-    updatedAt: Date.now(),
-    circuit: {
-      ...circuit,
-      meta: { ...(circuit.meta ?? {}), name: cleanName },
-    },
-  };
-  const next = existingIdx >= 0 ? all.map((p, i) => (i === existingIdx ? entry : p)) : [entry, ...all];
+/**
+ * Load user projects from the cross-port persistent backend store (`%LOCALAPPDATA%\VeloPWL\projects.json`),
+ * automatically migrating any legacy port-scoped `localStorage` entries once without loss.
+ */
+export async function fetchProjects(): Promise<SavedProject[]> {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next.slice(0, 30)));
+    const legacy = listLegacyLocalProjects();
+    if (legacy.length > 0 && !localStorage.getItem(MIGRATED_FLAG_KEY)) {
+      const migRes = await fetch("/api/projects/migrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projects: legacy }),
+      });
+      if (migRes.ok) {
+        try {
+          localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+        } catch {
+          // ignore
+        }
+        const data = (await migRes.json()) as { projects?: SavedProject[] };
+        if (Array.isArray(data.projects)) return data.projects;
+      }
+    }
+    const r = await fetch("/api/projects", { cache: "no-store" });
+    if (!r.ok) return legacy;
+    const data = (await r.json()) as { projects?: SavedProject[] };
+    return Array.isArray(data.projects) ? data.projects : legacy;
   } catch {
-    // ignore quota errors
+    return listLegacyLocalProjects();
   }
-  return listLocalProjects();
 }
 
-export function deleteLocalProject(id: string): SavedProject[] {
-  const next = listLocalProjects().filter((p) => p.id !== id);
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore
+/**
+ * Save or update a project in the persistent backend store.
+ * - Passing `id` updates that exact project by ID.
+ * - Omitting `id` creates a new project; if the name already exists and `overwrite !== true`,
+ *   throws `ProjectStoreError` with `code === "DUPLICATE_NAME"` (never silently overwrites!).
+ */
+export async function saveProject(opts: {
+  id?: string | null;
+  name: string;
+  circuit: CircuitIR;
+  overwrite?: boolean;
+}): Promise<{ project: SavedProject; projects: SavedProject[] }> {
+  const cleanName = opts.name.trim() || opts.circuit.meta?.name || "未命名工程";
+  const r = await fetch("/api/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: opts.id || undefined,
+      name: cleanName,
+      circuit: opts.circuit,
+      overwrite: Boolean(opts.overwrite),
+    }),
+  });
+  const data = (await r.json()) as {
+    ok?: boolean;
+    error?: string;
+    code?: string;
+    existingId?: string;
+    project?: SavedProject;
+    projects?: SavedProject[];
+  };
+  if (!r.ok || !data.project || !Array.isArray(data.projects)) {
+    throw new ProjectStoreError(
+      data.error || `保存工程失败 (${r.status})`,
+      data.code || "SAVE_FAILED",
+      data.existingId
+    );
   }
-  return next;
+  return { project: data.project, projects: data.projects };
+}
+
+export async function deleteProject(id: string): Promise<SavedProject[]> {
+  const r = await fetch(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!r.ok) {
+    throw new Error(`删除工程失败 (${r.status})`);
+  }
+  const data = (await r.json()) as { projects?: SavedProject[] };
+  return Array.isArray(data.projects) ? data.projects : [];
 }

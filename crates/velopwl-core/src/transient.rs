@@ -237,11 +237,11 @@ pub fn sync_signal_switches(net: &Netlist, st: &mut State) {
     );
     for (i, d) in net.devices.iter().enumerate() {
         if let Device::PwlSwitch {
-            control: SwitchControlSpec::Signal { signal, vth },
+            control: SwitchControlSpec::Signal { source, vth },
             ..
         } = d
         {
-            st.switch_on[i] = y.get(*signal).copied().unwrap_or(f64::NAN) > *vth;
+            st.switch_on[i] = net.signal_ref_value(*source, &st.x, &y) > *vth;
         }
     }
 }
@@ -1471,9 +1471,11 @@ fn run_transient_from_inner(
         if p_sw_dyn > 0.0 {
             mets.loss_breakdown.switch_sw_w = p_sw_dyn;
             mets.p_loss_w += p_sw_dyn;
-            let p_in_eff = mets.p_in_w + p_sw_dyn;
-            if p_in_eff > 1e-12 {
-                mets.efficiency_pct = (mets.p_out_w / p_in_eff * 100.0).clamp(0.0, 100.0);
+            if mets.efficiency_valid {
+                let p_in_eff = mets.p_in_w + p_sw_dyn;
+                if p_in_eff > 1e-12 {
+                    mets.efficiency_pct = (mets.p_out_w / p_in_eff * 100.0).clamp(0.0, 100.0);
+                }
             }
         }
     }
@@ -1539,7 +1541,16 @@ pub fn detect_primary_trigger(net: &Netlist, events: &[EventRecord]) -> Option<(
             }
             // Directly driving a PwlSwitch
             if net.devices.iter().any(|d| {
-                matches!(d, Device::PwlSwitch { control: SwitchControlSpec::Signal { signal, .. }, .. } if *signal == sig)
+                matches!(
+                    d,
+                    Device::PwlSwitch {
+                        control: SwitchControlSpec::Signal {
+                            source: crate::netlist::SignalRef::Signal(signal),
+                            ..
+                        },
+                        ..
+                    } if *signal == sig
+                )
             }) {
                 score += 50;
             }

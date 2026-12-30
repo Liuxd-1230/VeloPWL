@@ -1454,9 +1454,21 @@ export function WaveformDock({
                   <div className="metric-card">
                     <span className="m-label">效率 η / 功率</span>
                     <strong className="m-val numeric">
-                      {activeMetrics?.efficiency_pct !== undefined &&
-                      activeMetrics.p_in_w &&
-                      activeMetrics.p_in_w > 0 ? (
+                      {activeMetrics && activeMetrics.efficiency_valid === false ? (
+                        <span
+                          className="muted"
+                          title={
+                            activeMetrics.window_status === "transient_discharge"
+                              ? "当前窗口输出功率高于输入功率（储能电容/电感放电中），稳态效率不可用"
+                              : "当前窗口未检测到稳态开关周期，稳态效率不可用"
+                          }
+                        >
+                          非稳态 · {activeMetrics.p_out_w?.toFixed(2) ?? "0.00"}/
+                          {activeMetrics.p_in_w?.toFixed(2) ?? "0.00"}W
+                        </span>
+                      ) : activeMetrics?.efficiency_pct !== undefined &&
+                        activeMetrics.p_in_w &&
+                        activeMetrics.p_in_w > 0 ? (
                         <>
                           <span className="c4">{activeMetrics.efficiency_pct.toFixed(2)}%</span>
                           {" · "}

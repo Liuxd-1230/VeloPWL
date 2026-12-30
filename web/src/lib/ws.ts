@@ -38,6 +38,11 @@ export interface WsUiGuide {
   };
 }
 
+export interface WsScopeSnapshot {
+  type: "scope_snapshot";
+  snapshot: Record<string, unknown>;
+}
+
 export type WsStatus = "connecting" | "open" | "closed";
 
 export class SimWsClient {
@@ -47,6 +52,7 @@ export class SimWsClient {
   private errorCb: (msg: string) => void;
   private canvasSyncCb?: (ev: WsCanvasSync) => void;
   private uiGuideCb?: (ev: WsUiGuide) => void;
+  private scopeSnapshotCb?: (ev: WsScopeSnapshot) => void;
   private reconnectTimer: number | null = null;
   private closedByUser = false;
   private inFlight = false;
@@ -57,13 +63,15 @@ export class SimWsClient {
     onResult: (r: WsSimResult) => void,
     onError: (msg: string) => void,
     onCanvasSync?: (ev: WsCanvasSync) => void,
-    onUiGuide?: (ev: WsUiGuide) => void
+    onUiGuide?: (ev: WsUiGuide) => void,
+    onScopeSnapshot?: (ev: WsScopeSnapshot) => void
   ) {
     this.statusCb = onStatus;
     this.resultCb = onResult;
     this.errorCb = onError;
     this.canvasSyncCb = onCanvasSync;
     this.uiGuideCb = onUiGuide;
+    this.scopeSnapshotCb = onScopeSnapshot;
     this.connect();
   }
 
@@ -96,6 +104,10 @@ export class SimWsClient {
           }
           if (data.type === "ui_guide") {
             this.uiGuideCb?.(data as WsUiGuide);
+            return;
+          }
+          if (data.type === "scope_snapshot") {
+            this.scopeSnapshotCb?.(data as WsScopeSnapshot);
             return;
           }
           this.inFlight = false;

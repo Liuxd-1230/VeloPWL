@@ -61,19 +61,22 @@ export function UpdateDialog({ open, onClose, initialInfo, onInfoUpdated }: Prop
       setStatusMsg(
         `${res.message}（SHA-256 ${res.sha256Verified ? "已验证" : "已计算"}，共 ${res.extractedFiles} 个文件）`
       );
-      // Poll /api/health until the upgraded server comes back online, then reload UI automatically
+      // Poll /api/health until the upgraded server comes back online with the target version
       const started = Date.now();
       const poll = async () => {
         if (Date.now() - started > 45_000) {
           setRestarting(false);
-          setStatusMsg("服务已完成替换，请手动刷新页面。");
+          setStatusMsg(null);
+          setErrorMsg(
+            `等待新版本 (v${res.toVersion ?? "latest"}) 服务响应超时，更新状态未知。请检查安装目录是否已替换，或直接下载最新安装包覆盖安装。`
+          );
           return;
         }
         try {
           const r = await fetch("/api/health", { cache: "no-store" });
           if (r.ok) {
             const h = (await r.json()) as { version?: string };
-            if (!res.toVersion || h.version === res.toVersion || Date.now() - started > 4_000) {
+            if (res.toVersion && h.version === res.toVersion) {
               window.location.reload();
               return;
             }
@@ -109,7 +112,7 @@ export function UpdateDialog({ open, onClose, initialInfo, onInfoUpdated }: Prop
           <div>
             <div className="muted" style={{ fontSize: 11 }}>当前安装版本</div>
             <div className="numeric" style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>
-              v{info?.currentVersion ?? "0.4.1"}
+              v{info?.currentVersion ?? "0.4.3"}
             </div>
           </div>
           <div>
@@ -207,6 +210,10 @@ export function UpdateDialog({ open, onClose, initialInfo, onInfoUpdated }: Prop
             {info.releaseNotes}
           </div>
         )}
+
+        <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+          注：从 v0.3.x 及更早版本升级到包含原生桌面端 <code>VeloPWL.exe</code> 的 v0.4+，建议直接运行新版 Windows 安装包或重新解压便携 ZIP。
+        </div>
 
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
           <a

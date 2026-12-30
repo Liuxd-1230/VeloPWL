@@ -4,6 +4,7 @@ pub mod guide;
 pub mod llm;
 pub mod pi_harness;
 pub mod plugins;
+pub mod projects;
 pub mod ptc;
 pub mod stability_svc;
 pub mod updater;
@@ -35,6 +36,7 @@ use velopwl_ir::CircuitIR;
 #[derive(Clone)]
 pub struct AppState {
     pub canvas: Arc<RwLock<Option<CircuitIR>>>,
+    pub scope_snapshot: Arc<RwLock<Option<Value>>>,
     pub tx: broadcast::Sender<Value>,
 }
 
@@ -43,6 +45,7 @@ impl AppState {
         let (tx, _) = broadcast::channel(64);
         Self {
             canvas: Arc::new(RwLock::new(None)),
+            scope_snapshot: Arc::new(RwLock::new(None)),
             tx,
         }
     }
@@ -67,6 +70,8 @@ fn metrics_json(m: &velopwl_core::metrics::Metrics) -> Value {
         "p_out_w": m.p_out_w,
         "p_loss_w": m.p_loss_w,
         "efficiency_pct": m.efficiency_pct,
+        "efficiency_valid": m.efficiency_valid,
+        "window_status": m.window_status,
         "loss_breakdown": {
             "switch_cond_w": m.loss_breakdown.switch_cond_w,
             "switch_sw_w": m.loss_breakdown.switch_sw_w,
@@ -619,6 +624,23 @@ async fn api_canvas_sync(
     let ir = circuit_from_body(&body).map_err(bad)?;
     *state.canvas.write().unwrap() = Some(ir);
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_scope_snapshot_get(State(state): State<AppState>) -> Json<Value> {
+    let snap = state.scope_snapshot.read().unwrap().clone();
+    Json(json!({ "snapshot": snap }))
+}
+
+async fn api_scope_snapshot_post(
+    State(state): State<AppState>,
+    ExtractJson(body): ExtractJson<Value>,
+) -> Json<Value> {
+    *state.scope_snapshot.write().unwrap() = Some(body.clone());
+    let _ = state.tx.send(json!({
+        "type": "scope_snapshot",
+        "snapshot": body
+    }));
+    Json(json!({ "ok": true }))
 }
 
 fn ensure_canvas_circuit(state: &AppState) -> CircuitIR {
@@ -1556,6 +1578,10 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         .route("/api/plugins/{id}/asset/{*path}", get(plugins::api_plugins_asset))
         .route("/api/update/check", get(updater::api_update_check))
         .route("/api/update/apply", post(updater::api_update_apply))
+        .route("/api/projects", get(projects::api_projects_list).post(projects::api_projects_save))
+        .route("/api/projects/migrate", post(projects::api_projects_migrate))
+        .route("/api/projects/{id}", axum::routing::delete(projects::api_projects_delete))
+        .route("/api/scope/snapshot", get(api_scope_snapshot_get).post(api_scope_snapshot_post))
         .route("/api/canvas", get(api_canvas_get))
         .route("/api/canvas/sync", post(api_canvas_sync))
         .route("/api/canvas/tool", post(api_canvas_tool))
@@ -1568,5 +1594,85 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
             .layer(middleware::from_fn(no_cache_html))
     } else {
         api
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+
+    #[test]
+    fn sxsch_roundtrip_preserves_numerical_simulation_for_ccm_and_type3_buck() {
+        // Audit finding #4: CCM Buck & Type III Buck must simulate identically after .sxsch export -> import
+        for (name, raw) in [
+            (
+                "m1_buck_12v5v_ccm",
+                include_str!("../../../examples/m1_buck_12v5v_ccm.circuit.json"),
+            ),
+            (
+                "m9_buck_type3_compensator",
+                include_str!("../../../examples/m9_buck_type3_compensator.circuit.json"),
+            ),
+        ] {
+            let orig: CircuitIR = serde_json::from_str(raw).unwrap();
+            let orig_net = make_net(&orig).unwrap();
+            let orig_pop = pop_auto(&orig_net);
+            assert!(orig_pop.converged, "{name} original POP must converge");
+
+            let exported = velopwl_importer::export_sxsch(&orig, "sxsch");
+            assert!(exported.warnings.is_empty(), "{name} export warnings: {:?}", exported.warnings);
+            let re = velopwl_importer::import_sxsch(&exported.content, name).unwrap();
+            let diags = velopwl_ir::validate(&re.circuit);
+            assert!(diags.is_empty(), "{name} re-imported validation errors: {diags:?}");
+
+            let re_net = make_net(&re.circuit).expect("re-imported netlist must compile cleanly");
+            let re_pop = pop_auto(&re_net);
+            assert!(re_pop.converged, "{name} re-imported POP must converge");
+            let dv = (orig_pop.metrics.vout_avg - re_pop.metrics.vout_avg).abs();
+            assert!(
+                dv < 2e-3,
+                "{name} round-trip Vout mismatch: orig={:.6}V vs reimport={:.6}V (diff={:.4}V)",
+                orig_pop.metrics.vout_avg,
+                re_pop.metrics.vout_avg,
+                dv
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_cot_template_regulates_and_stalled_discharge_never_reports_100pct_efficiency() {
+        // Audit finding #5a: bundled COT Buck template must continuously switch and regulate at ~1.2V
+        let raw = include_str!("../../../plugins/velopwl.cot-toolkit/templates/cot_buck_12v1v2.circuit.json");
+        let ir: CircuitIR = serde_json::from_str(raw).unwrap();
+        let net = make_net(&ir).unwrap();
+        let tr = run_transient(&net);
+        assert!(tr.converged);
+        assert!(
+            (tr.metrics.vout_avg - 1.20).abs() < 0.05,
+            "COT template must regulate near 1.20V, got {:.4}V",
+            tr.metrics.vout_avg
+        );
+        assert!(tr.metrics.efficiency_valid, "steady-state COT efficiency should be valid");
+
+        // Audit finding #5b: pure RC discharge with no switching period MUST NOT report fake 100% efficiency
+        let discharge_ir: CircuitIR = serde_json::from_str(r#"{
+            "schemaVersion": "0.1.0",
+            "meta": { "name": "rc-discharge" },
+            "ground": "gnd",
+            "nodes": ["gnd", "vin", "vout"],
+            "signals": [],
+            "parameters": {},
+            "elements": [
+                { "kind": "vsource", "id": "V1", "p": "vin", "n": "gnd", "waveform": { "type": "dc", "value": 12.0 } },
+                { "kind": "resistor", "id": "R_OFF", "p": "vin", "n": "vout", "r": 1e7 },
+                { "kind": "capacitor", "id": "C1", "p": "vout", "n": "gnd", "c": 47e-6, "ic": 5.0 },
+                { "kind": "resistor", "id": "RLOAD", "p": "vout", "n": "gnd", "r": 5.0 }
+            ],
+            "analyses": [{ "id": "tran", "kind": "transient", "tStart": 0, "tEnd": 100e-6, "hInit": 1e-8, "hMin": 1e-11, "hMax": 1e-6, "metricsWindowCycles": 5, "probes": ["v(vout)"] }]
+        }"#).unwrap();
+        let dnet = make_net(&discharge_ir).unwrap();
+        let dtr = run_transient(&dnet);
+        assert!(!dtr.metrics.efficiency_valid, "non-switching discharge must mark efficiency_valid=false");
+        assert!(dtr.metrics.efficiency_pct < 1.0, "non-switching discharge must never report 100% efficiency");
     }
 }

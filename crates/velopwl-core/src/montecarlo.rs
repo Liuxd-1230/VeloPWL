@@ -45,6 +45,8 @@ pub struct MonteCarloRequest {
     pub seed: u64,
     #[serde(default)]
     pub include_stability: bool,
+    #[serde(default, alias = "acSourceId", alias = "source_id")]
+    pub source_id: Option<String>,
     #[serde(default)]
     pub specs: MonteCarloSpecs,
 }
@@ -151,6 +153,53 @@ fn summarize(mut vals: Vec<f64>) -> Option<StatSummary> {
     })
 }
 
+fn infer_reference_source(ir: &CircuitIR) -> String {
+    let gnd = ir.ground.as_str();
+    // 1) Topology-first: find a DC Vsource whose non-ground node directly feeds a Compensator.vref,
+    //    Summer input, or Comparator input (works regardless of whether the user named it VREF or VSET!).
+    let mut ctrl_ref_nodes: Vec<&str> = Vec::new();
+    for e in &ir.elements {
+        match e {
+            velopwl_ir::Element::Compensator { vref, .. } => ctrl_ref_nodes.push(vref.as_str()),
+            velopwl_ir::Element::Summer { ins, .. } => {
+                for s in ins {
+                    ctrl_ref_nodes.push(s.as_str());
+                }
+            }
+            velopwl_ir::Element::Comparator { inp, inn, .. } => {
+                ctrl_ref_nodes.push(inp.as_str());
+                ctrl_ref_nodes.push(inn.as_str());
+            }
+            _ => {}
+        }
+    }
+    if let Some(id) = ir.elements.iter().find_map(|e| match e {
+        velopwl_ir::Element::Vsource { id, p, n, .. } => {
+            let sig_node = if p != gnd { p.as_str() } else { n.as_str() };
+            if ctrl_ref_nodes.contains(&sig_node) {
+                Some(id.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }) {
+        return id;
+    }
+    // 2) Fallback: ID containing "REF"
+    ir.elements
+        .iter()
+        .find_map(|e| match e {
+            velopwl_ir::Element::Vsource { id, .. }
+                if id.to_ascii_uppercase().contains("REF") =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "VREF".to_string())
+}
+
 pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteCarloResult, String> {
     let n_samples = req.samples.clamp(2, 500);
     if req.tolerances.is_empty() {
@@ -171,13 +220,18 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
         for tol in &req.tolerances {
             let nom = ir.parameters[&tol.param];
             let frac = (tol.tolerance_pct.abs() / 100.0).min(0.9);
-            let rel = if tol.distribution.eq_ignore_ascii_case("uniform") {
-                (rng.uniform_01() * 2.0 - 1.0) * frac
+            let v = if frac == 0.0 {
+                // Exact nominal preservation for 0% tolerance (including negative and zero values)
+                nom
             } else {
-                // 3-sigma = tolerance_pct, truncated at ±3.5 sigma
-                (rng.standard_normal() / 3.0).clamp(-1.15, 1.15) * frac
+                let rel = if tol.distribution.eq_ignore_ascii_case("uniform") {
+                    (rng.uniform_01() * 2.0 - 1.0) * frac
+                } else {
+                    // 3-sigma = tolerance_pct, truncated at ±3.5 sigma
+                    (rng.standard_normal() / 3.0).clamp(-1.15, 1.15) * frac
+                };
+                nom * (1.0 + rel)
             };
-            let v = (nom * (1.0 + rel)).max(1e-12);
             m.insert(tol.param.clone(), v);
         }
         draws.push(m);
@@ -186,21 +240,18 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
     let has_ctrl = ir.elements.iter().any(|e| {
         matches!(
             e,
-            velopwl_ir::Element::Comparator { .. } | velopwl_ir::Element::Sawtooth { .. }
+            velopwl_ir::Element::Comparator { .. }
+                | velopwl_ir::Element::Sawtooth { .. }
+                | velopwl_ir::Element::Compensator { .. }
         )
     });
-    let ref_id = ir
-        .elements
-        .iter()
-        .find_map(|e| match e {
-            velopwl_ir::Element::Vsource { id, .. }
-                if id.to_ascii_uppercase().contains("REF") =>
-            {
-                Some(id.clone())
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| "VREF".to_string());
+    let ref_id = req
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| infer_reference_source(ir));
 
     let need_ac = req.include_stability || req.specs.min_phase_margin_deg.is_some();
 
@@ -211,6 +262,23 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
             let mut cir = ir.clone();
             for (k, &v) in drawn {
                 cir.parameters.insert(k.clone(), v);
+            }
+            let diags = velopwl_ir::validate(&cir);
+            if !diags.is_empty() {
+                return MonteCarloSample {
+                    index,
+                    params: drawn.clone(),
+                    converged: false,
+                    passed: false,
+                    mode: String::new(),
+                    vout_avg: f64::NAN,
+                    vout_ripple_pp: f64::NAN,
+                    efficiency_pct: f64::NAN,
+                    floquet_stable: Some(false),
+                    subharmonic_risk: None,
+                    worst_phase_margin_deg: None,
+                    fail_reasons: diags.into_iter().map(|d| d.message).collect(),
+                };
             }
             let net = match Netlist::from_ir(&cir) {
                 Ok(n) => n,
@@ -305,9 +373,15 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
                     }
                 }
                 if let Some(pm_min) = req.specs.min_phase_margin_deg {
-                    if let Some(pm) = worst_pm {
-                        if pm < pm_min {
+                    match worst_pm {
+                        Some(pm) if pm < pm_min => {
                             fails.push(format!("PM {:.1}deg < min {:.1}deg", pm, pm_min));
+                        }
+                        Some(_) => {}
+                        None => {
+                            fails.push(format!(
+                                "PM unavailable (AC sweep via '{ref_id}' did not yield phase margin for min {pm_min:.1}deg)"
+                            ));
                         }
                     }
                 }
@@ -396,4 +470,88 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
         worst_ripple_sample,
         samples,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mc_fails_when_phase_margin_missing_and_detects_renamed_ref_source() {
+        let raw = include_str!("../../../examples/m3b_buck_closed_loop.circuit.json");
+        let mut ir: CircuitIR = serde_json::from_str(raw).unwrap();
+        // Rename VREF -> VSET (exact audit finding #1 repro)
+        for el in &mut ir.elements {
+            if let velopwl_ir::Element::Vsource { id, .. } = el {
+                if id == "VREF" {
+                    *id = "VSET".to_string();
+                }
+            }
+        }
+        let req = MonteCarloRequest {
+            tolerances: vec![ParamTolerance {
+                param: "L".into(),
+                tolerance_pct: 0.0,
+                distribution: "gaussian".into(),
+            }],
+            samples: 2,
+            seed: 42,
+            include_stability: true,
+            source_id: None,
+            specs: MonteCarloSpecs {
+                min_phase_margin_deg: Some(50.0),
+                require_stable: true,
+                ..MonteCarloSpecs::default()
+            },
+        };
+        let res = run_monte_carlo(&ir, &req).unwrap();
+        assert_eq!(res.pass_count, 0, "renamed VSET must still evaluate ~23.6deg PM and fail 50deg spec");
+        assert!(res.samples.iter().all(|s| s.worst_phase_margin_deg.is_some()));
+
+        // Even if caller supplies a nonexistent source_id so AC fails, missing PM MUST fail (never pass!)
+        let req_bad_src = MonteCarloRequest {
+            source_id: Some("NONEXISTENT_SRC".into()),
+            ..req
+        };
+        let res_bad = run_monte_carlo(&ir, &req_bad_src).unwrap();
+        assert_eq!(res_bad.pass_count, 0, "missing PM must NEVER pass minPhaseMarginDeg");
+        assert!(res_bad.samples[0]
+            .fail_reasons
+            .iter()
+            .any(|r| r.contains("PM unavailable")));
+    }
+
+    #[test]
+    fn mc_preserves_signed_negative_param_at_zero_tolerance() {
+        let raw = include_str!("../../../examples/m1_buck_12v5v_ccm.circuit.json");
+        let mut ir: CircuitIR = serde_json::from_str(raw).unwrap();
+        // Swap V1 polarity and set Vin = -12 (exact audit finding #2 repro)
+        ir.parameters.insert("Vin".into(), -12.0);
+        for el in &mut ir.elements {
+            if let velopwl_ir::Element::Vsource { id, p, n, .. } = el {
+                if id == "V1" {
+                    std::mem::swap(p, n);
+                }
+            }
+        }
+        let req = MonteCarloRequest {
+            tolerances: vec![ParamTolerance {
+                param: "Vin".into(),
+                tolerance_pct: 0.0,
+                distribution: "gaussian".into(),
+            }],
+            samples: 2,
+            seed: 7,
+            include_stability: false,
+            source_id: None,
+            specs: MonteCarloSpecs {
+                vout_min: Some(4.7),
+                ..MonteCarloSpecs::default()
+            },
+        };
+        let res = run_monte_carlo(&ir, &req).unwrap();
+        assert_eq!(res.pass_count, 2, "0% tolerance must keep Vin=-12 intact: {:?}", res.samples);
+        assert!((res.samples[0].params["Vin"] - (-12.0)).abs() < 1e-12);
+        assert!(res.samples[0].vout_avg > 4.75);
+    }
 }

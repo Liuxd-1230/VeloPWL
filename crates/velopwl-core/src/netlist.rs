@@ -273,7 +273,7 @@ impl ClockSpec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SwitchControlSpec {
     Clock(ClockSpec),
-    Signal { signal: usize, vth: f64 },
+    Signal { source: SignalRef, vth: f64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -852,12 +852,16 @@ impl Netlist {
                             eval(duty, &ir.parameters)?,
                             *phase_deg,
                         )?),
-                        SwitchControl::Signal { signal, vth } => SwitchControlSpec::Signal {
-                            signal: *signal_index
-                                .get(signal.as_str())
-                                .ok_or_else(|| format!("{id}: unknown control signal {signal}"))?,
-                            vth: *vth,
-                        },
+                        SwitchControl::Signal { signal, vth } => {
+                            let source = if let Some(&si) = signal_index.get(signal.as_str()) {
+                                SignalRef::Signal(si)
+                            } else if let Some(&node_i) = index.get(signal.as_str()) {
+                                SignalRef::Node(node_i)
+                            } else {
+                                return Err(format!("{id}: unknown control signal {signal}"));
+                            };
+                            SwitchControlSpec::Signal { source, vth: *vth }
+                        }
                     };
                     let tr_v = match t_rise {
                         Some(ex) => eval(ex, &ir.parameters)?,

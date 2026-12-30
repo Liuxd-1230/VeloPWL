@@ -39,7 +39,7 @@
       "control": { "type": "signal", "signal": "gate_n", "vth": 0.5 }
     },
     { "kind": "vsource", "id": "V_TON_TH", "p": "v_th", "n": "gnd", "waveform": { "type": "dc", "value": 1.0 } },
-    { "kind": "comparator", "id": "CMP_TON", "inp": "v_ton", "inn": "v_th", "out": "cot_timeout", "voh": 1.0, "vol": 0.0, "hyst": 0.0 }
+    { "kind": "comparator", "id": "CMP_TON", "inp": "v_ton", "inn": "v_th", "out": "cot_timeout", "voh": 1.0, "vol": 0.0, "hyst": 0.002 }
   ],
   "analyses": [
     {

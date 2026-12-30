@@ -93,6 +93,8 @@ export interface SimMetrics {
   p_out_w?: number;
   p_loss_w?: number;
   efficiency_pct?: number;
+  efficiency_valid?: boolean;
+  window_status?: string;
   loss_breakdown?: LossBreakdown;
 }
 

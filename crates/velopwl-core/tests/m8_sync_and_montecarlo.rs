@@ -82,6 +82,7 @@ fn m8_monte_carlo_parallel_tolerance_and_yield() {
         samples: 40,
         seed: 42,
         include_stability: true,
+        source_id: None,
         specs: MonteCarloSpecs {
             vout_min: Some(4.70),
             vout_max: Some(4.90),

@@ -59,7 +59,14 @@ import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WaveformDock } from "./components/WaveformDock";
 import { exportSchematicSvg } from "./lib/exportSvg";
-import { deleteLocalProject, listLocalProjects, saveLocalProject, type SavedProject } from "./lib/projects";
+import {
+  deleteProject,
+  fetchProjects,
+  listLegacyLocalProjects,
+  ProjectStoreError,
+  saveProject,
+  type SavedProject,
+} from "./lib/projects";
 import {
   alignElementsInCircuit,
   connectElementPins,
@@ -273,17 +280,55 @@ export default function App() {
   const [defaultFolderOpen, setDefaultFolderOpen] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [compDesignerOpen, setCompDesignerOpen] = useState(false);
-  const [savedProjects, setSavedProjects] = useState<SavedProject[]>(() => listLocalProjects());
+  const [savedProjects, setSavedProjects] = useState<SavedProject[]>(() => listLegacyLocalProjects());
   const [savedMacros, setSavedMacros] = useState<SavedSubcircuitMacro[]>(() =>
     listSubcircuitLibrary()
   );
   const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
   const [newName, setNewName] = useState("my-converter");
+  const [newOverwriteConfirmed, setNewOverwriteConfirmed] = useState(false);
+  const [newProjectErr, setNewProjectErr] = useState<string | null>(null);
   const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
   const [pendingAgentPrompt, setPendingAgentPrompt] = useState<string | null>(null);
   const [guideHint, setGuideHint] = useState<string | null>(null);
   const latestSimStateRef = useRef({ circuit, overrides, acOpts });
   latestSimStateRef.current = { circuit, overrides, acOpts };
+
+  const isPopoutScope = useMemo(() => {
+    try {
+      return new URLSearchParams(window.location.search).get("view") === "scope";
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const applyScopeSnapshot = useCallback((d: Record<string, any>) => {
+    if (!d) return;
+    if (d.circuit) setCircuit(d.circuit);
+    if (d.pop !== undefined) setPop(d.pop);
+    if (d.transient !== undefined) setTransient(d.transient);
+    if (d.ac !== undefined) setAc(d.ac);
+    if (d.stability !== undefined) setStability(d.stability);
+    if (Array.isArray(d.traces)) setTraces(d.traces);
+    if (typeof d.paneCount === "number") setPaneCount(d.paneCount);
+    if (d.scopeSource === "pop" || d.scopeSource === "transient") setScopeSource(d.scopeSource);
+    if (d.dockTab === "scope" || d.dockTab === "bode" || d.dockTab === "stability") {
+      setDockTab(d.dockTab);
+    }
+    if (d.acOpts) setAcOpts(d.acOpts);
+    if (d.transientCfg) setTransientCfg(d.transientCfg);
+  }, []);
+
+  // Load cross-port persistent project library from backend disk store (and migrate legacy localStorage once)
+  useEffect(() => {
+    let active = true;
+    void fetchProjects().then((list) => {
+      if (active) setSavedProjects(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const askWorkbenchGuide = useCallback((prompt: string) => {
     setRightPane("agent");
@@ -409,6 +454,11 @@ export default function App() {
             setGuideHint((cur) => (cur === hintText.trim() ? null : cur));
           }, 5000);
         }
+      },
+      (snapEv) => {
+        if (isPopoutScope && snapEv.snapshot) {
+          applyScopeSnapshot(snapEv.snapshot);
+        }
       }
     );
     wsRef.current = client;
@@ -416,7 +466,7 @@ export default function App() {
       client.dispose();
       wsRef.current = null;
     };
-  }, []);
+  }, [isPopoutScope, applyScopeSnapshot]);
 
   // Keep server live canvas synchronized whenever user switches/edits schematics in browser
   useEffect(() => {
@@ -461,8 +511,20 @@ export default function App() {
     []
   );
 
-  // Load built-in examples ONCE on mount (fixes bug where changing acOpts reset the selected example!)
+  // Load built-in examples ONCE on mount (SKIP in popout Scope window so it never overwrites synced main-window data!)
   useEffect(() => {
+    if (isPopoutScope) {
+      let active = true;
+      fetch("/api/scope/snapshot", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { snapshot?: Record<string, any> | null } | null) => {
+          if (active && data?.snapshot) applyScopeSnapshot(data.snapshot);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
     let active = true;
     getExamples()
       .then((list) => {
@@ -497,7 +559,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [runFullRest]);
+  }, [runFullRest, isPopoutScope, applyScopeSnapshot]);
 
   const extraProbes = useMemo(() => collectExtraProbes(traces), [traces]);
   const probedExprs = useMemo(
@@ -631,15 +693,8 @@ export default function App() {
     [circuit, selectedId, commitCircuitEdit]
   );
 
-  // Broadcast live waveform/circuit state across windows (for popped-out independent Scope window)
-  const isPopoutScope = useMemo(() => {
-    try {
-      return new URLSearchParams(window.location.search).get("view") === "scope";
-    } catch {
-      return false;
-    }
-  }, []);
-
+  // Sync live waveform/circuit state across windows via BOTH BroadcastChannel and backend WS relay
+  // (works seamlessly between native WebView2 desktop app and external browser popout window!)
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
     const ch = new BroadcastChannel("velopwl-scope-sync");
@@ -648,13 +703,7 @@ export default function App() {
       ch.onmessage = (ev) => {
         const d = ev.data;
         if (!d || d.type !== "snapshot") return;
-        if (d.circuit) setCircuit(d.circuit);
-        if (d.pop !== undefined) setPop(d.pop);
-        if (d.transient !== undefined) setTransient(d.transient);
-        if (d.ac !== undefined) setAc(d.ac);
-        if (d.stability !== undefined) setStability(d.stability);
-        if (Array.isArray(d.traces)) setTraces(d.traces);
-        if (typeof d.paneCount === "number") setPaneCount(d.paneCount);
+        applyScopeSnapshot(d);
       };
     } else {
       ch.onmessage = (ev) => {
@@ -668,18 +717,34 @@ export default function App() {
             stability,
             traces,
             paneCount,
+            scopeSource,
+            dockTab,
+            acOpts,
+            transientCfg,
           });
         }
       };
     }
     return () => ch.close();
-  }, [isPopoutScope, circuit, pop, transient, ac, stability, traces, paneCount]);
+  }, [
+    isPopoutScope,
+    applyScopeSnapshot,
+    circuit,
+    pop,
+    transient,
+    ac,
+    stability,
+    traces,
+    paneCount,
+    scopeSource,
+    dockTab,
+    acOpts,
+    transientCfg,
+  ]);
 
   useEffect(() => {
-    if (isPopoutScope || typeof BroadcastChannel === "undefined") return;
-    const ch = new BroadcastChannel("velopwl-scope-sync");
-    ch.postMessage({
-      type: "snapshot",
+    if (isPopoutScope || !circuit) return;
+    const snap = {
       circuit,
       pop,
       transient,
@@ -687,9 +752,38 @@ export default function App() {
       stability,
       traces,
       paneCount,
-    });
-    ch.close();
-  }, [isPopoutScope, circuit, pop, transient, ac, stability, traces, paneCount]);
+      scopeSource,
+      dockTab,
+      acOpts,
+      transientCfg,
+    };
+    if (typeof BroadcastChannel !== "undefined") {
+      const ch = new BroadcastChannel("velopwl-scope-sync");
+      ch.postMessage({ type: "snapshot", ...snap });
+      ch.close();
+    }
+    const timer = window.setTimeout(() => {
+      void fetch("/api/scope/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(snap),
+      }).catch(() => {});
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [
+    isPopoutScope,
+    circuit,
+    pop,
+    transient,
+    ac,
+    stability,
+    traces,
+    paneCount,
+    scopeSource,
+    dockTab,
+    acOpts,
+    transientCfg,
+  ]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1002,16 +1096,31 @@ export default function App() {
     [circuit, overrides]
   );
 
-  const handleCreateNewSchematic = () => {
+  const handleCreateNewSchematic = async () => {
     const clean = newName.trim() || "new-schematic";
+    const dupExists = savedProjects.some((p) => p.name === clean);
+    if (dupExists && !newOverwriteConfirmed) {
+      setNewProjectErr(`已存在同名工程「${clean}」，请更改名称或勾选下方「覆盖已有同名工程」。`);
+      return;
+    }
     const cir = createTemplateSchematic(newTpl, clean);
-    if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
-    const list = saveLocalProject(clean, cir);
-    setSavedProjects(list);
-    const created = list.find((p) => p.name === clean);
-    setActiveProjectId(created?.id ?? null);
-    activateCircuit("__custom__", cir);
-    setShowNewModal(false);
+    try {
+      const res = await saveProject({
+        id: null,
+        name: clean,
+        circuit: cir,
+        overwrite: newOverwriteConfirmed,
+      });
+      if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
+      setSavedProjects(res.projects);
+      setActiveProjectId(res.project.id);
+      activateCircuit("__custom__", res.project.circuit);
+      setNewProjectErr(null);
+      setNewOverwriteConfirmed(false);
+      setShowNewModal(false);
+    } catch (e) {
+      setNewProjectErr(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleSaveSchematic = () => {
@@ -1028,10 +1137,33 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleSaveToLocalProjects = () => {
+  const handleSaveToLocalProjects = async () => {
     if (!circuit) return;
-    const projName = circuit.meta?.name || exId || `project-${Date.now()}`;
-    setSavedProjects(saveLocalProject(projName, circuit));
+    const cleanName = circuit.meta?.name?.trim() || exId || `project-${Date.now()}`;
+    try {
+      const res = await saveProject({
+        id: activeProjectId,
+        name: cleanName,
+        circuit,
+        overwrite: Boolean(activeProjectId),
+      });
+      setSavedProjects(res.projects);
+      setActiveProjectId(res.project.id);
+      setExId("__custom__");
+    } catch (e) {
+      if (e instanceof ProjectStoreError && e.code === "DUPLICATE_NAME") {
+        // Save as a distinct suffixed copy instead of silently clobbering an unrelated project
+        const altName = `${cleanName} (${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })})`;
+        const res = await saveProject({ id: null, name: altName, circuit, overwrite: false });
+        setSavedProjects(res.projects);
+        setActiveProjectId(res.project.id);
+        setExId("__custom__");
+        setGuideHint(`已另存为「${altName}」，避免覆盖同名工程「${cleanName}」`);
+        window.setTimeout(() => setGuideHint(null), 4000);
+      } else {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
+    }
   };
 
   const activateCircuit = (id: string, cir: CircuitIR) => {
@@ -1407,6 +1539,18 @@ export default function App() {
           <span className="brand-dot" /> VeloPWL
         </span>
 
+        {updateInfo?.updateAvailable && (
+          <button
+            type="button"
+            className="update-badge-pill"
+            onClick={() => setShowUpdate(true)}
+            title={`发现新版本 v${updateInfo.latestVersion}（当前 v${updateInfo.currentVersion}），点击查看并一键升级`}
+          >
+            <span className="update-badge-dot" aria-hidden="true" />
+            有更新 v{updateInfo.latestVersion}
+          </button>
+        )}
+
         {/* Sculpted Document Switcher: My Projects first + Built-in Defaults tucked inside collapsible "默认" folder */}
         <div className="doc-menu-wrap">
           <button
@@ -1433,14 +1577,7 @@ export default function App() {
                     type="button"
                     className="btn btn-xs"
                     onClick={() => {
-                      if (circuit) {
-                        const cleanName = circuit.meta?.name?.trim() || exId || "未命名工程";
-                        const list = saveLocalProject(cleanName, circuit);
-                        setSavedProjects(list);
-                        const saved = list.find((p) => p.name === cleanName);
-                        setActiveProjectId(saved?.id ?? null);
-                        setExId("__custom__");
-                      }
+                      void handleSaveToLocalProjects();
                     }}
                     title="保存当前原理图到我的工程"
                   >
@@ -1451,6 +1588,8 @@ export default function App() {
                     className="btn btn-xs primary"
                     onClick={() => {
                       setShowDocMenu(false);
+                      setNewProjectErr(null);
+                      setNewOverwriteConfirmed(false);
                       setShowNewModal(true);
                     }}
                     title="新建原理图"
@@ -1488,18 +1627,23 @@ export default function App() {
                           aria-label={`删除 ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            const remaining = deleteLocalProject(proj.id);
-                            setSavedProjects(remaining);
-                            if (activeProjectId === proj.id) {
-                              if (remaining[0]) {
-                                setActiveProjectId(remaining[0].id);
-                                activateCircuit("__custom__", remaining[0].circuit);
-                              } else {
-                                const blank = createTemplateSchematic("blank", "untitled");
-                                setActiveProjectId(null);
-                                activateCircuit("__custom__", blank);
-                              }
-                            }
+                            void deleteProject(proj.id)
+                              .then((remaining) => {
+                                setSavedProjects(remaining);
+                                if (activeProjectId === proj.id) {
+                                  if (remaining[0]) {
+                                    setActiveProjectId(remaining[0].id);
+                                    activateCircuit("__custom__", remaining[0].circuit);
+                                  } else {
+                                    const blank = createTemplateSchematic("blank", "untitled");
+                                    setActiveProjectId(null);
+                                    activateCircuit("__custom__", blank);
+                                  }
+                                }
+                              })
+                              .catch((errObj) =>
+                                setErr(errObj instanceof Error ? errObj.message : String(errObj))
+                              );
                           }}
                         >
                           <Trash2 size={12} />
@@ -1924,7 +2068,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.2"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.4.3"})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -2179,10 +2323,33 @@ export default function App() {
               type="text"
               className="input"
               value={newName}
-              onChange={(e) => setNewName(e.target.value)}
+              onChange={(e) => {
+                setNewName(e.target.value);
+                setNewOverwriteConfirmed(false);
+                setNewProjectErr(null);
+              }}
               placeholder="例如 buck-24v-to-12v"
             />
           </label>
+          {savedProjects.some((p) => p.name === (newName.trim() || "new-schematic")) && (
+            <div className="dup-warn-box">
+              <div>
+                已存在同名工程「{newName.trim() || "new-schematic"}」，不会自动覆盖。
+              </div>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 4, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={newOverwriteConfirmed}
+                  onChange={(e) => {
+                    setNewOverwriteConfirmed(e.target.checked);
+                    setNewProjectErr(null);
+                  }}
+                />
+                <span>确认覆盖已有同名工程</span>
+              </label>
+            </div>
+          )}
+          {newProjectErr && <div className="c3" style={{ fontSize: 12 }}>{newProjectErr}</div>}
           <div className="tpl-grid">
             {[
               { id: "blank", title: "空白电路", desc: "最简电源+分压骨架，适合从零搭建" },
@@ -2237,7 +2404,13 @@ export default function App() {
                       <button
                         type="button"
                         className="icon-btn danger"
-                        onClick={() => setSavedProjects(deleteLocalProject(p.id))}
+                        onClick={() => {
+                          void deleteProject(p.id)
+                            .then((list) => setSavedProjects(list))
+                            .catch((errObj) =>
+                              setErr(errObj instanceof Error ? errObj.message : String(errObj))
+                            );
+                        }}
                         aria-label={`删除工程 ${p.name}`}
                       >
                         <Trash2 size={12} />

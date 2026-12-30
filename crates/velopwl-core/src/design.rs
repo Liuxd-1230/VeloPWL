@@ -889,6 +889,7 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             samples: spec.mc_samples.clamp(8, 60),
             seed: 20261230,
             include_stability: true,
+            source_id: None,
             specs: MonteCarloSpecs {
                 vout_min: Some(spec.vout * 0.98),
                 vout_max: Some(spec.vout * 1.02),

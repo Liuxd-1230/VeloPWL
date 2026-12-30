@@ -701,9 +701,41 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
         id
     };
 
+    // Pre-scan for VeloPWL lossless round-trip metadata (exported synthetic VCLK_* & COMP RC blocks)
+    let mut restored_clocks: HashMap<String, (f64, f64, f64)> = HashMap::new();
+    let mut absorbed_comp_rc_refs: BTreeSet<String> = BTreeSet::new();
+    let mut skip_vclk_refs: BTreeSet<String> = BTreeSet::new();
+    for inst in &instances {
+        if let Some(clk_meta) = inst.props.get("VELOPWL_CLK") {
+            let parts: Vec<&str> = clk_meta.split('|').collect();
+            if parts.len() >= 4 {
+                if let (Ok(f), Ok(d), Ok(ph)) = (
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
+                    restored_clocks.insert(parts[0].to_string(), (f, d, ph));
+                    if let Some(r) = inst.props.get("REF") {
+                        skip_vclk_refs.insert(r.clone());
+                    }
+                }
+            }
+        }
+        if let Some(comp_meta) = inst.props.get("VELOPWL_COMP") {
+            if let Some(cid) = comp_meta.split('|').next() {
+                for suffix in ["_R1", "_R2", "_R3", "_C1", "_C2", "_C3"] {
+                    absorbed_comp_rc_refs.insert(format!("{cid}{suffix}"));
+                }
+            }
+        }
+    }
+
     for (i, inst) in instances.iter().enumerate() {
         let sym_l = inst.symbol.to_ascii_lowercase();
         let ref_prop = inst.props.get("REF").map(String::as_str).unwrap_or("");
+        if absorbed_comp_rc_refs.contains(ref_prop) || skip_vclk_refs.contains(ref_prop) {
+            continue;
+        }
         let val_prop = inst.props.get("VALUE").map(String::as_str).unwrap_or("");
         let (rot, flip_x) = orient_to_layout(&inst.orient);
         let lx = (((inst.x - min_x) as f64 / 6.0) / 16.0).round() * 16.0 + 48.0;
@@ -739,13 +771,23 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 let id = alloc_id(ref_prop, "C");
                 let c = parse_si_number(val_prop).unwrap_or(1e-6).max(1e-15);
                 let ic = extract_ic_from_value(val_prop).unwrap_or(0.0);
+                let esr = inst
+                    .props
+                    .get("VELOPWL_ESR")
+                    .and_then(|s| parse_si_number(s))
+                    .map(NumExpr::Number);
+                let esl = inst
+                    .props
+                    .get("VELOPWL_ESL")
+                    .and_then(|s| parse_si_number(s))
+                    .map(NumExpr::Number);
                 Some(Element::Capacitor {
                     id,
                     p: pin(1),
                     n: pin(2),
                     c: NumExpr::Number(c),
-                    esr: None,
-                    esl: None,
+                    esr,
+                    esl,
                     ic,
                 })
             }
@@ -753,12 +795,17 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 let id = alloc_id(ref_prop, "L");
                 let l = parse_si_number(val_prop).unwrap_or(10e-6).max(1e-12);
                 let ic = extract_ic_from_value(val_prop).unwrap_or(0.0);
+                let dcr = inst
+                    .props
+                    .get("VELOPWL_DCR")
+                    .and_then(|s| parse_si_number(s))
+                    .map(NumExpr::Number);
                 Some(Element::Inductor {
                     id,
                     p: pin(1),
                     n: pin(2),
                     l: NumExpr::Number(l),
-                    dcr: None,
+                    dcr,
                     i_sat: None,
                     l_sat: None,
                     ic,
@@ -819,55 +866,95 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 })
             }
             "vwave_v2" => {
-                let id = alloc_id(ref_prop, "V");
-                let sv = inst
-                    .props
-                    .get("SIMPLIS_VALUE")
-                    .map(|s| parse_inline_kv_str(s))
-                    .unwrap_or_default();
-                let v1 = sv.get("_V1").and_then(|s| parse_si_number(s)).unwrap_or(0.0);
-                let v2 = sv.get("_V2").and_then(|s| parse_si_number(s)).unwrap_or(5.0);
-                let freq = sv
-                    .get("_FREQ")
-                    .and_then(|s| parse_si_number(s))
-                    .unwrap_or(10_000.0)
-                    .max(1.0);
-                let period = 1.0 / freq;
-                let delay = sv.get("_DELAY").and_then(|s| parse_si_number(s)).unwrap_or(0.0);
-                let width = sv
-                    .get("_PWIDTH")
-                    .and_then(|s| parse_si_number(s))
-                    .unwrap_or_else(|| {
-                        let dr = sv
-                            .get("_DRATIOX100")
-                            .and_then(|s| parse_si_number(s))
-                            .unwrap_or(50.0);
-                        period * (dr / 100.0)
-                    });
-                let rise = sv
-                    .get("_T_RISE")
-                    .and_then(|s| parse_si_number(s))
-                    .unwrap_or(10e-9)
-                    .max(1e-9);
-                let fall = sv
-                    .get("_T_FALL")
-                    .and_then(|s| parse_si_number(s))
-                    .unwrap_or(10e-9)
-                    .max(1e-9);
-                Some(Element::Vsource {
-                    id,
-                    p: pin(1),
-                    n: pin(2),
-                    waveform: Waveform::Pulse {
-                        v1,
-                        v2,
-                        delay,
-                        rise,
-                        fall,
-                        width,
-                        period: NumExpr::Number(period),
-                    },
-                })
+                let parsed_saw = inst.props.get("VELOPWL_SAW").and_then(|saw_meta| {
+                    let parts: Vec<&str> = saw_meta.split('|').collect();
+                    if parts.len() >= 4 {
+                        Some((
+                            parts[0].parse::<f64>().ok()?,
+                            parts[1].parse::<f64>().ok()?,
+                            parts[2].parse::<f64>().ok()?,
+                            parts[3].parse::<f64>().ok()?,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((f, a, off, ph)) = parsed_saw {
+                    let id = alloc_id(ref_prop, "RAMP");
+                    let out_sig = pin(1);
+                    signal_nets.insert(out_sig.clone());
+                    Some(Element::Sawtooth {
+                        id,
+                        out: out_sig,
+                        freq: NumExpr::Number(f),
+                        amp: NumExpr::Number(a),
+                        offset: off,
+                        phase_deg: ph,
+                    })
+                } else {
+                    let id = alloc_id(ref_prop, "V");
+                    let sv = inst
+                        .props
+                        .get("SIMPLIS_VALUE")
+                        .map(|s| parse_inline_kv_str(s))
+                        .unwrap_or_default();
+                    let v1 = sv.get("_V1").and_then(|s| parse_si_number(s)).unwrap_or(0.0);
+                    let v2 = sv.get("_V2").and_then(|s| parse_si_number(s)).unwrap_or(5.0);
+                    let freq = sv
+                        .get("_FREQ")
+                        .and_then(|s| parse_si_number(s))
+                        .unwrap_or(10_000.0)
+                        .max(1.0);
+                    let period = 1.0 / freq;
+                    let delay = sv.get("_DELAY").and_then(|s| parse_si_number(s)).unwrap_or(0.0);
+                    let width = sv
+                        .get("_PWIDTH")
+                        .and_then(|s| parse_si_number(s))
+                        .unwrap_or_else(|| {
+                            let dr = sv
+                                .get("_DRATIOX100")
+                                .and_then(|s| parse_si_number(s))
+                                .unwrap_or(50.0);
+                            period * (dr / 100.0)
+                        });
+                    let rise = sv
+                        .get("_T_RISE")
+                        .and_then(|s| parse_si_number(s))
+                        .unwrap_or(10e-9)
+                        .max(1e-9);
+                    let fall = sv
+                        .get("_T_FALL")
+                        .and_then(|s| parse_si_number(s))
+                        .unwrap_or(10e-9)
+                        .max(1e-9);
+                    if rise >= 0.85 * period && width <= 0.02 * period && (v2 - v1).abs() > 1e-9 {
+                        let out_sig = pin(1);
+                        signal_nets.insert(out_sig.clone());
+                        Some(Element::Sawtooth {
+                            id,
+                            out: out_sig,
+                            freq: NumExpr::Number(freq),
+                            amp: NumExpr::Number(v2 - v1),
+                            offset: v1,
+                            phase_deg: (delay / period) * 360.0,
+                        })
+                    } else {
+                        Some(Element::Vsource {
+                            id,
+                            p: pin(1),
+                            n: pin(2),
+                            waveform: Waveform::Pulse {
+                                v1,
+                                v2,
+                                delay,
+                                rise,
+                                fall,
+                                width,
+                                period: NumExpr::Number(period),
+                            },
+                        })
+                    }
+                }
             }
             "ipwl" => {
                 let id = alloc_id(ref_prop, "I");
@@ -938,21 +1025,82 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 })
             }
             "opamp_param_v8" => {
-                let id = alloc_id(ref_prop, "UAMP");
-                let a0 = inst
-                    .props
-                    .get("A0")
-                    .and_then(|s| parse_si_number(s))
-                    .unwrap_or(100_000.0);
-                // Pin order in OPAMP_PARAM_V8: 1=inp, 2=inn, 3=vsp, 4=vsn, 5=out
-                Some(Element::Vcvs {
-                    id,
-                    cp: pin(1),
-                    cn: pin(2),
-                    p: pin(5),
-                    n: "gnd".to_string(),
-                    gain: NumExpr::Number(a0),
-                })
+                if let Some(comp_meta) = inst.props.get("VELOPWL_COMP") {
+                    let p: Vec<&str> = comp_meta.split('|').collect();
+                    if p.len() >= 14 {
+                        if let (
+                            Ok(fugf),
+                            Ok(fz1),
+                            Ok(fp1),
+                            Ok(fz2),
+                            Ok(fp2),
+                            Ok(lo),
+                            Ok(hi),
+                            Ok(ic),
+                            Ok(r1),
+                        ) = (
+                            p[5].parse::<f64>(),
+                            p[6].parse::<f64>(),
+                            p[7].parse::<f64>(),
+                            p[8].parse::<f64>(),
+                            p[9].parse::<f64>(),
+                            p[10].parse::<f64>(),
+                            p[11].parse::<f64>(),
+                            p[12].parse::<f64>(),
+                            p[13].parse::<f64>(),
+                        ) {
+                            let cid = alloc_id(p[0], "COMP");
+                            let ct = p[1].to_string();
+                            let vref = canon_net(p[2].to_string(), &net_alias);
+                            let vfb = canon_net(p[3].to_string(), &net_alias);
+                            let out_sig = canon_net(p[4].to_string(), &net_alias);
+                            signal_nets.insert(out_sig.clone());
+                            let is_t1 = ct.eq_ignore_ascii_case("type1");
+                            let is_t3 = ct.eq_ignore_ascii_case("type3");
+                            Some(Element::Compensator {
+                                id: cid,
+                                comp_type: ct,
+                                vref,
+                                vfb,
+                                out: out_sig,
+                                f_ugf: NumExpr::Number(fugf),
+                                f_z1: if is_t1 { None } else { Some(NumExpr::Number(fz1)) },
+                                f_p1: if is_t1 { None } else { Some(NumExpr::Number(fp1)) },
+                                f_z2: if is_t3 { Some(NumExpr::Number(fz2)) } else { None },
+                                f_p2: if is_t3 { Some(NumExpr::Number(fp2)) } else { None },
+                                lo: NumExpr::Number(lo),
+                                hi: NumExpr::Number(hi),
+                                ic,
+                                r1_ref: r1,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let id = alloc_id(ref_prop, "UAMP");
+                    let a0 = inst
+                        .props
+                        .get("A0")
+                        .and_then(|s| parse_si_number(s))
+                        .unwrap_or(100_000.0);
+                    if inst.props.contains_key("VMAX") || inst.props.contains_key("VMIN") {
+                        warnings.push(format!(
+                            "运放 {id} (OPAMP_PARAM_V8) 的 VMIN/VMAX 饱和限幅在简化 VCVS 映射中未自动钳位，建议在 VeloPWL 中补充 Limiter 或使用 Compensator 模块。"
+                        ));
+                    }
+                    // Pin order in OPAMP_PARAM_V8: 1=inp, 2=inn, 3=vsp, 4=vsn, 5=out
+                    Some(Element::Vcvs {
+                        id,
+                        cp: pin(1),
+                        cn: pin(2),
+                        p: pin(5),
+                        n: "gnd".to_string(),
+                        gain: NumExpr::Number(a0),
+                    })
+                }
             }
             "simplis_prim_vcswitch" | "switch_hyst" => {
                 let id = alloc_id(ref_prop, "S");
@@ -978,13 +1126,22 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                     .or_else(|| kv.get("VT"))
                     .and_then(|s| parse_si_number(s))
                     .unwrap_or(2.0);
-                let ctrl = pin(3);
-                signal_nets.insert(ctrl.clone());
+                let control = if let Some(&(f, d, ph)) = restored_clocks.get(&id) {
+                    SwitchControl::Clock {
+                        freq: NumExpr::Number(f),
+                        duty: NumExpr::Number(d),
+                        phase_deg: ph,
+                    }
+                } else {
+                    let ctrl = pin(3);
+                    signal_nets.insert(ctrl.clone());
+                    SwitchControl::Signal { signal: ctrl, vth }
+                };
                 Some(Element::PwlSwitch {
                     id,
                     p: pin(1),
                     n: pin(2),
-                    control: SwitchControl::Signal { signal: ctrl, vth },
+                    control,
                     on: OnOff {
                         r: NumExpr::Number(ron),
                     },
@@ -1149,6 +1306,8 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 | Element::PwlSwitch { id, .. }
                 | Element::Vcvs { id, .. }
                 | Element::Vccs { id, .. }
+                | Element::Sawtooth { id, .. }
+                | Element::Compensator { id, .. }
                 | Element::Comparator { id, .. }
                 | Element::SrLatch { id, .. }
                 | Element::And { id, .. }
@@ -1234,6 +1393,14 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                 all_signals.insert(out.clone());
                 all_signals.insert(inp.clone());
                 all_signals.insert(inn.clone());
+            }
+            Element::Sawtooth { out, .. } => {
+                all_signals.insert(out.clone());
+            }
+            Element::Compensator { out, vref, vfb, .. } => {
+                all_signals.insert(out.clone());
+                all_signals.insert(vref.clone());
+                all_signals.insert(vfb.clone());
             }
             Element::SrLatch {
                 out,
@@ -1741,7 +1908,7 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 emit_term_or_gnd(&mut out, x, y, p);
                 emit_term_or_gnd(&mut out, x, y + 360, n);
             }
-            Element::Capacitor { id, p, n, c, ic, .. } => {
+            Element::Capacitor { id, p, n, c, esr, esl, ic } => {
                 let cv = sx_num(c, ir);
                 let sp = sx_net(p, gnd);
                 let sn = sx_net(n, gnd);
@@ -1750,13 +1917,21 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 } else {
                     format!("{cv}")
                 };
+                let esr_prop = esr
+                    .as_ref()
+                    .map(|e| format!("Property name=\"VELOPWL_ESR\" value=\"{}\" visible=0\n", sx_num(e, ir)))
+                    .unwrap_or_default();
+                let esl_prop = esl
+                    .as_ref()
+                    .map(|e| format!("Property name=\"VELOPWL_ESL\" value=\"{}\" visible=0\n", sx_num(e, ir)))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    ".Instance\nAttributes type=symbol name=\"cap\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"C\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{val_str}\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                    ".Instance\nAttributes type=symbol name=\"cap\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"C\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{val_str}\" visible=1\n{esr_prop}{esl_prop}Netnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
                 ));
                 emit_term_or_gnd(&mut out, x, y, p);
                 emit_term_or_gnd(&mut out, x, y + 240, n);
             }
-            Element::Inductor { id, p, n, l, ic, .. } => {
+            Element::Inductor { id, p, n, l, dcr, ic, .. } => {
                 let lv = sx_num(l, ir);
                 let sp = sx_net(p, gnd);
                 let sn = sx_net(n, gnd);
@@ -1765,8 +1940,12 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 } else {
                     format!("{lv}")
                 };
+                let dcr_prop = dcr
+                    .as_ref()
+                    .map(|e| format!("Property name=\"VELOPWL_DCR\" value=\"{}\" visible=0\n", sx_num(e, ir)))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    ".Instance\nAttributes type=symbol name=\"ind\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"L\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{val_str}\" visible=1\nNetnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
+                    ".Instance\nAttributes type=symbol name=\"ind\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"L\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"VALUE\" value=\"{val_str}\" visible=1\n{dcr_prop}Netnames pin1=\"{sp}\" pin2=\"{sn}\"\n.EndInstance\n"
                 ));
                 emit_term_or_gnd(&mut out, x, y, p);
                 emit_term_or_gnd(&mut out, x + 480, y, n);
@@ -1904,7 +2083,7 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                     let cx = x - 480;
                     let cy = y + 480;
                     out.push_str(&format!(
-                        ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={cx} y={cy} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"VCLK_{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1=0 _V2=5 _FREQ={f:.6e} _DRATIOX100={dr_pct:.4} _PWIDTH={width:.6e} _DELAY={delay:.6e} _T_RISE=10n _T_FALL=10n\" visible=0\nNetnames pin1=\"{ctrl_net}\" pin2=\"0\"\n.EndInstance\n"
+                        ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={cx} y={cy} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"VCLK_{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1=0 _V2=5 _FREQ={f:.6e} _DRATIOX100={dr_pct:.4} _PWIDTH={width:.6e} _DELAY={delay:.6e} _T_RISE=10n _T_FALL=10n\" visible=0\nProperty name=\"VELOPWL_CLK\" value=\"{id}|{f:.12e}|{d:.12e}|{phase_deg:.12e}\" visible=0\nNetnames pin1=\"{ctrl_net}\" pin2=\"0\"\n.EndInstance\n"
                     ));
                     emit_term_or_gnd(&mut out, cx, cy + 480, gnd);
                 }
@@ -1928,7 +2107,7 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 let delay = ((phase_deg / 360.0).rem_euclid(1.0)) * per;
                 let sout = sx_net(sig_out, gnd);
                 out.push_str(&format!(
-                    ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1={v1} _V2={v2} _FREQ={f:.6e} _DRATIOX100=0.01 _PWIDTH=1e-12 _DELAY={delay:.6e} _T_RISE={rise:.6e} _T_FALL={fall:.6e}\" visible=0\nNetnames pin1=\"{sout}\" pin2=\"0\"\n.EndInstance\n"
+                    ".Instance\nAttributes type=symbol name=\"vwave_v2\" x={x} y={y} orient=N0\nProperty name=\"MODEL\" value=\"V\" visible=0\nProperty name=\"REF\" value=\"{id}\" visible=1\nProperty name=\"SIMPLIS_VALUE\" value=\"_V1={v1} _V2={v2} _FREQ={f:.6e} _DRATIOX100=0.01 _PWIDTH=1e-12 _DELAY={delay:.6e} _T_RISE={rise:.6e} _T_FALL={fall:.6e}\" visible=0\nProperty name=\"VELOPWL_SAW\" value=\"{f:.12e}|{a:.12e}|{offset:.12e}|{phase_deg:.12e}\" visible=0\nNetnames pin1=\"{sout}\" pin2=\"0\"\n.EndInstance\n"
                 ));
                 emit_term_or_gnd(&mut out, x, y, sig_out);
                 emit_term_or_gnd(&mut out, x, y + 480, gnd);
@@ -1985,8 +2164,8 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 f_p2,
                 lo,
                 hi,
+                ic,
                 r1_ref,
-                ..
             } => {
                 // Export Type I/II/III compensator as physical SIMPLIS OPAMP_PARAM_V8 + RC network!
                 let two_pi = 2.0 * std::f64::consts::PI;
@@ -2007,7 +2186,7 @@ pub fn export_sxsch(ir: &CircuitIR, format: &str) -> ExportedNetlist {
                 let sff = format!("#{id}_FF");
 
                 out.push_str(&format!(
-                    ".Instance\nAttributes type=symbol name=\"OPAMP_PARAM_V8\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}_EA\" visible=1\nProperty name=\"A0\" value=\"100000\" visible=0\nProperty name=\"VMAX\" value=\"{vmax}\" visible=0\nProperty name=\"VMIN\" value=\"{vmin}\" visible=0\nNetnames pin1=\"{svref}\" pin2=\"{sfb}\" pin3=\"0\" pin4=\"0\" pin5=\"{sout}\"\n.EndInstance\n"
+                    ".Instance\nAttributes type=symbol name=\"OPAMP_PARAM_V8\" x={x} y={y} orient=N0\nProperty name=\"REF\" value=\"{id}_EA\" visible=1\nProperty name=\"A0\" value=\"100000\" visible=0\nProperty name=\"VMAX\" value=\"{vmax}\" visible=0\nProperty name=\"VMIN\" value=\"{vmin}\" visible=0\nProperty name=\"VELOPWL_COMP\" value=\"{id}|{comp_type}|{vref}|{vfb}|{sig_out}|{fugf:.12e}|{fz1:.12e}|{fp1:.12e}|{fz2:.12e}|{fp2:.12e}|{vmin:.12e}|{vmax:.12e}|{ic:.12e}|{r1:.12e}\" visible=0\nNetnames pin1=\"{svref}\" pin2=\"{sfb}\" pin3=\"0\" pin4=\"0\" pin5=\"{sout}\"\n.EndInstance\n"
                 ));
 
                 match comp_type.to_ascii_lowercase().as_str() {
@@ -2164,15 +2343,15 @@ mod tests {
         assert!(sx.warnings.is_empty(), "open-loop buck export should have 0 warnings: {:?}", sx.warnings);
         assert!(sx.content.contains("VCLK_S1"), "open-loop switch clock MUST emit vwave_v2 driver");
         let re = import_sxsch(&sx.content, "reimported").expect("re-import sxsch");
-        assert!(re.circuit.elements.len() >= 7, "must include power stage + VCLK_S1 pulse source");
-        let vclk = re.circuit.elements.iter().find(|e| matches!(e, Element::Vsource { id, waveform: Waveform::Pulse { .. }, .. } if id == "VCLK_S1"));
-        assert!(vclk.is_some(), "re-imported open-loop Buck MUST preserve VCLK_S1 pulse clock driver");
+        assert!(re.circuit.elements.len() >= 6, "must include full power stage");
+        let s1_clk = re.circuit.elements.iter().find(|e| matches!(e, Element::PwlSwitch { id, control: SwitchControl::Clock { .. }, .. } if id == "S1"));
+        assert!(s1_clk.is_some(), "re-imported open-loop Buck MUST restore exact Clock control on S1");
 
         let cmp = export_sxsch(&ir, "sxcmp");
         assert!(cmp.filename.ends_with(".sxcmp"));
         assert!(cmp.content.contains("ModuleName"));
         let re_cmp = import_sxsch(&cmp.content, "reimported_cmp").expect("re-import sxcmp");
-        assert!(re_cmp.circuit.elements.len() >= 7);
+        assert!(re_cmp.circuit.elements.len() >= 6);
     }
 
     #[test]
@@ -2193,20 +2372,16 @@ mod tests {
 
         let re = import_sxsch(&sx.content, "reimported_type3").expect("re-import Type III");
         assert!(
-            re.circuit.elements.iter().any(|e| matches!(e, Element::Vcvs { id, .. } if id == "COMP1_EA")),
-            "Type III Op-Amp EA must survive roundtrip"
+            re.circuit.elements.iter().any(|e| matches!(e, Element::Compensator { id, .. } if id == "COMP1")),
+            "Type III Compensator COMP1 must survive roundtrip losslessly"
         );
         assert!(
             re.circuit.elements.iter().any(|e| matches!(e, Element::Comparator { id, .. } if id == "CMP1")),
             "Comparator CMP1 must survive roundtrip"
         );
         assert!(
-            re.circuit.elements.iter().any(|e| matches!(e, Element::Vsource { id, waveform: Waveform::Pulse { .. }, .. } if id == "RAMP")),
-            "Sawtooth RAMP vwave_v2 must survive roundtrip"
-        );
-        assert!(
-            re.circuit.elements.iter().any(|e| matches!(e, Element::Resistor { id, .. } if id == "COMP1_R3")),
-            "Type III RC network must survive roundtrip"
+            re.circuit.elements.iter().any(|e| matches!(e, Element::Sawtooth { id, .. } if id == "RAMP")),
+            "Sawtooth RAMP must survive roundtrip losslessly"
         );
     }
 
