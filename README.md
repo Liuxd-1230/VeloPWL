@@ -1,107 +1,61 @@
 # VeloPWL
 
-AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live interactive EDA workbench written in Rust and React/TypeScript.
+**简体中文** | [English](./README.en.md)
 
-> **License Notice (Non-Commercial Only)**: VeloPWL is licensed under the **VeloPWL Non-Commercial Software License (v1.0)** — see [LICENSE](./LICENSE). Free for personal, academic, and non-commercial research use. **Commercial use is strictly prohibited** without explicit written authorization.
+基于 **Rust + React/TypeScript** 开发的 AI 原生高速分段线性（PWL）电力电子仿真器与实时交互式 Web EDA 工作台。
 
----
-
-## Key Capabilities
-
-### 1. High-Speed PWL Power-Electronics Solver (`velopwl-core`)
-- **Event-Driven PWL Transient Engine**: Modified Nodal Analysis (MNA) with Backward Euler / Trapezoidal integration, exact switching & diode-crossing event bracketing, and multi-diode LCP active-set resolution.
-- **Periodic Operating Point (POP)**: Damped Newton shooting directly to steady state in milliseconds, supporting configurable multi-cycle display (default 5 switching periods) and exact Floquet monodromy matrix extraction.
-- **Direct Switching-Circuit AC Sweep**: Sampled-data / Floquet small-signal linearization for open-loop control-to-output $G_{vd}(s)$, closed-loop reference-to-output $G_{vr}(s)$, and closed-loop open-loop gain $T(s)$ with high-SNR bidirectional phase unwrapping.
-- **Quantitative Stability & Dynamic Health Analyzer**: Floquet eigenvalue spectrum $|\lambda|_{\max}$, dominant damping ratio $\zeta$, period-doubling / subharmonic oscillation detection ($\lambda \to -1$), per-cycle multi-toggle chattering diagnostics, and RHPZ detection.
-- **Physical Device Fidelity**:
-  - Capacitor native **ESR & ESL** parasitics; Inductor native **DCR** & smooth core **soft saturation** (`i_sat`, `l_sat`).
-  - MOSFET/Switch **switching overlap & $C_{\text{oss}}$ dynamic loss** (`t_rise`, `t_fall`, `c_oss` → `loss_breakdown.switch_sw_w`).
-  - 4-port coupled **Transformer** (`n_ratio`, `lm`, `lk`, `dcr`), branch current sense `i(dev)`, complementary **Deadtime** driver (`t_dead`), and 7 digital logic gates (`and`, `or`, `nand`, `nor`, `xor`, `not`, `sr_latch`).
-- **Unified Type I / II / III Compensator Module (`Element::Compensator`)**:
-  - Single schematic block (`vref+`, `vfb−` → `out`) implementing A-stable 1/2/3-stage cascade state-space dynamics with anti-windup saturation.
-  - Built-in **Venable K-Factor** auto-synthesis and exact inverting Op-Amp RC network BOM calculation (`R1`, `R2`, `R3`, `C1`, `C2`, `C3`).
-- **Parallel Analysis Engines (`rayon`)**:
-  - Parameter sweeps (`sweep_params`), **Monte Carlo** tolerance & worst-case yield analysis (`run_monte_carlo`), Hann-windowed **Radix-2 FFT** (DC, $f_1$, THD%, $f_1/2$ subharmonic spur), waveform A/B measurement, and multi-parameter **design optimization** (`optimize_design`).
-
-### 2. Modern Web EDA Workbench (`web/` + `velopwl-server`)
-- **CAD-Grade Free-Drawing Schematic Editor**:
-  - Rotate (`R` 90°), Horizontal/Vertical Mirror (`X`/`Y`), 16px Snap-to-Grid, Marquee Box-Select (`Shift+drag` or Box-Select toggle), Alignment & Equal Distribution (`left`, `top`, `center-x/y`, `dist-x/y`), Batch Move, Copy/Paste (`Ctrl+C`/`Ctrl+V`, `Ctrl+D`), and Batch Delete (`Delete`).
-  - **Wireless Net Labels & Global Power Ports (`Element::NetLabel`)**: Place `Flag`, `VCC`, `GND`, `IN`, `OUT` ports to connect distant nodes cleanly without cross-canvas wires.
-  - **Smart Obstacle-Avoiding, Track-Allocated Orthogonal Routing (`autoRouter.ts` + `OrthogonalEdge`)**: Sugiyama barycenter control-stage ordering, dedicated non-overlapping Central & Lower routing corridors (`16px` track spacing), automatic SVG bridge jump arcs at perpendicular different-net crossings, one-click **`智能重排`**, plus manual draggable midpoint handles (`wireOffsets`).
-  - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation 100% flat and lossless.
-  - **Bidirectional SIMetrix/SIMPLIS (`.sxsch` / `.sxcmp` / `.wxsch`) & SPICE/LTspice Export**: Import real SIMetrix/SIMPLIS schematics & `.sxcmp` component modules (supporting both `Netnames` and geometric wire Union-Find reconstruction + automatic parallel-cap ESR regularization), and export to `.sxsch`, `.sxcmp`, `.wxsch`, SPICE `.cir`, or LTspice `.asc` (`export_netlist`).
-  - Crisp vertical-GND shunt symbols, T-junction solder dots, 28+ power/port/control/logic symbols, Undo/Redo, SVG vector export, and local project library.
-- **Spec-to-Circuit Power Design Wizard & Engineering Review Reports**:
-  - Enter electrical specs (`Vin / Vout / Iout / fsw / Ripple / Phase Margin / Load Step`) → automatically selects topology (`Buck`/`Boost`/`Flyback`), sizes $L/C/\text{ESR}/\text{DCR}$, synthesizes closed-loop Type II/III compensation + Op-Amp RC BOM, and runs full POP + Bode + Stability + Load Step + Monte Carlo sign-off (`synthesize_converter`).
-  - One-click **Engineering Design Review Report** (`generate_design_report`) exporting both Markdown (`.md`) and self-contained print-ready HTML/PDF with embedded schematic SVG, sign-off scorecard, and power + RC BOMs.
-- **Multi-Pane Oscilloscope, Bode & Stability Dock**:
-  - Split/merge synchronized `uPlot` panes, voltage/current/signal probe tool (`P`), waveform math calculator (`ƒx`), A/B dual cursors, FFT spectrum view, and CSV export.
-  - **Interactive Bode Pole-Zero Designer & Live Op-Amp RC Preview**: Secondary menu in the Bode tab supporting Type I/II/III switching, clicking directly on the Bode plot to place `f_ugf / fz1 / fp1 / fz2 / fp2`, live green dashed overlay of predicted compensated loop gain $T_{\text{new}}(s)$, live SVG Op-Amp RC circuit & component value preview, and one-click Apply to the schematic's single `COMP` module.
-  - **Zero-Startup Dynamic Step Verifier**: POP-seeded Load Step & Line Step transient test with automated undershoot, overshoot, settling time, recovery excursion, and peak inductor current metrics.
-- **Live AI Agent (Env API Key Auto-Detection) & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent backed by a secure server proxy (`/api/llm/chat`) that automatically detects OS environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `VELOPWL_LLM_API_KEY`, etc.) and supports `$ENV_VAR` references without leaking secrets to the browser. Both the built-in Agent and external MCP clients share **100% tool parity (28 tools)**.
+> **开源许可声明（仅限非商业用途）**：本项目采用 **VeloPWL Non-Commercial Software License (v1.0)**（详见 [LICENSE](./LICENSE)）。允许免费用于个人学习、高校教学与非商业科研；**未经书面授权，严禁任何形式的商业使用**。
 
 ---
 
-## Workspace Architecture
+## 核心能力
 
-- `crates/velopwl-ir` — CircuitIR 0.1.0 data model, JSON Schema snapshot, topology validation, and live IR editing operations.
-- `crates/velopwl-core` — MNA, BE/TR PWL transient solver, POP shooting, Floquet AC sweep, stability analyzer, Monte Carlo engine, Type I/II/III compensator synthesis, FFT, and parallel optimizer.
-- `crates/velopwl-importer` — Plain-text SPICE/SIMPLIS netlist importer + Datasheet-to-PWL fitting.
-- `crates/velopwl-mcp` — MCP stdio server (`JSON-RPC 2.0`) + headless CLI (**28 tools** with automatic live canvas forwarding to `velopwl-server`).
-- `crates/velopwl-server` — Axum REST + WebSocket backend (`/api/*`, `/ws/sim`, live canvas bridge `/api/canvas/tool`).
-- `web` — Vite + React 19 + TypeScript + `@xyflow/react` + `uPlot` EDA workbench.
-- `xtask` — Automated verification gates (`m0` through `m9`) and schema generator.
+### 1. 高速 PWL 电力电子仿真引擎（`velopwl-core`）
+- **事件驱动 PWL 瞬态引擎**：改进节点分析（MNA）结合后向欧拉（BE）/ 梯形法（TR）积分，精确事件二分定位开关切换与二极管过零点，多二极管 LCP 活动集求解。
+- **周期稳态（POP）求解**：阻尼牛顿打靶法毫秒级直达周期稳态，支持自定义展示周期数（默认 5 个开关周期），并同步提取精确 Floquet 单值矩阵。
+- **开关电路直接 AC 扫频**：基于采样数据 / Floquet 小信号线性化，直接扫描开环控制-输出 $G_{vd}(s)$、闭环参考-输出 $G_{vr}(s)$ 与闭环环路增益 $T(s)$，支持高信噪比双向相位解缠绕。
+- **定量稳定性与动态健康诊断**：提取 Floquet 特征值谱 $|\lambda|_{\max}$、主导阻尼比 $\zeta$、倍周期 / 次谐波振荡检测（$\lambda \to -1$）、单周期多跳颤振诊断及右半平面零点（RHPZ）识别。
+- **物理器件保真度**：
+  - 电容原生 **ESR / ESL** 寄生参数；电感原生 **DCR** 与平滑磁芯**软饱和**模型（`i_sat`、`l_sat`）。
+  - MOSFET / 开关管**开关交叠损耗与 $C_{\text{oss}}$ 动态损耗**（`t_rise`、`t_fall`、`c_oss` → `loss_breakdown.switch_sw_w`）。
+  - 4 端口耦合**变压器**（`n_ratio`、`lm`、`lk`、`dcr`）、支路电流采样 `i(dev)`、互补**死区驱动**（`t_dead`）以及 7 种数字逻辑门（`and`、`or`、`nand`、`nor`、`xor`、`not`、`sr_latch`）。
+- **统一 Type I / II / III 补偿器模块（`Element::Compensator`）**：
+  - 原理图上合并为单一模块（`vref+`、`vfb−` → `out`），内部实现 A 稳定的 1/2/3 阶串联状态空间动力学与抗饱和限幅。
+  - 内置 **Venable K-Factor** 自动综合，并实时反算标准反相运放 RC 器件 BOM（`R1`、`R2`、`R3`、`C1`、`C2`、`C3`）。
+- **多核并行分析引擎（`rayon`）**：
+  - 参数扫描（`sweep_params`）、**蒙特卡洛（Monte Carlo）** 容差良率与最坏情况分析（`run_monte_carlo`）、汉宁窗 **Radix-2 FFT**（DC、基波 $f_1$、THD%、$f_1/2$ 次谐波分量）、波形 A/B 标尺测量与多参数**设计优化器**（`optimize_design`）。
 
----
-
-## Built-in Example Circuits (`examples/`)
-
-| Example | Topology & Highlights |
-|---|---|
-| `m1_buck_12v5v_ccm` | 12V → 5V Open-Loop Buck (CCM) |
-| `m1_buck_12v5v_dcm` | 12V → 5V Open-Loop Buck (DCM) |
-| `m3b_buck_closed_loop` | 12V → 5V Closed-Loop Voltage-Mode Buck |
-| `m5_boost_12v24v_ccm` | 12V → 24V Boost CCM (RHPZ phase drop & efficiency breakdown) |
-| `m5_buck_load_step` | Closed-Loop Buck with native C ESR/ESL, L DCR & pulsed load step |
-| `m7_flyback_48v12v_ccm` | 48V → 12V Isolated Flyback CCM with 4-port coupled Transformer |
-| `m7_buck_pcmc_slope` | 12V → 7.5V Peak Current-Mode Control (PCMC) with tunable slope compensation (`$Mslope`) |
-| `m8_sync_buck_12v3v3_deadtime` | 12V → 3.3V Synchronous Buck with complementary 80 ns Deadtime driver & body diode |
-| `m9_buck_type3_compensator` | 12V → 5V Closed-Loop Buck with unified `COMP1` Type III module, switching loss & saturating inductor |
-
----
-
-## Verification Milestones
-
-| Milestone | Scope | Status |
-|---|---|---|
-| `m0` | Workspace skeleton + CircuitIR 0.1.0 schema + topology validation | PASS |
-| `m1` | Event-driven PWL transient engine | PASS |
-| `m2` | POP shooting + switching-circuit direct AC sweep | PASS |
-| `m3a` | MCP stdio server + headless CLI | PASS |
-| `m3b` | Closed-loop voltage-mode PWM + SPICE/Datasheet importer (`import_model`) | PASS |
-| `m4` | Axum REST/WS backend + Web EDA workbench | PASS |
-| `m5` | Generic probes, Pulse/PWL/Sin/VCVS/VCCS, efficiency & loss breakdown, closed-loop $T(s)$, Boost RHPZ & load step | PASS |
-| `m7` | 4-port coupled Transformer (Flyback), branch current sense `i(dev)`, PCMC slope compensation, A/B cursors & CSV export | PASS |
-| `m8` | Complementary Deadtime driver (Sync Buck), parallel Monte Carlo yield engine, Radix-2 FFT & vector SVG export | PASS |
-| `m9` | Unified Type I/II/III Compensator + interactive Bode pole-zero RC designer, saturating inductor, switching/$C_{\text{oss}}$ loss, unified Human/AI tools (`design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`) | PASS |
-| `m10` | Zero-startup POP-seeded Load Step & Line Step transient verifier (`run_step_response`) + 4-tab Analysis Dialog | PASS |
-| `m11` | CAD-grade schematic editor (rotate/mirror, marquee multi-select, copy/paste, NetLabel/Power ports, orthogonal wire waypoint drag, collapsible hierarchical Subcircuit macros + local library, 25 unified MCP/Agent tools) | PASS |
-| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution, Sugiyama + track-allocated corridor orthogonal router with bridge arcs, bidirectional SIMetrix/SIMPLIS (`.sxsch`/`.sxcmp`/`.wxsch`) & SPICE/LTspice export, OS env-var API key auto-detection proxy, 28 unified MCP/Agent tools | PASS |
-
-Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
+### 2. 现代 Web EDA 工作台（`web/` + `velopwl-server`）
+- **CAD 级自由绘制原理图编辑器**：
+  - 支持 90° 旋转（`R`）、水平/垂直镜像（`X`/`Y`）、16 px 网格对齐、框选多选（`Shift+拖拽` 或框选开关）、对齐与等距分布、批量移动、复制粘贴（`Ctrl+C`/`Ctrl+V`/`Ctrl+D`）与批量删除。
+  - **无线网络标签与全局电源端口（`Element::NetLabel`）**：支持 `Flag`、`VCC`、`GND`、`IN`、`OUT`，无须跨画布拉线即可清晰互连远端节点。
+  - **零打架通道自动布局布线（`autoRouter.ts` + `OrthogonalEdge`）**：控制级采用 Sugiyama 重心排序分层，功率级与控制级之间预留独立**中央/下方布线走廊**与区间轨道分配（16 px 轨道间距），反馈抽头自动从母线外延避障，异网正交交叉处自动绘制半圆跨线桥，支持画布一键 **`智能重排`** 与手动拖拽导线拐点。
+  - **层次化子电路宏封装**：框选 2 个及以上元件一键打包为可折叠/展开的 IC 宏模块，自动推导边界引脚并可存入本地**子电路宏库**跨工程复用，仿真时自动展平零精度损失。
+  - **SIMetrix / SIMPLIS（`.sxsch` / `.sxcmp` / `.wxsch`）与 SPICE / LTspice 双向互导**：支持直接导入真实 SIMetrix/SIMPLIS 原理图与 `.sxcmp` 子组件（同时支持 `Netnames` 与几何导线并查集重建 + 并联理想电容自动补齐 `1 mΩ` ESR），并支持导出为 `.sxsch`、`.sxcmp`、`.wxsch`、SPICE `.cir` 及 LTspice `.asc`（`export_netlist`）。
+  - 垂直接地符号、T 型节点焊点、28+ 功率/端口/控制/逻辑矢量符号、撤销/重做、SVG 矢量图导出与本地工程库。
+- **电源设计向导（Spec-to-Circuit）与工程评审报告**：
+  - 输入电气规格（`Vin / Vout / Iout / fsw / 纹波 / 相位裕度 / 负载阶跃`），自动选择拓扑（`Buck` / `Boost` / `Flyback`）、选型 $L/C/\text{ESR}/\text{DCR}$、综合闭环 Type II/III 补偿与运放 RC BOM，并一键完成 POP + Bode + 稳定性 + 负载阶跃 + 蒙特卡洛全链路签核（`synthesize_converter`）。
+  - 一键生成 **工程设计评审报告**（`generate_design_report`），支持导出 Markdown（`.md`）及内嵌原理图 SVG、签核评分卡与完整 BOM 的独立可打印 HTML/PDF。
+- **多窗口示波器、交互式波特图与稳定性 Dock**：
+  - 支持分图/合图同步缩放 `uPlot` 波形窗、电压/电流/信号探针（`P`）、波形数学计算器（`ƒx`）、A/B 双标尺、FFT 频谱与 CSV 导出。
+  - **交互式波特图零极点设计器与运放 RC 实时预览**：可在波特图上直接点击放置 `f_ugf / fz1 / fp1 / fz2 / fp2`，绿色虚线实时叠加预测补偿后的环路增益 $T_{\text{new}}(s)$，并同步预览运放 RC 电路与阻容参数，一键应用回原理图 `COMP` 模块。
+  - **零启动动态阶跃验证器**：基于 POP 稳态初始化的负载阶跃 / 线电压阶跃瞬态测试，自动统计下冲、过冲、恢复时间与电感峰值电流。
+- **实时 AI Agent（自动识别系统环境变量 API Key）与 MCP 画布桥**：
+  - 内置 OpenAI 兼容 Tool-Calling Agent，通过服务端安全代理（`/api/llm/chat`）自动检测系统环境变量（`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY`、`VELOPWL_LLM_API_KEY` 等）并支持 `$ENV_VAR` 引用，密钥不暴露给浏览器前端。
+  - 内置 Agent 与外部 MCP 客户端共享 **100% 一致的 28 个工具**，可直接实时绘制原理图、改参、运行仿真与导出网表。
 
 ---
 
-## Quick Start
+## 快速开始
 
-### 0. Windows Release Installer & Remote Auto-Update (Recommended)
+### 0. Windows 安装包与一键远程升级（推荐）
 
-Download **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`** from [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases):
-- Installs cleanly per-user into `%LOCALAPPDATA%\VeloPWL` (no admin/UAC required) with Start Menu & optional Desktop shortcuts and uninstaller.
-- **Built-in Remote OTA Auto-Update**: VeloPWL checks GitHub Releases automatically (`GET /api/update/check`) and lets you upgrade in one click (`POST /api/update/apply`) with **SHA-256 verification**, atomic file swap + rollback protection, and automatic server restart.
-- Build a release installer locally: `pwsh -File packaging/build-release.ps1` (produces `.exe` installer, portable `.zip`, `manifest.json`, and `SHA256SUMS.txt` under `dist-release/`).
+前往 [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases) 下载 **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`**：
+- 默认用户级免 UAC 安装至 `%LOCALAPPDATA%\VeloPWL`，附带开始菜单、桌面快捷方式与标准卸载程序，双击即可无黑框自动拉起浏览器使用。
+- **内置远程 OTA 自动升级**：启动时自动检查 GitHub Releases（`GET /api/update/check`），在右上角 **`更多工具 → 远程更新`** 可一键下载并升级（`POST /api/update/apply`），全流程自带 **SHA-256 哈希校验**、防路径穿越安全解包、原子替换回滚保护与自动重启。
+- 本地打包发布命令：`pwsh -File packaging/build-release.ps1`（在 `dist-release/` 下生成 `.exe` 安装包、便携 `.zip`、`manifest.json` 与 `SHA256SUMS.txt`）。
 
-### 1. Build & Launch from Source (One-Command Single Process)
+### 1. 从源码编译并启动（单进程模式）
 
 ```powershell
 cargo build --release -p velopwl-server -p velopwl-mcp
@@ -109,12 +63,12 @@ cd web; npm install; npm run build; cd ..
 .\target\release\velopwl-server.exe --host 127.0.0.1 --port 3001 --static-dir web\dist
 ```
 
-Open `http://127.0.0.1:3001` once `velopwl-server` prints `VELOPWL_SERVER_LISTENING`.  
-For frontend hot-reload development: run `npm run dev` inside `web/` (Vite proxies `/api` and `/ws` to `127.0.0.1:3001`).
+控制台打印 `VELOPWL_SERVER_LISTENING` 后，浏览器打开 `http://127.0.0.1:3001` 即可。  
+如需前端热更新开发，可在 `web/` 目录下执行 `npm run dev`（Vite 自动代理 `/api` 与 `/ws` 到 `127.0.0.1:3001`）。
 
-### 2. MCP Configuration (`mcpServers` — 28 Tools)
+### 2. MCP 客户端配置（`mcpServers` · 共 28 个工具）
 
-Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so MCP commands draw and simulate live on the open web canvas):
+在 MCP 客户端配置中添加如下项（设置 `VELOPWL_SERVER_URL` 后，MCP 调用可直接驱动已打开的 Web 画布实时绘图与仿真）：
 
 ```json
 {
@@ -130,16 +84,67 @@ Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so 
 }
 ```
 
-**Exposed 28 MCP & Live Agent Tools**:
-- **Live Canvas & Schematic (12)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
-- **Simulation, Design & Export (16)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `run_step_response`, `synthesize_converter`, `generate_design_report`, `export_netlist`, `import_model`
+**已暴露的 28 个 MCP & 内置 Agent 统一工具**：
+- **实时画布与原理图编辑（12）**：`get_schematic`、`new_schematic`、`set_schematic`、`add_element`、`update_element`、`remove_element`、`transform_element`、`manage_subcircuit`、`connect_pins`、`add_port`、`set_parameter`、`run_simulation`
+- **仿真、综合、报告与导入导出（16）**：`validate_circuit`、`run_pop`、`run_transient`、`run_ac_bode`、`sweep_params`、`analyze_stability`、`run_monte_carlo`、`design_compensator`、`run_fft_spectrum`、`measure_waveform`、`optimize_design`、`run_step_response`、`synthesize_converter`、`generate_design_report`、`export_netlist`、`import_model`
 
 ---
 
-## License
+## 工作区架构
+
+- `crates/velopwl-ir` — CircuitIR 0.1.0 数据模型、JSON Schema 快照、拓扑校验与实时 IR 编辑操作。
+- `crates/velopwl-core` — MNA、BE/TR 分段线性瞬态求解器、POP 打靶、Floquet AC 扫频、稳定性分析、蒙特卡洛、Type I/II/III 补偿器综合、FFT 与并行优化器。
+- `crates/velopwl-importer` — SPICE / SIMetrix / SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）导入导出与 Datasheet-to-PWL 拟合。
+- `crates/velopwl-mcp` — MCP stdio 服务端（`JSON-RPC 2.0`）与无头 CLI（**28 个工具**，支持自动转发至运行中的 `velopwl-server` 画布）。
+- `crates/velopwl-server` — Axum REST + WebSocket 后端、LLM 环境变量代理、GitHub Releases 远程 OTA 升级引擎与画布同步桥。
+- `web` — Vite + React 19 + TypeScript + `@xyflow/react` + `uPlot` 前端工作台。
+- `packaging` — Windows Inno Setup 6 安装包脚本与一键发布打包脚本。
+- `xtask` — 自动化门禁测试套件（`m0` 至 `m9`）与 Schema 生成器。
+
+---
+
+## 内置示例电路（`examples/`）
+
+| 示例 ID | 拓扑与特性说明 |
+|---|---|
+| `m1_buck_12v5v_ccm` | 12V → 5V 开环 Buck（CCM） |
+| `m1_buck_12v5v_dcm` | 12V → 5V 开环 Buck（DCM） |
+| `m3b_buck_closed_loop` | 12V → 5V 电压模式闭环 Buck |
+| `m5_boost_12v24v_ccm` | 12V → 24V Boost CCM（RHPZ 相位跌落与效率损耗拆解） |
+| `m5_buck_load_step` | 带电容 ESR/ESL、电感 DCR 与脉冲负载阶跃的闭环 Buck |
+| `m7_flyback_48v12v_ccm` | 48V → 12V 隔离反激 Flyback CCM（4 端口耦合变压器） |
+| `m7_buck_pcmc_slope` | 12V → 7.5V 峰值电流模式控制（PCMC）与可调斜坡补偿（`$Mslope`） |
+| `m8_sync_buck_12v3v3_deadtime` | 12V → 3.3V 同步 Buck（80 ns 互补死区驱动与体二极管） |
+| `m9_buck_type3_compensator` | 12V → 5V 闭环 Buck（统一 `COMP1` Type III 补偿模块、开关损耗与电感软饱和） |
+
+---
+
+## 门禁验证里程碑
+
+| 里程碑 | 覆盖范围 | 状态 |
+|---|---|---|
+| `m0` | 工作区骨架 + CircuitIR 0.1.0 Schema + 拓扑校验 | PASS |
+| `m1` | 事件驱动 PWL 瞬态仿真引擎 | PASS |
+| `m2` | POP 稳态打靶 + 开关电路直接 AC 扫频 | PASS |
+| `m3a` | MCP stdio 服务端 + 无头 CLI | PASS |
+| `m3b` | 闭环电压模式 PWM + SPICE / Datasheet 导入器（`import_model`） | PASS |
+| `m4` | Axum REST/WS 后端 + Web EDA 工作台 | PASS |
+| `m5` | 通用探针、Pulse/PWL/Sin/VCVS/VCCS、效率损耗拆解、闭环 $T(s)$、Boost RHPZ 与负载阶跃 | PASS |
+| `m7` | 4 端口耦合变压器（Flyback）、支路电流采样 `i(dev)`、PCMC 斜坡补偿、A/B 标尺与 CSV 导出 | PASS |
+| `m8` | 互补死区驱动（Sync Buck）、并行蒙特卡洛良率分析、Radix-2 FFT 与 SVG 矢量导出 | PASS |
+| `m9` | 统一 Type I/II/III 补偿器 + 交互式波特图零极点 RC 设计器、饱和电感、开关/$C_{\text{oss}}$ 损耗与人机统一工具 | PASS |
+| `m10` | 基于 POP 稳态的零启动负载/线电压阶跃验证器（`run_step_response`）与四合一分析弹窗 | PASS |
+| `m11` | CAD 级原理图编辑器（旋转镜像、框选、复制粘贴、无线网络标签、导线拐点拖拽、可折叠子电路宏库、25 个统一工具） | PASS |
+| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 零打架通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（28 个统一工具） | PASS |
+
+可通过 `cargo xtask gate m0` ... `cargo xtask gate m9` 运行任意门禁验证。
+
+---
+
+## 开源许可（License）
 
 Copyright (c) 2026 VeloPWL Contributors.  
-This project is licensed under the **VeloPWL Non-Commercial Software License (v1.0)** ([LICENSE](./LICENSE)).
+本项目采用 **VeloPWL Non-Commercial Software License (v1.0)**（[LICENSE](./LICENSE)）。
 
-- **Allowed**: Personal study, academic teaching, scientific research, and non-commercial modification/redistribution with attribution and license retention.
-- **Not Allowed**: Any commercial use, commercial product integration, paid consulting deliverables, or commercial SaaS hosting without prior written permission from the copyright holders.
+- **允许**：个人学习、高校教学、科学研究以及在保留署名与本协议前提下的非商业修改与再分发。
+- **禁止**：未经版权方事先书面授权的任何商业使用、商业产品集成、付费咨询交付或商业化 SaaS 托管。
