@@ -164,6 +164,11 @@ pub fn sync_nets(ir: &mut CircuitIR) {
                 sigs.insert(out_hi.clone());
                 sigs.insert(out_lo.clone());
             }
+            Element::Compensator { out, vref, vfb, .. } => {
+                sigs.insert(out.clone());
+                sigs.insert(vref.clone());
+                sigs.insert(vfb.clone());
+            }
         }
     }
 

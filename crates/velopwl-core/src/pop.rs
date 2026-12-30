@@ -50,10 +50,11 @@ pub enum StateSlot {
     Capacitor(usize),
     Inductor(usize),
     Integrator(usize),
+    Compensator(usize, usize),
 }
 
 /// Deterministic state-vector layout: scan net.devices in order, append each
-/// Capacitor voltage and each Inductor current.
+/// Capacitor voltage and each Inductor current, then control Integrator & Compensator states.
 pub fn state_layout(net: &Netlist) -> Vec<StateSlot> {
     let mut v = Vec::new();
     for (i, d) in net.devices.iter().enumerate() {
@@ -64,8 +65,15 @@ pub fn state_layout(net: &Netlist) -> Vec<StateSlot> {
         }
     }
     for (i, c) in net.controls.iter().enumerate() {
-        if let ControlBlock::Integrator { .. } = c {
-            v.push(StateSlot::Integrator(i));
+        match c {
+            ControlBlock::Integrator { .. } => v.push(StateSlot::Integrator(i)),
+            ControlBlock::Compensator { order, .. } => {
+                let n_st = (*order as usize).clamp(1, 3);
+                for k in 0..n_st {
+                    v.push(StateSlot::Compensator(i, k));
+                }
+            }
+            _ => {}
         }
     }
     v
@@ -82,11 +90,12 @@ pub fn state_labels(net: &Netlist) -> Vec<String> {
             StateSlot::Capacitor(i) => format!("vC:{}", net.devices[*i].id()),
             StateSlot::Inductor(i) => format!("iL:{}", net.devices[*i].id()),
             StateSlot::Integrator(i) => format!("yInt:{}", net.controls[*i].id()),
+            StateSlot::Compensator(i, k) => format!("xComp{}:{}", k, net.controls[*i].id()),
         })
         .collect()
 }
 
-/// Extract [all capacitor voltages, all inductor currents] in net.devices order.
+/// Extract dynamic state vector in deterministic layout order.
 pub fn vec_from_state(net: &Netlist, st: &State) -> Vec<f64> {
     let mut out = Vec::new();
     for s in state_layout(net) {
@@ -102,6 +111,7 @@ pub fn vec_from_state(net: &Netlist, st: &State) -> Vec<f64> {
                 }
             }
             StateSlot::Integrator(i) => out.push(st.integrator_y.get(i).copied().unwrap_or(0.0)),
+            StateSlot::Compensator(i, k) => out.push(st.comp_x.get(i).map(|a| a[k]).unwrap_or(0.0)),
         }
     }
     out
@@ -160,6 +170,9 @@ pub fn state_from_vec(net: &Netlist, x_vec: &[f64], t0: f64) -> State {
             }
             StateSlot::Integrator(i) => {
                 st.integrator_y[*i] = x_vec[k];
+            }
+            StateSlot::Compensator(i, slot) => {
+                st.comp_x[*i][*slot] = x_vec[k];
             }
             _ => {}
         }

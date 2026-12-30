@@ -63,6 +63,7 @@ fn metrics_json(m: &velopwl_core::metrics::Metrics) -> Value {
         "efficiency_pct": m.efficiency_pct,
         "loss_breakdown": {
             "switch_cond_w": m.loss_breakdown.switch_cond_w,
+            "switch_sw_w": m.loss_breakdown.switch_sw_w,
             "diode_cond_w": m.loss_breakdown.diode_cond_w,
             "resistor_other_w": m.loss_breakdown.resistor_other_w
         }
@@ -142,7 +143,9 @@ fn has_control(ir: &CircuitIR) -> bool {
     ir.elements.iter().any(|e| {
         matches!(
             e,
-            velopwl_ir::Element::Comparator { .. } | velopwl_ir::Element::Sawtooth { .. }
+            velopwl_ir::Element::Comparator { .. }
+                | velopwl_ir::Element::Sawtooth { .. }
+                | velopwl_ir::Element::Compensator { .. }
         )
     })
 }
@@ -215,6 +218,7 @@ async fn examples() -> Result<Json<Value>, ApiErr> {
         "m7_flyback_48v12v_ccm",
         "m7_buck_pcmc_slope",
         "m8_sync_buck_12v3v3_deadtime",
+        "m9_buck_type3_compensator",
     ];
     let mut arr = Vec::new();
     for id in ids {
@@ -871,6 +875,141 @@ async fn api_canvas_tool(
                     serde_json::from_value(args.clone()).map_err(|e| format!("invalid montecarlo args: {e}"))?;
                 let res = velopwl_core::montecarlo::run_monte_carlo(&ir, &req)?;
                 Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
+            }
+            "design_compensator" => {
+                let mut ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let comp_type = args
+                    .get("comp_type")
+                    .or_else(|| args.get("type"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("type3");
+                let r1_ohm = args
+                    .get("r1_ohm")
+                    .or_else(|| args.get("r1_ref"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(10_000.0);
+                let manual_fugf = args.get("f_ugf").or_else(|| args.get("f_ugf_hz")).and_then(|x| x.as_f64());
+                let (plant_pts, fsw) = velopwl_core::compensator::extract_plant_bode(&ir, 10.0, 500_000.0)
+                    .unwrap_or_else(|_| (Vec::new(), 100_000.0));
+                let design = if let Some(f_ugf_hz) = manual_fugf {
+                    let spec = velopwl_core::compensator::CompensatorSpec {
+                        comp_type: comp_type.to_string(),
+                        f_ugf_hz,
+                        f_z1_hz: args.get("f_z1").or_else(|| args.get("f_z1_hz")).and_then(|x| x.as_f64()),
+                        f_p1_hz: args.get("f_p1").or_else(|| args.get("f_p1_hz")).and_then(|x| x.as_f64()),
+                        f_z2_hz: args.get("f_z2").or_else(|| args.get("f_z2_hz")).and_then(|x| x.as_f64()),
+                        f_p2_hz: args.get("f_p2").or_else(|| args.get("f_p2_hz")).and_then(|x| x.as_f64()),
+                        r1_ohm,
+                    };
+                    let bom = velopwl_core::compensator::synthesize_rc_bom(&spec);
+                    let (p_fc, p_pm, p_gm) = velopwl_core::compensator::predict_loop_margins(&spec, &plant_pts);
+                    velopwl_core::compensator::CompDesignResult {
+                        spec,
+                        bom,
+                        predicted_fc_hz: p_fc,
+                        predicted_phase_margin_deg: p_pm,
+                        predicted_gain_margin_db: p_gm,
+                        phase_boost_deg: 0.0,
+                        notes: vec!["Manual pole-zero specification".into()],
+                    }
+                } else {
+                    let target_fc = args
+                        .get("target_fc_hz")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(fsw * 0.1);
+                    let target_pm = args
+                        .get("target_pm_deg")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(60.0);
+                    velopwl_core::compensator::design_k_factor(comp_type, &plant_pts, target_fc, target_pm, r1_ohm)
+                };
+                let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
+                let mut applied_id: Option<String> = None;
+                let mut sim: Option<Value> = None;
+                if apply {
+                    let cid = args.get("comp_id").and_then(|x| x.as_str());
+                    if let Ok(updated_id) = velopwl_core::compensator::apply_compensator_to_ir(&mut ir, &design.spec, cid) {
+                        applied_id = Some(updated_id);
+                        *state.canvas.write().unwrap() = Some(ir.clone());
+                        sim = run_live_simulation(&ir, "all").ok();
+                        broadcast_canvas(&state, "design_compensator", &ir, sim.clone());
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "design": serde_json::to_value(&design).unwrap_or(Value::Null),
+                    "applied_id": applied_id,
+                    "simulation": sim
+                }))
+            }
+            "run_fft_spectrum" => {
+                let ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let signal = args.get("signal").and_then(|x| x.as_str()).unwrap_or("vout");
+                let cycles = args.get("cycles").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
+                let n_bins = args.get("n_bins").and_then(|x| x.as_u64()).unwrap_or(512) as usize;
+                let (t, y) = velopwl_core::compensator::extract_pop_waveform_series(&ir, signal, cycles)?;
+                let fft = velopwl_core::compensator::compute_fft(&t, &y, n_bins)
+                    .ok_or_else(|| "FFT requires at least 8 samples".to_string())?;
+                Ok(json!({
+                    "ok": true,
+                    "signal": signal,
+                    "cycles": cycles,
+                    "fft": serde_json::to_value(&fft).unwrap_or(Value::Null)
+                }))
+            }
+            "measure_waveform" => {
+                let ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let signal = args.get("signal").and_then(|x| x.as_str()).unwrap_or("vout");
+                let cycles = args.get("cycles").and_then(|x| x.as_u64()).unwrap_or(2) as usize;
+                let t_a = args.get("t_a").and_then(|x| x.as_f64());
+                let t_b = args.get("t_b").and_then(|x| x.as_f64());
+                let (t, y) = velopwl_core::compensator::extract_pop_waveform_series(&ir, signal, cycles)?;
+                let meas = velopwl_core::compensator::measure_series(signal, &t, &y, t_a, t_b)
+                    .ok_or_else(|| "measurement requires at least 2 samples".to_string())?;
+                Ok(json!({
+                    "ok": true,
+                    "measurement": serde_json::to_value(&meas).unwrap_or(Value::Null)
+                }))
+            }
+            "optimize_design" => {
+                let ir = if let Some(c) = args.get("circuit") {
+                    parse_circuit(c)?
+                } else {
+                    ensure_canvas_circuit(&state)
+                };
+                let req: velopwl_core::compensator::OptimizeRequest =
+                    serde_json::from_value(args.clone()).map_err(|e| format!("invalid optimize_design args: {e}"))?;
+                let res = velopwl_core::compensator::optimize_design(&ir, &req)?;
+                let apply = args.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
+                let mut sim = None;
+                if apply {
+                    *state.canvas.write().unwrap() = Some(res.optimized_ir.clone());
+                    sim = run_live_simulation(&res.optimized_ir, "all").ok();
+                    broadcast_canvas(&state, "optimize_design", &res.optimized_ir, sim.clone());
+                }
+                Ok(json!({
+                    "ok": true,
+                    "converged": res.converged,
+                    "evaluations": res.evaluations,
+                    "elapsed_ms": res.elapsed_ms,
+                    "best_params": res.best_params,
+                    "before": res.before,
+                    "after": res.after,
+                    "applied": apply,
+                    "simulation": sim
+                }))
             }
             _ => Err(format!("unknown canvas tool: {name}")),
         }

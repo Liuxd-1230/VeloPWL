@@ -118,6 +118,10 @@ pub enum Element {
         ic: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dcr: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        i_sat: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l_sat: Option<NumExpr>,
     },
     Vsource {
         id: String,
@@ -146,6 +150,12 @@ pub enum Element {
         on: OnOff,
         off: OnOff,
         control: SwitchControl,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        t_rise: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        t_fall: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        c_oss: Option<NumExpr>,
     },
     Vcvs {
         id: String,
@@ -325,6 +335,31 @@ pub enum Element {
         #[serde(default)]
         vol: f64,
     },
+    Compensator {
+        id: String,
+        out: String,
+        vref: String,
+        vfb: String,
+        #[serde(default = "default_comp_type")]
+        comp_type: String,
+        f_ugf: NumExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        f_z1: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        f_p1: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        f_z2: Option<NumExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        f_p2: Option<NumExpr>,
+        #[serde(default = "default_comp_lo")]
+        lo: NumExpr,
+        #[serde(default = "default_comp_hi")]
+        hi: NumExpr,
+        #[serde(default)]
+        ic: f64,
+        #[serde(default = "default_r1_ref")]
+        r1_ref: f64,
+    },
 }
 
 pub fn default_logic_vth() -> f64 {
@@ -332,6 +367,18 @@ pub fn default_logic_vth() -> f64 {
 }
 pub fn default_logic_voh() -> f64 {
     1.0
+}
+pub fn default_comp_type() -> String {
+    "type2".to_string()
+}
+pub fn default_comp_lo() -> NumExpr {
+    NumExpr::Number(0.05)
+}
+pub fn default_comp_hi() -> NumExpr {
+    NumExpr::Number(0.9)
+}
+pub fn default_r1_ref() -> f64 {
+    10_000.0
 }
 pub fn default_h_init() -> f64 {
     1.0e-9
@@ -424,7 +471,8 @@ impl Element {
             | Element::Xor { id, .. }
             | Element::Not { id, .. }
             | Element::SrLatch { id, .. }
-            | Element::Deadtime { id, .. } => id,
+            | Element::Deadtime { id, .. }
+            | Element::Compensator { id, .. } => id,
         }
     }
 }

@@ -1,0 +1,39 @@
+VeloPWL Non-Commercial Software License (v1.0)
+Copyright (c) 2026 VeloPWL Contributors. All rights reserved.
+
+1. Permitted Non-Commercial Use
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to use,
+   copy, modify, study, and distribute the Software solely for personal,
+   educational, academic research, or other strictly non-commercial purposes,
+   subject to the following conditions:
+
+   (a) The above copyright notice and this license notice must be retained in
+       all copies or substantial portions of the Software.
+   (b) Any redistributed modified versions must clearly state the changes made
+       and remain subject to this same Non-Commercial restriction.
+
+2. Prohibition of Commercial Use
+   You may NOT use, reproduce, distribute, host as a paid service (SaaS),
+   integrate into a commercial product, or otherwise exploit the Software or
+   any derivative work for any commercial purpose or monetary gain without
+   prior explicit written authorization from the copyright holder(s).
+
+   "Commercial purpose" includes, without limitation:
+   - Selling, licensing, or offering the Software or derivative works for a fee;
+   - Using the Software inside a for-profit organization to develop, verify, or
+     deliver commercial products, consulting services, or paid engineering
+     deliverables;
+   - Embedding or hosting the Software in any monetized platform, cloud EDA
+     service, or commercial AI agent service.
+
+3. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+For commercial licensing inquiries, please contact the repository maintainers.

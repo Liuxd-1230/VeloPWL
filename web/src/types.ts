@@ -24,6 +24,7 @@ export interface CircuitElement {
     | "limiter"
     | "integrator"
     | "summer"
+    | "compensator"
     | string;
   [key: string]: any;
 }
@@ -56,6 +57,7 @@ export interface Diagnostic {
 
 export interface LossBreakdown {
   switch_cond_w: number;
+  switch_sw_w?: number;
   diode_cond_w: number;
   resistor_other_w: number;
 }

@@ -119,6 +119,88 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "design_compensator",
+            "description": "Synthesize a Type I, Type II, or Type III error-amplifier compensator (either automatically via Venable K-factor for target crossover frequency & phase margin, or from explicit manual pole/zero frequencies f_ugf, f_z1, f_p1, f_z2, f_p2), returning exact op-amp RC BOM (R1, R2, R3, C1, C2, C3), predicted loop margins, and optionally applying live to the schematic's COMP block.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "circuit": {"type": "object", "description": "Optional CircuitIR (omit to operate on live canvas)"},
+                    "path": {"type": "string"},
+                    "comp_type": {"type": "string", "enum": ["type1", "type2", "type3"], "default": "type3"},
+                    "target_fc_hz": {"type": "number", "description": "Target loop crossover frequency in Hz (auto K-factor mode)"},
+                    "target_pm_deg": {"type": "number", "default": 60.0, "description": "Target phase margin in degrees (auto K-factor mode)"},
+                    "f_ugf": {"type": "number", "description": "Optional manual integrator unity-gain frequency (Hz)"},
+                    "f_z1": {"type": "number", "description": "Optional manual first zero frequency (Hz)"},
+                    "f_p1": {"type": "number", "description": "Optional manual first pole frequency (Hz)"},
+                    "f_z2": {"type": "number", "description": "Optional manual second zero frequency (Hz, Type III)"},
+                    "f_p2": {"type": "number", "description": "Optional manual second pole frequency (Hz, Type III)"},
+                    "r1_ohm": {"type": "number", "default": 10000.0, "description": "Reference input resistor R1 in Ohms for op-amp RC BOM synthesis"},
+                    "comp_id": {"type": "string", "description": "Optional target Compensator element ID when apply=true"},
+                    "apply": {"type": "boolean", "default": false, "description": "If true, apply synthesized compensator parameters to the live schematic and re-simulate"}
+                }
+            }
+        }),
+        json!({
+            "name": "run_fft_spectrum",
+            "description": "Compute Hann-windowed Radix-2 FFT spectrum of any POP steady-state waveform (vout, il, iin, or probe), returning DC, fundamental f1, THD %, subharmonic f1/2 spur (dBc), and top spectral peaks.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "circuit": {"type": "object"},
+                    "path": {"type": "string"},
+                    "signal": {"type": "string", "default": "vout", "description": "Signal name: vout, il, iin, or any probe expression"},
+                    "cycles": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+                    "n_bins": {"type": "integer", "default": 512, "minimum": 64, "maximum": 4096}
+                }
+            }
+        }),
+        json!({
+            "name": "measure_waveform",
+            "description": "Measure min, max, pk-pk, avg, RMS, and optional A/B dual-cursor readout (t_a, t_b -> dt, freq_hz, dv) on any POP steady-state waveform signal.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "circuit": {"type": "object"},
+                    "path": {"type": "string"},
+                    "signal": {"type": "string", "default": "vout"},
+                    "cycles": {"type": "integer", "default": 2, "minimum": 1, "maximum": 20},
+                    "t_a": {"type": "number", "description": "Optional cursor A timestamp (seconds)"},
+                    "t_b": {"type": "number", "description": "Optional cursor B timestamp (seconds)"}
+                }
+            }
+        }),
+        json!({
+            "name": "optimize_design",
+            "description": "Run parallel multi-parameter design optimization (coordinate pattern search over circuit parameters or element fields like COMP1.f_ugf, L1.l, C1.c) to hit target_vout, max_ripple_v, min_phase_margin_deg, and min_efficiency_pct, optionally applying the optimum directly to the live schematic.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "circuit": {"type": "object"},
+                    "path": {"type": "string"},
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Parameter name (e.g. L, Cout) or Element.field (e.g. COMP1.f_ugf, COMP1.f_z1)"},
+                                "min": {"type": "number"},
+                                "max": {"type": "number"},
+                                "log_scale": {"type": "boolean", "default": false}
+                            },
+                            "required": ["name", "min", "max"]
+                        }
+                    },
+                    "target_vout": {"type": "number"},
+                    "max_ripple_v": {"type": "number"},
+                    "min_phase_margin_deg": {"type": "number"},
+                    "min_efficiency_pct": {"type": "number"},
+                    "max_iterations": {"type": "integer", "default": 8, "minimum": 1, "maximum": 20},
+                    "apply": {"type": "boolean", "default": false}
+                },
+                "required": ["params"]
+            }
+        }),
+        json!({
             "name": "get_schematic",
             "description": "Read the current live workbench schematic CircuitIR JSON and topology diagnostics (syncs with running velopwl-server if available).",
             "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}}

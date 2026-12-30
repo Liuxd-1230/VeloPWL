@@ -82,6 +82,9 @@ pub fn fit_datasheet(spec: &DatasheetSpec) -> DatasheetFit {
                     r: NumExpr::Number(*r_off_ohm),
                 },
                 control: control.clone(),
+                t_rise: None,
+                t_fall: None,
+                c_oss: None,
             }];
             if let Some(vf) = body_diode_vf {
                 let ron = body_diode_ron.unwrap_or(*rds_on_ohm);

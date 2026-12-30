@@ -44,6 +44,7 @@ import {
   renameNetLabel,
   updateElementPin,
 } from "./lib/circuitEdit";
+import type { CompDesignState } from "./lib/compensator";
 import { extractProbeRefs } from "./lib/mathExpr";
 import { SimWsClient, type WsStatus } from "./lib/ws";
 import { applyTheme, effectiveTheme, readTheme, watchSystemTheme, type ThemeMode } from "./theme";
@@ -205,6 +206,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [compDesignerOpen, setCompDesignerOpen] = useState(false);
   const [savedProjects, setSavedProjects] = useState<SavedProject[]>(() => listLocalProjects());
   const [newTpl, setNewTpl] = useState<"blank" | "buck_ol" | "boost_ol">("buck_ol");
   const [newName, setNewName] = useState("my-converter");
@@ -638,14 +640,17 @@ export default function App() {
   const activateCircuit = (id: string, cir: CircuitIR) => {
     const trDef = defaultTracesFor(cir);
     const tcDef = defaultTransientCfgFor(cir);
+    const hasLoop = cir.elements.some(
+      (e) => e.kind === "compensator" || e.kind === "comparator" || e.kind === "sawtooth"
+    );
     const nextAc = {
-      mode: "auto" as AcMode,
+      mode: (hasLoop ? "loop_gain" : "auto") as AcMode,
       sourceId: defaultRefSource(cir),
       outputNode: cir.nodes.includes("vout")
         ? "vout"
         : cir.nodes.find((n) => n !== cir.ground) ?? "vout",
       fStart: 10,
-      fStop: 50000,
+      fStop: hasLoop ? 90000 : 50000,
       pointsPerDecade: 60,
     };
     setExId(id);
@@ -821,7 +826,121 @@ export default function App() {
   }, [circuit]);
 
   const hasControlLoop = !!circuit?.elements.some(
-    (e) => e.kind === "comparator" || e.kind === "sawtooth"
+    (e) => e.kind === "comparator" || e.kind === "sawtooth" || e.kind === "compensator"
+  );
+
+  const handleApplyCompensator = useCallback(
+    (spec: CompDesignState) => {
+      if (!circuit) return;
+      const existing = circuit.elements.find((e) => e.kind === "compensator");
+      let next: CircuitIR;
+      let nextAcOpts = acOpts;
+      if (existing) {
+        next = {
+          ...circuit,
+          elements: circuit.elements.map((el) =>
+            el.id === existing.id
+              ? {
+                  ...el,
+                  comp_type: spec.compType,
+                  f_ugf: spec.fUgf,
+                  f_z1: spec.compType === "type1" ? undefined : spec.fZ1,
+                  f_p1: spec.compType === "type1" ? undefined : spec.fP1,
+                  f_z2: spec.compType === "type3" ? spec.fZ2 : undefined,
+                  f_p2: spec.compType === "type3" ? spec.fP2 : undefined,
+                  r1_ref: spec.r1Ohm,
+                }
+              : el
+          ),
+        };
+      } else {
+        // Convert open-loop circuit cleanly into closed-loop with a single unified COMP1 block
+        const gnd = circuit.ground || "gnd";
+        const voutTarget = Number((pop?.metrics?.vout_avg || 5.0).toFixed(3));
+        const clkSw = circuit.elements.find(
+          (e) => e.kind === "pwl_switch" && e.control?.type === "clock"
+        );
+        const fswExpr = clkSw?.control?.freq ?? 200000;
+        const dutyInit =
+          typeof clkSw?.control?.duty === "number"
+            ? clkSw.control.duty
+            : circuit.parameters?.D ?? 0.42;
+        const nodes = Array.from(new Set([...circuit.nodes, "vref"]));
+        const signals = Array.from(new Set([...(circuit.signals ?? []), "dctrl", "ramp", "gate"]));
+        const elements = circuit.elements.map((el) =>
+          clkSw && el.id === clkSw.id
+            ? { ...el, control: { type: "signal", signal: "gate", vth: 0.5 } }
+            : el
+        );
+        if (!elements.some((e) => e.id.toUpperCase() === "VREF")) {
+          elements.push({
+            id: "VREF",
+            kind: "vsource",
+            p: "vref",
+            n: gnd,
+            waveform: { type: "dc", value: voutTarget },
+          });
+        }
+        elements.push(
+          {
+            id: "COMP1",
+            kind: "compensator",
+            comp_type: spec.compType,
+            vref: "vref",
+            vfb: "vout",
+            out: "dctrl",
+            f_ugf: spec.fUgf,
+            ...(spec.compType !== "type1" ? { f_z1: spec.fZ1, f_p1: spec.fP1 } : {}),
+            ...(spec.compType === "type3" ? { f_z2: spec.fZ2, f_p2: spec.fP2 } : {}),
+            lo: 0.05,
+            hi: 0.92,
+            ic: dutyInit,
+            r1_ref: spec.r1Ohm,
+          },
+          {
+            id: "RAMP",
+            kind: "sawtooth",
+            out: "ramp",
+            freq: fswExpr,
+            amp: 1,
+            offset: 0,
+            phaseDeg: 0,
+          },
+          {
+            id: "CMP1",
+            kind: "comparator",
+            inp: "dctrl",
+            inn: "ramp",
+            out: "gate",
+            hyst: 0,
+            voh: 1,
+            vol: 0,
+          }
+        );
+        next = { ...circuit, nodes, signals, elements };
+        nextAcOpts = { ...acOpts, mode: "loop_gain", sourceId: "VREF" };
+        setAcOpts(nextAcOpts);
+      }
+
+      setUndoStack((s) => [...s.slice(-29), circuit]);
+      setCircuit(next);
+      void apiCanvasSync(next).catch(() => {});
+      void (async () => {
+        try {
+          const p = await apiPop(next, overrides, collectExtraProbes(traces));
+          setPop(p);
+          setDiagnostics(p.diagnostics ?? []);
+          const a = await apiAc(next, overrides, nextAcOpts);
+          setAc(a);
+          const st = await apiStability(next, overrides);
+          if (st.stability) setStability(st.stability);
+          setErr(null);
+        } catch (e: any) {
+          setErr(String(e?.message ?? e));
+        }
+      })();
+    },
+    [circuit, acOpts, pop, overrides, traces]
   );
 
   const effectiveAcVisual = useMemo(() => {
@@ -1145,6 +1264,12 @@ export default function App() {
               onDeleteElement={handleDeleteElement}
               onValidate={() => void validateNow()}
               onSelectElement={setSelectedId}
+              onOpenCompDesigner={() => {
+                setDockTab("bode");
+                setDockOpen(true);
+                setCompDesignerOpen(true);
+                if (dockH < 430) setDockH(430);
+              }}
             />
           ) : (
             <AgentPanel
@@ -1177,6 +1302,14 @@ export default function App() {
           vsourceIds={vsourceIds}
           bodeNodeOptions={bodeNodeOptions}
           hasControlLoop={hasControlLoop}
+          circuit={circuit}
+          overrides={overrides}
+          compDesignerOpen={compDesignerOpen}
+          onCompDesignerOpenChange={(nextOpen) => {
+            setCompDesignerOpen(nextOpen);
+            if (nextOpen && dockH < 430) setDockH(430);
+          }}
+          onApplyCompensator={handleApplyCompensator}
           onToggleOpen={() => setDockOpen((v) => !v)}
           onResize={setDockH}
           onTabChange={(t) => {

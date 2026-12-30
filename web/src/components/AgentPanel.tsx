@@ -86,7 +86,7 @@ const LIVE_TOOLS = [
     function: {
       name: "add_element",
       description:
-        "Add any power, control, or digital logic gate element (resistor, capacitor, inductor, diode, pwl_switch, vsource, isource, vcvs, vccs, comparator, sawtooth, summer, gain, integrator, limiter, and, or, nand, nor, xor, not, sr_latch) directly onto the live canvas.",
+        "Add any power, control, or digital logic gate element (resistor, capacitor, inductor, transformer, diode, pwl_switch, vsource, isource, vcvs, vccs, compensator, comparator, sawtooth, summer, gain, integrator, limiter, and, or, nand, nor, xor, not, sr_latch, deadtime) directly onto the live canvas.",
       parameters: {
         type: "object",
         properties: { element: { type: "object" } },
@@ -218,13 +218,102 @@ const LIVE_TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "design_compensator",
+      description:
+        "Synthesize a Type I/II/III compensator via K-Factor (target_fc_hz, target_pm_deg) or manual poles/zeros (f_ugf, f_z1, f_p1, f_z2, f_p2), returning op-amp RC BOM (R1..R3, C1..C3) and optionally applying live to the schematic.",
+      parameters: {
+        type: "object",
+        properties: {
+          comp_type: { type: "string", enum: ["type1", "type2", "type3"] },
+          target_fc_hz: { type: "number" },
+          target_pm_deg: { type: "number" },
+          f_ugf: { type: "number" },
+          f_z1: { type: "number" },
+          f_p1: { type: "number" },
+          f_z2: { type: "number" },
+          f_p2: { type: "number" },
+          r1_ohm: { type: "number" },
+          apply: { type: "boolean" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_fft_spectrum",
+      description:
+        "Compute Hann-windowed Radix-2 FFT spectrum of a POP steady-state signal (vout, il, iin, or probe), returning DC, fundamental f1, THD %, and subharmonic f1/2 dBc.",
+      parameters: {
+        type: "object",
+        properties: {
+          signal: { type: "string" },
+          cycles: { type: "integer" },
+          n_bins: { type: "integer" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "measure_waveform",
+      description:
+        "Measure min, max, pk-pk, avg, RMS, and optional A/B dual-cursor readout (t_a, t_b -> dt, freq_hz, dv) on any waveform signal.",
+      parameters: {
+        type: "object",
+        properties: {
+          signal: { type: "string" },
+          cycles: { type: "integer" },
+          t_a: { type: "number" },
+          t_b: { type: "number" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "optimize_design",
+      description:
+        "Parallel multi-parameter design optimizer (coordinate search over parameters or element fields like COMP1.f_ugf, L, C) targeting vout, max_ripple_v, min_phase_margin_deg, min_efficiency_pct, optionally applying to live canvas.",
+      parameters: {
+        type: "object",
+        properties: {
+          params: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                min: { type: "number" },
+                max: { type: "number" },
+                log_scale: { type: "boolean" },
+              },
+              required: ["name", "min", "max"],
+            },
+          },
+          target_vout: { type: "number" },
+          max_ripple_v: { type: "number" },
+          min_phase_margin_deg: { type: "number" },
+          min_efficiency_pct: { type: "number" },
+          max_iterations: { type: "integer" },
+          apply: { type: "boolean" },
+        },
+        required: ["params"],
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the live EDA Agent inside VeloPWL (a PWL power electronics simulator).
-You can directly read, draw, wire, add ports, edit parameters, run simulations, audit stability, and run Monte Carlo tolerance analysis on the user's live schematic canvas via function tools.
+You have 100% parity with every human workbench tool: read/draw/wire schematics, design Type I/II/III compensators with op-amp RC BOMs, run POP/transient/AC/FFT/waveform measurements/Monte Carlo/stability audits, and run parallel multi-parameter design optimization directly on the live canvas.
 Always respond concisely in Chinese.
-When asked to build or modify a circuit, call the live canvas tools (new_schematic / add_element / update_element / connect_pins / add_port / set_parameter / run_simulation) step by step so the user watches the schematic and waveforms update in real time.
-Supported element kinds: resistor, capacitor (supports esr, esl), inductor (supports dcr), transformer (p1/n1/p2/n2, n_ratio, lm, lk, dcr), diode, pwl_switch, vsource, isource, vcvs, vccs, sawtooth, summer, gain, integrator, limiter, comparator, and, or, nand, nor, xor, not, sr_latch, deadtime (in, out_hi, out_lo, t_dead).`;
+When asked to build, compensate, or optimize a circuit, call the live canvas tools step by step so the user watches the schematic and waveforms update in real time.
+Supported element kinds: resistor, capacitor (esr, esl), inductor (dcr, i_sat, l_sat), transformer (p1/n1/p2/n2, n_ratio, lm, lk, dcr), diode, pwl_switch (t_rise, t_fall, c_oss), vsource, isource, vcvs, vccs, compensator (type1/type2/type3, vref, vfb, out, f_ugf, f_z1, f_p1, f_z2, f_p2, r1_ref), sawtooth, summer, gain, integrator, limiter, comparator, and, or, nand, nor, xor, not, sr_latch, deadtime (in, out_hi, out_lo, t_dead).`;
 
 export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
   const [tab, setTab] = useState<"chat" | "config">("chat");
@@ -543,7 +632,7 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
           <div className="el-section">
             <div className="row" style={{ marginBottom: 6 }}>
               <span className="section-label" style={{ marginBottom: 0 }}>
-                MCP 实时画布接入（18 个工具）
+                MCP 实时画布接入（22 个工具）
               </span>
               <button type="button" className="btn btn-xs" onClick={handleCopyMcp}>
                 {copiedMcp ? <Check size={11} /> : <Copy size={11} />}
@@ -551,13 +640,13 @@ export function AgentPanel({ circuit, stability, onClose }: AgentPanelProps) {
               </button>
             </div>
             <p className="muted" style={{ margin: "0 0 6px" }}>
-              接入后外部 Agent 可直接实时调用画布绘器件、连线、加逻辑门/端口、跑仿真并同步至本页面：
+              接入后外部 Agent 享有与界面 100% 对等的能力，可实时绘器件、连线、设计 I/II/III 型补偿、跑 FFT/蒙特卡洛/优化并同步至本页面：
             </p>
             <pre className="json-mini">{MCP_SNIPPET}</pre>
             <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
-              <strong>画布绘图：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · connect_pins · add_port · set_parameter · run_simulation
+              <strong>画布绘图 (10)：</strong>get_schematic · new_schematic · set_schematic · add_element · update_element · remove_element · connect_pins · add_port · set_parameter · run_simulation
               <br />
-              <strong>分析仿真：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · import_model
+              <strong>仿真与设计 (12)：</strong>validate_circuit · run_pop · run_transient · run_ac_bode · sweep_params · analyze_stability · run_monte_carlo · design_compensator · run_fft_spectrum · measure_waveform · optimize_design · import_model
             </div>
           </div>
         </div>

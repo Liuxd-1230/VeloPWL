@@ -28,6 +28,7 @@ interface InspectorPanelProps {
   onDeleteElement: (elId: string) => void;
   onValidate: () => void;
   onSelectElement: (id: string | null) => void;
+  onOpenCompDesigner?: () => void;
 }
 
 function ParamSliderRow({
@@ -144,6 +145,7 @@ export function InspectorPanel({
   onDeleteElement,
   onValidate,
   onSelectElement,
+  onOpenCompDesigner,
 }: InspectorPanelProps) {
   const [pane, setPane] = useState<"params" | "element">("params");
 
@@ -222,6 +224,45 @@ export function InspectorPanel({
           setter: (v) => ({ ...el, control: { ...el.control, vth: v } }),
         });
       }
+      if (typeof el.t_rise !== "string")
+        out.push({
+          key: "t_rise",
+          label: "上升时间 tr",
+          unit: "s",
+          value: typeof el.t_rise === "number" ? el.t_rise : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.t_rise = v;
+            else delete next.t_rise;
+            return next;
+          },
+        });
+      if (typeof el.t_fall !== "string")
+        out.push({
+          key: "t_fall",
+          label: "下降时间 tf",
+          unit: "s",
+          value: typeof el.t_fall === "number" ? el.t_fall : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.t_fall = v;
+            else delete next.t_fall;
+            return next;
+          },
+        });
+      if (typeof el.c_oss !== "string")
+        out.push({
+          key: "c_oss",
+          label: "输出电容 Coss",
+          unit: "F",
+          value: typeof el.c_oss === "number" ? el.c_oss : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.c_oss = v;
+            else delete next.c_oss;
+            return next;
+          },
+        });
     } else if (el.kind === "resistor" && typeof el.r === "number") {
       out.push({ key: "r", label: "R", unit: "Ω", value: el.r, setter: (v) => ({ ...el, r: v }) });
     } else if (el.kind === "capacitor") {
@@ -266,6 +307,32 @@ export function InspectorPanel({
             const next = { ...el };
             if (v > 0) next.dcr = v;
             else delete next.dcr;
+            return next;
+          },
+        });
+      if (typeof el.i_sat !== "string")
+        out.push({
+          key: "i_sat",
+          label: "饱和电流 Isat",
+          unit: "A",
+          value: typeof el.i_sat === "number" ? el.i_sat : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.i_sat = v;
+            else delete next.i_sat;
+            return next;
+          },
+        });
+      if (typeof el.l_sat !== "string")
+        out.push({
+          key: "l_sat",
+          label: "饱和电感 Lsat",
+          unit: "H",
+          value: typeof el.l_sat === "number" ? el.l_sat : 0,
+          setter: (v) => {
+            const next = { ...el };
+            if (v > 0) next.l_sat = v;
+            else delete next.l_sat;
             return next;
           },
         });
@@ -378,6 +445,21 @@ export function InspectorPanel({
         out.push({ key: "freq", label: "频率", unit: "Hz", value: el.freq, setter: (v) => ({ ...el, freq: v }) });
       if (typeof el.amp === "number")
         out.push({ key: "amp", label: "幅值", unit: "V", value: el.amp, setter: (v) => ({ ...el, amp: v }) });
+    } else if (el.kind === "compensator") {
+      const ct = String(el.comp_type ?? "type3").toLowerCase();
+      if (typeof el.f_ugf === "number")
+        out.push({ key: "f_ugf", label: "积分带宽 f_ugf", unit: "Hz", value: el.f_ugf, setter: (v) => ({ ...el, f_ugf: v }) });
+      if (ct !== "type1" && typeof el.f_z1 !== "string")
+        out.push({ key: "f_z1", label: "零点 fz1", unit: "Hz", value: el.f_z1 ?? 1800, setter: (v) => ({ ...el, f_z1: v }) });
+      if (ct !== "type1" && typeof el.f_p1 !== "string")
+        out.push({ key: "f_p1", label: "极点 fp1", unit: "Hz", value: el.f_p1 ?? 70000, setter: (v) => ({ ...el, f_p1: v }) });
+      if (ct === "type3" && typeof el.f_z2 !== "string")
+        out.push({ key: "f_z2", label: "零点 fz2", unit: "Hz", value: el.f_z2 ?? 2500, setter: (v) => ({ ...el, f_z2: v }) });
+      if (ct === "type3" && typeof el.f_p2 !== "string")
+        out.push({ key: "f_p2", label: "极点 fp2", unit: "Hz", value: el.f_p2 ?? 90000, setter: (v) => ({ ...el, f_p2: v }) });
+      out.push({ key: "r1_ref", label: "参考电阻 R1", unit: "Ω", value: el.r1_ref ?? 10000, setter: (v) => ({ ...el, r1_ref: v }) });
+      out.push({ key: "lo", label: "输出下限 Lo", unit: "", value: el.lo ?? 0.05, setter: (v) => ({ ...el, lo: v }) });
+      out.push({ key: "hi", label: "输出上限 Hi", unit: "", value: el.hi ?? 0.9, setter: (v) => ({ ...el, hi: v }) });
     } else if (el.kind === "comparator") {
       out.push({ key: "voh", label: "Voh", unit: "V", value: el.voh ?? 1, setter: (v) => ({ ...el, voh: v }) });
       out.push({ key: "vol", label: "Vol", unit: "V", value: el.vol ?? 0, setter: (v) => ({ ...el, vol: v }) });
@@ -538,6 +620,41 @@ export function InspectorPanel({
                     <option value="sin">Sin 正弦</option>
                   </select>
                 </div>
+              </div>
+            )}
+
+            {/* Compensator Type I / II / III selector + direct Bode designer shortcut */}
+            {selectedEl.kind === "compensator" && (
+              <div className="el-section">
+                <div className="row" style={{ marginBottom: 6 }}>
+                  <span className="section-label" style={{ marginBottom: 0 }}>补偿器类型</span>
+                  <select
+                    className="input-xs"
+                    style={{ width: 108 }}
+                    value={String(selectedEl.comp_type ?? "type3")}
+                    onChange={(e) => {
+                      const t = e.target.value;
+                      onUpdateElementField(selectedEl.id, (el) => ({
+                        ...el,
+                        comp_type: t,
+                      }));
+                    }}
+                  >
+                    <option value="type1">Type I (单积分)</option>
+                    <option value="type2">Type II (单零极点)</option>
+                    <option value="type3">Type III (双零极点)</option>
+                  </select>
+                </div>
+                {onOpenCompDesigner && (
+                  <button
+                    type="button"
+                    className="btn btn-xs primary"
+                    style={{ width: "100%", justifyContent: "center" }}
+                    onClick={onOpenCompDesigner}
+                  >
+                    在 Bode 图中交互设计零极点 & 运放 RC 预览 →
+                  </button>
+                )}
               </div>
             )}
 

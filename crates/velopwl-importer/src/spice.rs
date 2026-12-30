@@ -250,6 +250,8 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
                     l: num(tk[2], &params),
                     ic,
                     dcr,
+                    i_sat: None,
+                    l_sat: None,
                 });
             }
             'V' | 'I' if tk.len() >= 3 => {
@@ -325,6 +327,9 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
                             duty: NumExpr::Number(d),
                             phase_deg: phase,
                         },
+                        t_rise: None,
+                        t_fall: None,
+                        c_oss: None,
                     });
                 } else {
                     diagnostics.push(Diagnostic::warning(

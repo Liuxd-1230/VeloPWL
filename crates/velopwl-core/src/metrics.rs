@@ -21,6 +21,7 @@ pub struct PowerSample {
 #[derive(Clone, Debug, Default)]
 pub struct LossBreakdown {
     pub switch_cond_w: f64,
+    pub switch_sw_w: f64,
     pub diode_cond_w: f64,
     pub resistor_other_w: f64,
 }
@@ -125,6 +126,7 @@ pub fn compute_with_power(
             pout,
             LossBreakdown {
                 switch_cond_w: psw,
+                switch_sw_w: 0.0,
                 diode_cond_w: pd,
                 resistor_other_w: pr,
             },

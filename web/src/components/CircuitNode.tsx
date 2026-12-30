@@ -227,6 +227,24 @@ function HorizontalSymbolSvg({ kind }: { kind: string }) {
           <path d="M16 11h4M18 9v4M16 25h4" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
         </svg>
       );
+    case "compensator":
+      return (
+        <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">
+          <path d="M0 10h9M0 26h9M43 18h9" stroke={stroke} strokeWidth="1.7" />
+          <rect
+            x="9"
+            y="4"
+            width="34"
+            height="28"
+            rx="5"
+            stroke="var(--ch2)"
+            strokeWidth="1.9"
+            fill="color-mix(in srgb, var(--ch2) 10%, transparent)"
+          />
+          <path d="M13 11h4M15 9v4M13 25h4" stroke={stroke} strokeWidth="1.4" strokeLinecap="round" />
+          <path d="M21 12l5 5h6l6 7" stroke="var(--ch1)" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
     case "sawtooth":
       return (
         <svg width="52" height="36" viewBox="0 0 52 36" fill="none" aria-hidden="true">

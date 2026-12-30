@@ -224,6 +224,16 @@
                 }
               ]
             },
+            "i_sat": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "ic": {
               "default": 0.0,
               "format": "double",
@@ -240,6 +250,16 @@
             },
             "l": {
               "$ref": "#/definitions/NumExpr"
+            },
+            "l_sat": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "n": {
               "type": "string"
@@ -357,6 +377,16 @@
         },
         {
           "properties": {
+            "c_oss": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "control": {
               "$ref": "#/definitions/SwitchControl"
             },
@@ -380,6 +410,26 @@
             },
             "p": {
               "type": "string"
+            },
+            "t_fall": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "t_rise": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -1119,6 +1169,110 @@
             "out_hi",
             "out_lo",
             "t_dead"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "comp_type": {
+              "default": "type2",
+              "type": "string"
+            },
+            "f_p1": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "f_p2": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "f_ugf": {
+              "$ref": "#/definitions/NumExpr"
+            },
+            "f_z1": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "f_z2": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hi": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                }
+              ],
+              "default": 0.9
+            },
+            "ic": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "compensator"
+              ],
+              "type": "string"
+            },
+            "lo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/NumExpr"
+                }
+              ],
+              "default": 0.05
+            },
+            "out": {
+              "type": "string"
+            },
+            "r1_ref": {
+              "default": 10000.0,
+              "format": "double",
+              "type": "number"
+            },
+            "vfb": {
+              "type": "string"
+            },
+            "vref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "f_ugf",
+            "id",
+            "kind",
+            "out",
+            "vfb",
+            "vref"
           ],
           "type": "object"
         }

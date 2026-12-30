@@ -1,0 +1,166 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "m9-buck-type3-compensator",
+    "tags": [
+      "M9",
+      "closed-loop",
+      "type3-compensator",
+      "fidelity"
+    ]
+  },
+  "parameters": {
+    "Vin": 12,
+    "Vref": 5,
+    "fsw": 200000,
+    "L": 0.000047,
+    "C": 0.0001,
+    "Rload": 2.5
+  },
+  "nodes": [
+    "gnd",
+    "vin",
+    "vref",
+    "sw",
+    "vout"
+  ],
+  "ground": "gnd",
+  "signals": [
+    "dctrl",
+    "ramp",
+    "gate"
+  ],
+  "elements": [
+    {
+      "id": "V1",
+      "kind": "vsource",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
+    },
+    {
+      "id": "VREF",
+      "kind": "vsource",
+      "p": "vref",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vref"
+      }
+    },
+    {
+      "id": "S1",
+      "kind": "pwl_switch",
+      "p": "vin",
+      "n": "sw",
+      "on": {
+        "r": 0.035
+      },
+      "off": {
+        "r": 10000000
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate",
+        "vth": 0.5
+      },
+      "t_rise": 1.5e-8,
+      "t_fall": 2.0e-8,
+      "c_oss": 1.5e-10
+    },
+    {
+      "id": "D1",
+      "kind": "diode",
+      "anode": "gnd",
+      "cathode": "sw",
+      "vf": 0.32,
+      "ron": 0.02,
+      "roff": 100000000
+    },
+    {
+      "id": "L1",
+      "kind": "inductor",
+      "p": "sw",
+      "n": "vout",
+      "l": "$L",
+      "ic": 2.0,
+      "dcr": 0.03,
+      "i_sat": 6.0,
+      "l_sat": 1.2e-5
+    },
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "ic": 5.0,
+      "esr": 0.015
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    },
+    {
+      "id": "COMP1",
+      "kind": "compensator",
+      "comp_type": "type3",
+      "vref": "vref",
+      "vfb": "vout",
+      "out": "dctrl",
+      "f_ugf": 1200,
+      "f_z1": 1800,
+      "f_p1": 70000,
+      "f_z2": 2500,
+      "f_p2": 90000,
+      "lo": 0.05,
+      "hi": 0.9,
+      "ic": 0.43,
+      "r1_ref": 10000
+    },
+    {
+      "id": "RAMP",
+      "kind": "sawtooth",
+      "out": "ramp",
+      "freq": "$fsw",
+      "amp": 1,
+      "offset": 0,
+      "phaseDeg": 0
+    },
+    {
+      "id": "CMP1",
+      "kind": "comparator",
+      "inp": "dctrl",
+      "inn": "ramp",
+      "out": "gate",
+      "hyst": 0,
+      "voh": 1,
+      "vol": 0
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran1",
+      "kind": "transient",
+      "tStart": 0,
+      "tEnd": 0.0005,
+      "hInit": 1e-8,
+      "hMin": 1e-11,
+      "hMax": 5e-7,
+      "metricsWindowCycles": 5,
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "v(sw)",
+        "dctrl",
+        "gate"
+      ]
+    }
+  ]
+}

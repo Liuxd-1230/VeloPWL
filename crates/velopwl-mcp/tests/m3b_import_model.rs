@@ -9,9 +9,11 @@ fn m3b_import_model_mcp_tool() {
     assert_eq!(o["ok"], true);
     assert_eq!(o["elements"].as_array().unwrap().len(), 1);
     let defs = velopwl_mcp::mcp::tool_definitions();
-    assert_eq!(defs.len(), 18);
+    assert_eq!(defs.len(), 22);
     assert!(defs.iter().any(|d| d["name"] == "analyze_stability"));
     assert!(defs.iter().any(|d| d["name"] == "run_monte_carlo"));
+    assert!(defs.iter().any(|d| d["name"] == "design_compensator"));
+    assert!(defs.iter().any(|d| d["name"] == "optimize_design"));
     assert!(defs.iter().any(|d| d["name"] == "add_element"));
     assert!(defs.iter().any(|d| d["name"] == "add_port"));
 }

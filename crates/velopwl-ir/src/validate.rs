@@ -90,6 +90,9 @@ fn signal_terms(e: &Element) -> Vec<&str> {
             out_lo,
             ..
         } => vec![input.as_str(), out_hi.as_str(), out_lo.as_str()],
+        Element::Compensator { out, vref, vfb, .. } => {
+            vec![out.as_str(), vref.as_str(), vfb.as_str()]
+        }
         Element::PwlSwitch {
             control: crate::model::SwitchControl::Signal { signal, .. },
             ..
@@ -145,19 +148,34 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
             }
             v
         }
-        Element::Inductor { l, dcr, .. } => {
+        Element::Inductor { l, dcr, i_sat, l_sat, .. } => {
             let mut v = vec![l];
             if let Some(d) = dcr {
                 v.push(d);
             }
+            if let Some(x) = i_sat {
+                v.push(x);
+            }
+            if let Some(x) = l_sat {
+                v.push(x);
+            }
             v
         }
         Element::Diode { vf, ron, roff, .. } => vec![vf, ron, roff],
-        Element::PwlSwitch { on, off, control, .. } => {
+        Element::PwlSwitch { on, off, control, t_rise, t_fall, c_oss, .. } => {
             let mut v = vec![&on.r, &off.r];
             if let crate::model::SwitchControl::Clock { freq, duty, .. } = control {
                 v.push(freq);
                 v.push(duty);
+            }
+            if let Some(x) = t_rise {
+                v.push(x);
+            }
+            if let Some(x) = t_fall {
+                v.push(x);
+            }
+            if let Some(x) = c_oss {
+                v.push(x);
             }
             v
         }
@@ -177,6 +195,31 @@ fn numeric_exprs(e: &Element) -> Vec<&NumExpr> {
         Element::Limiter { lo, hi, .. } => vec![lo, hi],
         Element::Integrator { k, .. } => vec![k],
         Element::Deadtime { t_dead, .. } => vec![t_dead],
+        Element::Compensator {
+            f_ugf,
+            f_z1,
+            f_p1,
+            f_z2,
+            f_p2,
+            lo,
+            hi,
+            ..
+        } => {
+            let mut v = vec![f_ugf, lo, hi];
+            if let Some(x) = f_z1 {
+                v.push(x);
+            }
+            if let Some(x) = f_p1 {
+                v.push(x);
+            }
+            if let Some(x) = f_z2 {
+                v.push(x);
+            }
+            if let Some(x) = f_p2 {
+                v.push(x);
+            }
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -480,6 +523,40 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
                 if let Ok(v) = t_dead.eval(&ir.parameters) {
                     if v < 0.0 {
                         out.push(Diagnostic::error("IR-E009", format!("{id}: t_dead must be >= 0")));
+                    }
+                }
+            }
+            Element::Compensator {
+                id,
+                comp_type,
+                f_ugf,
+                f_z1,
+                f_p1,
+                f_z2,
+                f_p2,
+                ..
+            } => {
+                if !matches!(comp_type.as_str(), "type1" | "type2" | "type3") {
+                    out.push(Diagnostic::error(
+                        "IR-E009",
+                        format!("{id}: comp_type must be type1, type2, or type3"),
+                    ));
+                }
+                if let Ok(v) = f_ugf.eval(&ir.parameters) {
+                    if v <= 0.0 {
+                        out.push(Diagnostic::error("IR-E009", format!("{id}: f_ugf must be > 0")));
+                    }
+                }
+                for (name, opt) in [("f_z1", f_z1), ("f_p1", f_p1), ("f_z2", f_z2), ("f_p2", f_p2)] {
+                    if let Some(ex) = opt {
+                        if let Ok(v) = ex.eval(&ir.parameters) {
+                            if v <= 0.0 {
+                                out.push(Diagnostic::error(
+                                    "IR-E009",
+                                    format!("{id}: {name} must be > 0"),
+                                ));
+                            }
+                        }
                     }
                 }
             }

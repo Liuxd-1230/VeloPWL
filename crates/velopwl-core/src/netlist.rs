@@ -368,6 +368,21 @@ pub enum ControlBlock {
         voh: f64,
         vol: f64,
     },
+    Compensator {
+        id: String,
+        out: usize,
+        vref: SignalRef,
+        vfb: SignalRef,
+        order: u8, // 1 = Type I, 2 = Type II, 3 = Type III
+        omega_i: f64,
+        omega_z1: f64,
+        omega_p1: f64,
+        omega_z2: f64,
+        omega_p2: f64,
+        lo: f64,
+        hi: f64,
+        ic: f64,
+    },
 }
 
 impl ControlBlock {
@@ -381,7 +396,8 @@ impl ControlBlock {
             | ControlBlock::Comparator { id, .. }
             | ControlBlock::Logic { id, .. }
             | ControlBlock::SrLatch { id, .. }
-            | ControlBlock::Deadtime { id, .. } => id,
+            | ControlBlock::Deadtime { id, .. }
+            | ControlBlock::Compensator { id, .. } => id,
         }
     }
 }
@@ -408,6 +424,8 @@ pub enum Device {
         l: f64,
         ic: f64,
         branch: usize,
+        i_sat: Option<f64>,
+        l_sat: Option<f64>,
     },
     Vsource {
         id: String,
@@ -437,6 +455,9 @@ pub enum Device {
         r_on: f64,
         r_off: f64,
         control: SwitchControlSpec,
+        t_rise: f64,
+        t_fall: f64,
+        c_oss: f64,
     },
     Vcvs {
         id: String,
@@ -510,7 +531,7 @@ pub struct Netlist {
     pub probes: Vec<CompiledProbe>,
 }
 
-fn eval(e: &velopwl_ir::NumExpr, params: &std::collections::BTreeMap<String, f64>) -> Result<f64, String> {
+pub(crate) fn eval(e: &velopwl_ir::NumExpr, params: &std::collections::BTreeMap<String, f64>) -> Result<f64, String> {
     e.eval(params)
 }
 
@@ -695,6 +716,8 @@ impl Netlist {
                                 l: esl_v,
                                 ic: 0.0,
                                 branch: b,
+                                i_sat: None,
+                                l_sat: None,
                             });
                             cur = mid_esl;
                         }
@@ -716,9 +739,26 @@ impl Netlist {
                         ic: *ic,
                     });
                 }
-                Element::Inductor { id, p, n, l, ic, .. } => {
+                Element::Inductor {
+                    id,
+                    p,
+                    n,
+                    l,
+                    ic,
+                    i_sat,
+                    l_sat,
+                    ..
+                } => {
                     let na = ni(p)?;
                     let nb = ni(n)?;
+                    let isat_v = match i_sat {
+                        Some(ex) => Some(eval(ex, &ir.parameters)?),
+                        None => None,
+                    };
+                    let lsat_v = match l_sat {
+                        Some(ex) => Some(eval(ex, &ir.parameters)?),
+                        None => None,
+                    };
                     if let Some(&(Some(mid_dcr), dcr_v)) = ind_parasitics.get(id) {
                         let b = next_branch;
                         next_branch += 1;
@@ -729,6 +769,8 @@ impl Netlist {
                             l: eval(l, &ir.parameters)?,
                             ic: *ic,
                             branch: b,
+                            i_sat: isat_v,
+                            l_sat: lsat_v,
                         });
                         devices.push(Device::Resistor {
                             id: format!("{id}__dcr"),
@@ -746,6 +788,8 @@ impl Netlist {
                             l: eval(l, &ir.parameters)?,
                             ic: *ic,
                             branch: b,
+                            i_sat: isat_v,
+                            l_sat: lsat_v,
                         });
                     }
                 }
@@ -794,6 +838,9 @@ impl Netlist {
                     on,
                     off,
                     control,
+                    t_rise,
+                    t_fall,
+                    c_oss,
                 } => {
                     let ctrl = match control {
                         SwitchControl::Clock {
@@ -812,6 +859,18 @@ impl Netlist {
                             vth: *vth,
                         },
                     };
+                    let tr_v = match t_rise {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    let tf_v = match t_fall {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
+                    let coss_v = match c_oss {
+                        Some(ex) => eval(ex, &ir.parameters)?,
+                        None => 0.0,
+                    };
                     devices.push(Device::PwlSwitch {
                         id: id.clone(),
                         a: ni(p)?,
@@ -819,6 +878,9 @@ impl Netlist {
                         r_on: eval(&on.r, &ir.parameters)?,
                         r_off: eval(&off.r, &ir.parameters)?,
                         control: ctrl,
+                        t_rise: tr_v,
+                        t_fall: tf_v,
+                        c_oss: coss_v,
                     });
                 }
                 Element::Vcvs {
@@ -893,6 +955,8 @@ impl Netlist {
                                 l: lk_v,
                                 ic: 0.0,
                                 branch: b_lk,
+                                i_sat: None,
+                                l_sat: None,
                             });
                             core_p1 = mid_lk;
                         }
@@ -907,6 +971,8 @@ impl Netlist {
                         l: eval(lm, &ir.parameters)?,
                         ic: *ic,
                         branch: b_lm,
+                        i_sat: None,
+                        l_sat: None,
                     });
                     // Ideal turns-ratio transformer coupling 1 : n_ratio
                     let b_tx = next_branch;
@@ -1231,6 +1297,61 @@ impl Netlist {
                         vol: *vol,
                     });
                 }
+                Element::Compensator {
+                    id,
+                    out,
+                    vref,
+                    vfb,
+                    comp_type,
+                    f_ugf,
+                    f_z1,
+                    f_p1,
+                    f_z2,
+                    f_p2,
+                    lo,
+                    hi,
+                    ic,
+                    ..
+                } => {
+                    let tau2 = 2.0 * std::f64::consts::PI;
+                    let order = match comp_type.as_str() {
+                        "type1" => 1,
+                        "type3" => 3,
+                        _ => 2,
+                    };
+                    let wi = tau2 * eval(f_ugf, &ir.parameters)?;
+                    let wz1 = match f_z1 {
+                        Some(ex) => tau2 * eval(ex, &ir.parameters)?,
+                        None => tau2 * 1_000.0,
+                    };
+                    let wp1 = match f_p1 {
+                        Some(ex) => tau2 * eval(ex, &ir.parameters)?,
+                        None => tau2 * 20_000.0,
+                    };
+                    let wz2 = match f_z2 {
+                        Some(ex) => tau2 * eval(ex, &ir.parameters)?,
+                        None => tau2 * 1_500.0,
+                    };
+                    let wp2 = match f_p2 {
+                        Some(ex) => tau2 * eval(ex, &ir.parameters)?,
+                        None => tau2 * 40_000.0,
+                    };
+                    controls.push(ControlBlock::Compensator {
+                        id: id.clone(),
+                        out: sout(out)?,
+                        vref: sref(vref)?,
+                        vfb: sref(vfb)?,
+                        order,
+                        omega_i: wi,
+                        omega_z1: wz1,
+                        omega_p1: wp1,
+                        omega_z2: wz2,
+                        omega_p2: wp2,
+                        lo: eval(lo, &ir.parameters)?,
+                        hi: eval(hi, &ir.parameters)?,
+                        ic: *ic,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1354,7 +1475,7 @@ impl Netlist {
     }
 
     pub fn eval_signals(&self, x: &[f64], t: f64, integrator_y: &[f64], comp_high: &[bool]) -> Vec<f64> {
-        self.eval_signals_full(x, t, integrator_y, comp_high, &[], &[])
+        self.eval_signals_full(x, t, integrator_y, comp_high, &[], &[], &[])
     }
 
     pub fn eval_signals_full(
@@ -1365,6 +1486,7 @@ impl Netlist {
         comp_high: &[bool],
         dt_in_high: &[bool],
         dt_edge_time: &[f64],
+        comp_x: &[[f64; 3]],
     ) -> Vec<f64> {
         let mut y = vec![f64::NAN; self.signals.len()];
         for (bi, b) in self.controls.iter().enumerate() {
@@ -1418,6 +1540,34 @@ impl Netlist {
                     let ready = t >= edge_t + *t_dead - 1e-13;
                     y[*out_hi] = if in_hi && ready { *voh } else { *vol };
                     y[*out_lo] = if !in_hi && ready { *voh } else { *vol };
+                }
+                ControlBlock::Compensator {
+                    out,
+                    order,
+                    omega_z1,
+                    omega_p1,
+                    omega_z2,
+                    omega_p2,
+                    lo,
+                    hi,
+                    ic,
+                    ..
+                } => {
+                    let cx = comp_x.get(bi).copied().unwrap_or([*ic, *ic, *ic]);
+                    let y0 = cx[0];
+                    let y_raw = if *order <= 1 {
+                        y0
+                    } else {
+                        let k1 = *omega_p1 / (*omega_z1).max(1e-12);
+                        let y1 = k1 * y0 + (1.0 - k1) * cx[1];
+                        if *order == 2 {
+                            y1
+                        } else {
+                            let k2 = *omega_p2 / (*omega_z2).max(1e-12);
+                            k2 * y1 + (1.0 - k2) * cx[2]
+                        }
+                    };
+                    y[*out] = y_raw.clamp(*lo, *hi);
                 }
                 _ => {}
             }

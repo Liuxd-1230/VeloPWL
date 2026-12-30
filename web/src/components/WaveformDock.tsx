@@ -13,6 +13,7 @@ import {
   Rows2,
   Ruler,
   ShieldCheck,
+  SlidersHorizontal,
   Waves,
   X,
 } from "lucide-react";
@@ -20,15 +21,23 @@ import type uPlot from "uplot";
 import type {
   AcMode,
   AcResponse,
+  CircuitIR,
   PopResponse,
   StabilityReport,
   TraceSpec,
   TransientConfig,
   TransientResponse,
 } from "../types";
+import {
+  extractCompStateFromElement,
+  predictLoopClient,
+  recoverPlantPoints,
+  type CompDesignState,
+} from "../lib/compensator";
 import { computeFftSpectrum } from "../lib/fft";
 import { formatFreq, formatSI, formatTime, parseSIInput } from "../lib/format";
 import { evalMathExpression, inferExprUnit } from "../lib/mathExpr";
+import { CompensatorDesigner, type CompPickTarget } from "./CompensatorDesigner";
 import { UplotChart, type ChartAxisSpec, type ChartSeriesSpec } from "./UplotChart";
 
 interface WaveformDockProps {
@@ -60,6 +69,11 @@ interface WaveformDockProps {
   vsourceIds: string[];
   bodeNodeOptions: string[];
   hasControlLoop: boolean;
+  circuit: CircuitIR | null;
+  overrides: Record<string, number>;
+  compDesignerOpen: boolean;
+  onCompDesignerOpenChange: (open: boolean) => void;
+  onApplyCompensator: (state: CompDesignState) => void;
   onToggleOpen: () => void;
   onResize: (h: number) => void;
   onTabChange: (t: "scope" | "bode" | "stability") => void;
@@ -177,6 +191,11 @@ export function WaveformDock({
   vsourceIds,
   bodeNodeOptions,
   hasControlLoop,
+  circuit,
+  overrides,
+  compDesignerOpen,
+  onCompDesignerOpenChange,
+  onApplyCompensator,
   onToggleOpen,
   onResize,
   onTabChange,
@@ -197,6 +216,49 @@ export function WaveformDock({
   const [scopeIdx, setScopeIdx] = useState<number | null>(null);
   const [lastScopeIdx, setLastScopeIdx] = useState<number | null>(null);
   const [bodeIdx, setBodeIdx] = useState<number | null>(null);
+  const [lastBodeIdx, setLastBodeIdx] = useState<number | null>(null);
+  const [compPickTarget, setCompPickTarget] = useState<CompPickTarget>("fZ1");
+  const existingCompEl = useMemo(
+    () => circuit?.elements.find((e) => e.kind === "compensator") ?? null,
+    [circuit]
+  );
+  const effectiveParamsMap = useMemo(
+    () => ({ ...(circuit?.parameters ?? {}), ...overrides }),
+    [circuit, overrides]
+  );
+  const existingCompState = useMemo(
+    () => (existingCompEl ? extractCompStateFromElement(existingCompEl, effectiveParamsMap) : null),
+    [existingCompEl, effectiveParamsMap]
+  );
+  const [compDraft, setCompDraft] = useState<CompDesignState>(() =>
+    extractCompStateFromElement(existingCompEl, effectiveParamsMap)
+  );
+  const [syncedCompKey, setSyncedCompKey] = useState<string>("");
+  const currentCompKey = `${circuit?.meta?.name ?? ""}:${existingCompEl?.id ?? ""}:${JSON.stringify(existingCompState)}`;
+  if (currentCompKey !== syncedCompKey) {
+    setSyncedCompKey(currentCompKey);
+    if (existingCompState) setCompDraft(existingCompState);
+  }
+
+  const handleBodeCursor = (idx: number | null) => {
+    setBodeIdx(idx);
+    if (idx !== null) setLastBodeIdx(idx);
+  };
+
+  const handleBodeClickForComp = () => {
+    if (!compDesignerOpen || !compPickTarget || !ac?.points?.length || lastBodeIdx === null) return;
+    const pt = ac.points[Math.min(ac.points.length - 1, Math.max(0, lastBodeIdx))];
+    if (!pt) return;
+    const f = Number(pt.freqHz.toPrecision(4));
+    setCompDraft((prev) => {
+      if (compPickTarget === "fUgf") return { ...prev, fUgf: f };
+      if (compPickTarget === "fZ1") return { ...prev, fZ1: f, fP1: Math.max(prev.fP1, f * 1.1) };
+      if (compPickTarget === "fP1") return { ...prev, fP1: Math.max(f, prev.fZ1 * 1.05) };
+      if (compPickTarget === "fZ2") return { ...prev, fZ2: f, fP2: Math.max(prev.fP2, f * 1.1) };
+      if (compPickTarget === "fP2") return { ...prev, fP2: Math.max(f, prev.fZ2 * 1.05) };
+      return prev;
+    });
+  };
   const [showRuler, setShowRuler] = useState(false);
   const [showFft, setShowFft] = useState(false);
   const [fftTraceId, setFftTraceId] = useState<string>("");
@@ -401,30 +463,68 @@ export function WaveformDock({
     return list;
   }, [resolvedTraces, paneCount, activeWave]);
 
+  const plantPointsForComp = useMemo(
+    () => recoverPlantPoints(ac?.points ?? [], ac?.mode, existingCompState),
+    [ac?.points, ac?.mode, existingCompState]
+  );
+
+  const predictedLoop = useMemo(
+    () => predictLoopClient(compDraft, plantPointsForComp),
+    [compDraft, plantPointsForComp]
+  );
+
   const bodeMagData = useMemo<uPlot.AlignedData | null>(() => {
     if (!ac?.points?.length) return null;
-    return [
-      ac.points.map((p) => Math.log10(p.freqHz)),
-      ac.points.map((p) => p.magDb),
-    ];
-  }, [ac]);
+    const xs = ac.points.map((p) => Math.log10(p.freqHz));
+    const cur = ac.points.map((p) => p.magDb);
+    if (compDesignerOpen && predictedLoop.loopMagDb.length === ac.points.length) {
+      return [xs, cur, predictedLoop.loopMagDb];
+    }
+    return [xs, cur];
+  }, [ac, compDesignerOpen, predictedLoop]);
 
   const bodePhaseData = useMemo<uPlot.AlignedData | null>(() => {
     if (!ac?.points?.length) return null;
-    return [
-      ac.points.map((p) => Math.log10(p.freqHz)),
-      ac.points.map((p) => p.phaseDeg),
-    ];
-  }, [ac]);
+    const xs = ac.points.map((p) => Math.log10(p.freqHz));
+    const cur = ac.points.map((p) => p.phaseDeg);
+    if (compDesignerOpen && predictedLoop.loopPhaseDeg.length === ac.points.length) {
+      return [xs, cur, predictedLoop.loopPhaseDeg];
+    }
+    return [xs, cur];
+  }, [ac, compDesignerOpen, predictedLoop]);
 
   const bodeMagSeries = useMemo<ChartSeriesSpec[]>(
-    () => [{ label: "Mag (dB)", colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" }],
-    []
+    () =>
+      compDesignerOpen
+        ? [
+            { label: "当前 |G| (dB)", colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" },
+            {
+              label: "预测补偿 |T_new| (dB)",
+              colorVar: "--ch4",
+              fallbackColor: "#34d399",
+              scale: "dB",
+              dash: [5, 3],
+            },
+          ]
+        : [{ label: "Mag (dB)", colorVar: "--ch1", fallbackColor: "#facc15", scale: "dB" }],
+    [compDesignerOpen]
   );
 
   const bodePhaseSeries = useMemo<ChartSeriesSpec[]>(
-    () => [{ label: "Phase (°)", colorVar: "--ch2", fallbackColor: "#22d3ee", scale: "deg" }],
-    []
+    () =>
+      compDesignerOpen
+        ? [
+            { label: "当前 ∠G (°)", colorVar: "--ch2", fallbackColor: "#22d3ee", scale: "deg" },
+            {
+              label: "预测补偿 ∠T_new (°)",
+              colorVar: "--ch4",
+              fallbackColor: "#34d399",
+              scale: "deg",
+              dash: [5, 3],
+            },
+          ]
+        : [{ label: "Phase (°)", colorVar: "--ch2", fallbackColor: "#22d3ee", scale: "deg" }],
+    [compDesignerOpen]
   );
 
   const bodeMagAxes = useMemo<ChartAxisSpec[]>(
@@ -487,6 +587,28 @@ export function WaveformDock({
     ],
     []
   );
+
+  const bodeEmptyText = useMemo(() => {
+    if (!ac) return "点击「运行 (R)」或「扫频」获取开关电路直接 AC 波特图";
+    if (ac.points.length > 0) return "等待 AC 扫频数据";
+    const codes = (ac.diagnostics ?? []).map((d) => d.code);
+    if (codes.includes("AC-NO-POP")) {
+      return "无法扫出波特图：当前电路 POP 周期稳态未收敛（可能处于失稳、次谐波震荡或无开关周期状态），请先调整参数使电路稳定。";
+    }
+    if (codes.includes("AC-GAMMA-FAIL")) {
+      return "无法扫出 Gvd：当前闭环电路开关由控制信号驱动（无开环固定占空比），请切换上方模式为「T(s) 环路增益」或「Gvr」。";
+    }
+    if (codes.includes("AC-GAMMA-V-FAIL")) {
+      return "无法扫出波特图：未找到所选 ~AC 激励电压源，请在工具栏「~AC源」选择有效电源（如 VREF 或 V1）。";
+    }
+    if (codes.includes("AC-LOOP-POLE")) {
+      return "无法扫出 T(s)：低频处 1 − H·Gvr 接近奇异，请适当提高 fStart（如 50 Hz）后重试。";
+    }
+    const firstMsg = ac.diagnostics?.[0]?.message;
+    return firstMsg
+      ? `无法扫出波特图：${firstMsg}`
+      : "当前模式下无有效 AC 扫频点，请检查传递函数模式与激励源设置。";
+  }, [ac]);
 
   const bodeCursorPoint =
     ac?.points && bodeIdx !== null && bodeIdx < ac.points.length ? ac.points[bodeIdx] : null;
@@ -709,9 +831,9 @@ export function WaveformDock({
                 onRunAc(next);
               }}
             >
-              <option value="auto">AUTO</option>
-              <option value="gvd">Gvd (占空比→输出)</option>
-              {hasControlLoop && <option value="gvr">Gvr (参考→输出)</option>}
+              <option value="auto">AUTO (开环Gvd/闭环Gvr)</option>
+              <option value="gvd">Gvd (开环占空比→输出)</option>
+              {hasControlLoop && <option value="gvr">Gvr (闭环参考→输出)</option>}
               {hasControlLoop && <option value="loop_gain">T(s) 环路增益</option>}
             </select>
 
@@ -803,6 +925,14 @@ export function WaveformDock({
             </label>
             <button type="button" className="btn btn-xs primary" onClick={() => onRunAc()}>
               扫频
+            </button>
+            <button
+              type="button"
+              className={`btn btn-xs ${compDesignerOpen ? "primary" : ""}`}
+              onClick={() => onCompDesignerOpenChange(!compDesignerOpen)}
+              title="打开 1~3 型补偿器零极点交互设计与运放 RC 电路预览二级菜单"
+            >
+              <SlidersHorizontal size={12} /> 补偿设计
             </button>
             <button
               type="button"
@@ -1235,10 +1365,18 @@ export function WaveformDock({
                     </strong>
                   </div>
                   <div className="metric-card">
-                    <span className="m-label">损耗 (SW / D / ESR+DCR)</span>
+                    <span className="m-label">
+                      {activeMetrics?.loss_breakdown?.switch_sw_w &&
+                      activeMetrics.loss_breakdown.switch_sw_w > 0
+                        ? "损耗 (导通 / 开关 / D / 寄生)"
+                        : "损耗 (SW / D / ESR+DCR)"}
+                    </span>
                     <strong className="m-val numeric muted">
                       {activeMetrics?.loss_breakdown
-                        ? `${formatSI(activeMetrics.loss_breakdown.switch_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.diode_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.resistor_other_w, "W", 2)}`
+                        ? activeMetrics.loss_breakdown.switch_sw_w &&
+                          activeMetrics.loss_breakdown.switch_sw_w > 0
+                          ? `${formatSI(activeMetrics.loss_breakdown.switch_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.switch_sw_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.diode_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.resistor_other_w, "W", 2)}`
+                          : `${formatSI(activeMetrics.loss_breakdown.switch_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.diode_cond_w, "W", 2)} / ${formatSI(activeMetrics.loss_breakdown.resistor_other_w, "W", 2)}`
                         : "—"}
                     </strong>
                   </div>
@@ -1247,12 +1385,17 @@ export function WaveformDock({
             </>
           ) : tab === "bode" ? (
             <>
-              <div className={`bode-split ${bodeLayout === "stack" ? "is-stack" : ""}`}>
+              <div
+                className={`bode-split ${bodeLayout === "stack" ? "is-stack" : ""} ${compDesignerOpen && compPickTarget ? "is-picking" : ""}`}
+                onClick={handleBodeClickForComp}
+              >
                 <div className="dock-pane">
                   <div className="pane-bar" title="点击聚焦后支持 ←/→ 平移、+/- 缩放、0 复位">
                     <span className="pane-id">幅频 |G(jω)| (dB)</span>
                     <span className="pane-traces numeric">
                       {ac?.sourceLabel ? `${ac.sourceLabel} → v(${ac.outputNode ?? "vout"})` : ""}
+                      {compDesignerOpen ? " · 实线=当前 / 虚线=补偿预测" : ""}
+                      {compDesignerOpen && compPickTarget ? ` · 点击放置 ${compPickTarget}` : ""}
                     </span>
                   </div>
                   <UplotChart
@@ -1261,8 +1404,8 @@ export function WaveformDock({
                     axes={bodeMagAxes}
                     themeKey={themeKey}
                     syncKey="velopwl-bode"
-                    onCursorIndex={setBodeIdx}
-                    emptyText="点击“运行 (R)”或“扫频”获取开关电路直接 AC 波特图"
+                    onCursorIndex={handleBodeCursor}
+                    emptyText={bodeEmptyText}
                   />
                 </div>
                 <div className="dock-pane">
@@ -1273,6 +1416,7 @@ export function WaveformDock({
                       {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
                         ? ` · PM=${ac.phaseMarginDeg.toFixed(1)}°`
                         : ""}
+                      {compDesignerOpen ? " · 实线=当前 / 虚线=补偿预测" : ""}
                     </span>
                   </div>
                   <UplotChart
@@ -1281,13 +1425,26 @@ export function WaveformDock({
                     axes={bodePhaseAxes}
                     themeKey={themeKey}
                     syncKey="velopwl-bode"
-                    onCursorIndex={setBodeIdx}
-                    emptyText="等待 AC 扫频数据"
+                    onCursorIndex={handleBodeCursor}
+                    emptyText={bodeEmptyText}
                   />
                 </div>
               </div>
 
-              {showMetricsSidebar && (
+              {compDesignerOpen ? (
+                <CompensatorDesigner
+                  state={compDraft}
+                  pickTarget={compPickTarget}
+                  plantPoints={plantPointsForComp}
+                  predicted={predictedLoop}
+                  hasExistingComp={Boolean(existingCompEl)}
+                  onChange={setCompDraft}
+                  onPickTargetChange={setCompPickTarget}
+                  onApplyToSchematic={onApplyCompensator}
+                  onClose={() => onCompDesignerOpenChange(false)}
+                />
+              ) : (
+                showMetricsSidebar && (
                 <aside className="metrics-strip">
                   <div className="metric-card">
                     <span className="m-label">传递函数</span>
@@ -1332,7 +1489,7 @@ export function WaveformDock({
                     </strong>
                   </div>
                 </aside>
-              )}
+              ))}
             </>
           ) : (
             <div className="stability-dock-view">

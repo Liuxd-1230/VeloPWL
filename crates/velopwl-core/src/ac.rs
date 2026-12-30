@@ -468,22 +468,44 @@ fn infer_feedback_factor(net: &Netlist, source_id: &str) -> f64 {
 
 fn finalize_points(pts: Vec<AcPoint>, diagnostics: Vec<Diagnostic>, expected_len: usize) -> AcResult {
     let mut pts = pts;
-    let mut prev = 0.0_f64;
-    for i in 0..pts.len() {
-        let mut a = pts[i].im.atan2(pts[i].re).to_degrees();
-        if i == 0 {
+    if !pts.is_empty() {
+        // Choose a high-SNR phase anchor near |G| <= 12 dB (avoids low-freq 1/(1-L) wrap glitches
+        // when |T| > 50 dB at 10 Hz) and unwrap smoothly both forward and backward from the anchor.
+        let anchor = pts
+            .iter()
+            .position(|p| p.mag_db <= 12.0)
+            .unwrap_or(0);
+        let mut a0 = pts[anchor].im.atan2(pts[anchor].re).to_degrees();
+        if a0 > 90.0 {
+            a0 -= 360.0;
+        }
+        pts[anchor].phase_deg = a0;
+        // Unwrap forward: anchor -> end
+        let mut prev = a0;
+        for i in (anchor + 1)..pts.len() {
+            let mut a = pts[i].im.atan2(pts[i].re).to_degrees();
+            while a - prev > 180.0 {
+                a -= 360.0;
+            }
+            while a - prev < -180.0 {
+                a += 360.0;
+            }
             prev = a;
             pts[i].phase_deg = a;
-            continue;
         }
-        while a - prev > 180.0 {
-            a -= 360.0;
+        // Unwrap backward: anchor -> 0
+        prev = a0;
+        for i in (0..anchor).rev() {
+            let mut a = pts[i].im.atan2(pts[i].re).to_degrees();
+            while a - prev > 180.0 {
+                a -= 360.0;
+            }
+            while a - prev < -180.0 {
+                a += 360.0;
+            }
+            prev = a;
+            pts[i].phase_deg = a;
         }
-        while a - prev < -180.0 {
-            a += 360.0;
-        }
-        prev = a;
-        pts[i].phase_deg = a;
     }
     let dc_gain_db = pts.first().map(|p| p.mag_db).unwrap_or(0.0);
     let max_mag_db = pts.iter().map(|p| p.mag_db).fold(f64::NEG_INFINITY, f64::max);

@@ -39,6 +39,7 @@ export const DEVICE_REGISTRY: DeviceSchemaEntry[] = [
   { kind: "integrator", label: "积分器 ∫", prefix: "INT", group: "control", description: "连续积分器 (k/s)" },
   { kind: "limiter", label: "限幅器", prefix: "LIM", group: "control", description: "上下限饱和限幅" },
   { kind: "comparator", label: "比较器", prefix: "CMP", group: "control", description: "双输入带迟滞比较器 (inp+ / inn-)" },
+  { kind: "compensator", label: "补偿器 COMP", prefix: "COMP", group: "control", description: "一体化 I/II/III 型误差补偿器 (vref+ / vfb- → out)" },
   { kind: "and", label: "AND 与门", prefix: "UAND", group: "logic", description: "多输入逻辑与门" },
   { kind: "or", label: "OR 或门", prefix: "UOR", group: "logic", description: "多输入逻辑或门" },
   { kind: "not", label: "NOT 非门", prefix: "UNOT", group: "logic", description: "逻辑反相器" },
@@ -124,6 +125,12 @@ export function getDevicePorts(el: CircuitElement, ground = "gnd"): PortDef[] {
       return [
         { id: "inp", label: "+", side: "left", role: "signal", polarity: "+" },
         { id: "inn", label: "−", side: "left", role: "signal", polarity: "-" },
+        { id: "out", label: "", side: "right", role: "signal", polarity: "out" },
+      ];
+    case "compensator":
+      return [
+        { id: "vref", label: "+", side: "left", role: "signal", polarity: "+" },
+        { id: "vfb", label: "−", side: "left", role: "signal", polarity: "-" },
         { id: "out", label: "", side: "right", role: "signal", polarity: "out" },
       ];
     case "summer": {
@@ -228,7 +235,7 @@ export function pruneUnusedNets(circuit: CircuitIR): CircuitIR {
     for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2"]) {
       if (typeof e[k] === "string" && e[k]) usedNodes.add(e[k]);
     }
-    for (const k of ["out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "set", "reset"]) {
+    for (const k of ["out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset"]) {
       if (typeof e[k] === "string" && e[k]) usedSignals.add(e[k]);
     }
     if (Array.isArray(e.ins)) {
@@ -469,6 +476,32 @@ export function createElementInCircuit(
       el = { id, kind: "comparator", out, inp, inn, voh: 1.0, vol: 0.0, hyst: 0.0 };
       break;
     }
+    case "compensator": {
+      const out = nextUniqueNet(circuit, `${id.toLowerCase()}_out`);
+      signals.add(out);
+      const vref = nodes.has("vref") ? "vref" : nextUniqueNet(circuit, `${id.toLowerCase()}_ref`);
+      const vfb = nodes.has("vout") ? "vout" : nextUniqueNet({ ...circuit, signals: [...signals, out, vref] }, `${id.toLowerCase()}_fb`);
+      if (!nodes.has(vref)) signals.add(vref);
+      if (!nodes.has(vfb)) signals.add(vfb);
+      el = {
+        id,
+        kind: "compensator",
+        comp_type: "type3",
+        vref,
+        vfb,
+        out,
+        f_ugf: 1200,
+        f_z1: 1800,
+        f_p1: 70000,
+        f_z2: 2500,
+        f_p2: 90000,
+        lo: 0.05,
+        hi: 0.9,
+        ic: 0.42,
+        r1_ref: 10000,
+      };
+      break;
+    }
     case "and":
     case "or":
     case "nand":
@@ -552,7 +585,7 @@ export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: st
   if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
   const elements = circuit.elements.map((el) => {
     const next = { ...el };
-    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "set", "reset"]) {
+    for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset"]) {
       if (next[k] === oldNet) next[k] = newNet;
     }
     if (Array.isArray(next.ins)) {
@@ -723,7 +756,7 @@ export function disconnectEdgeInCircuit(
     });
   }
 
-  for (const field of ["p", "n", "anode", "cathode", "in", "inp", "inn", "cp", "cn", "p1", "n1", "p2", "n2", "set", "reset"]) {
+  for (const field of ["p", "n", "anode", "cathode", "in", "inp", "inn", "vref", "vfb", "cp", "cn", "p1", "n1", "p2", "n2", "set", "reset"]) {
     if (dst[field] === netName) {
       return updateElementPin(circuit, targetId, field, fresh);
     }
@@ -757,6 +790,10 @@ export function getEditablePinFields(el: CircuitElement): Array<{ field: string;
     out.push({ field: "reset", label: "复位 (R)", value: String(el.reset ?? "") });
     out.push({ field: "out", label: "输出 (Q)", value: String(el.out ?? "") });
     if (el.out_bar) out.push({ field: "out_bar", label: "反相输出 (Q̄)", value: String(el.out_bar ?? "") });
+  } else if (el.kind === "compensator") {
+    out.push({ field: "vref", label: "参考正端 (vref+)", value: String(el.vref ?? "") });
+    out.push({ field: "vfb", label: "反馈负端 (vfb−)", value: String(el.vfb ?? "") });
+    out.push({ field: "out", label: "补偿输出 (out)", value: String(el.out ?? "") });
   } else if (el.kind === "deadtime") {
     out.push({ field: "in", label: "输入 PWM (in)", value: String(el.in ?? "") });
     out.push({ field: "out_hi", label: "上管驱动 (out_hi)", value: String(el.out_hi ?? "") });

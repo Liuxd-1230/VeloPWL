@@ -46,6 +46,7 @@ export interface CircuitEdgeData extends Record<string, unknown> {
 
 const CONTROL_KINDS = new Set([
   "comparator",
+  "compensator",
   "sawtooth",
   "gain",
   "limiter",
@@ -131,6 +132,14 @@ export function getElementPins(el: CircuitElement, ground: string): {
     case "comparator":
       if (el.inp) signalInputs.push(el.inp);
       if (el.inn) signalInputs.push(el.inn);
+      if (el.out) {
+        signalOutput = el.out;
+        signalOutputs.push(el.out);
+      }
+      break;
+    case "compensator":
+      if (el.vref) signalInputs.push(el.vref);
+      if (el.vfb) signalInputs.push(el.vfb);
       if (el.out) {
         signalOutput = el.out;
         signalOutputs.push(el.out);
@@ -288,6 +297,19 @@ export function describeElement(
       return { primary: `${formatSI(r(el.freq), "Hz")}`, secondary: `→ ${el.out}` };
     case "comparator":
       return { primary: `${el.inp} > ${el.inn}`, secondary: `→ ${el.out}` };
+    case "compensator": {
+      const ct = String(el.comp_type ?? "type3").toUpperCase().replace("TYPE", "Type ");
+      const fugf = r(el.f_ugf);
+      const fz1 = r(el.f_z1);
+      const fp1 = r(el.f_p1);
+      return {
+        primary: `${ct} · ${formatSI(fugf, "Hz", 2)}`,
+        secondary:
+          fz1 && fp1
+            ? `z:${formatSI(fz1, "Hz", 2)} p:${formatSI(fp1, "Hz", 2)}`
+            : `${el.vref}/${el.vfb} → ${el.out}`,
+      };
+    }
     case "and":
     case "or":
     case "nand":
@@ -899,6 +921,7 @@ export function buildCircuitGraph(
       let targetHandle: string | undefined;
       if (el.kind === "pwl_switch") targetHandle = "pin:control.signal";
       else if (el.kind === "comparator") targetHandle = sig === el.inn ? "pin:inn" : "pin:inp";
+      else if (el.kind === "compensator") targetHandle = sig === el.vfb ? "pin:vfb" : "pin:vref";
       else if (el.kind === "sr_latch") targetHandle = sig === el.reset ? "pin:reset" : "pin:set";
       else if (Array.isArray(el.ins)) targetHandle = `pin:ins:${sIdx}`;
       else if ("in" in el) targetHandle = "pin:in";
