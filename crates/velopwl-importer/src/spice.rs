@@ -1,7 +1,7 @@
 //! Unencrypted plain-text SPICE / SIMPLIS subset importer (M3-b).
 
 use crate::si::parse_spice_number;
-use crate::spice_expr::{eval_spice_value, split_param_assignments, unwrap_braces};
+use crate::spice_expr::{eval_spice_value, split_param_assignments, tokenize_spice, unwrap_braces};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use velopwl_ir::{
@@ -285,13 +285,9 @@ fn parse_waveform(
 ) -> Option<Waveform> {
     let mut tail = rest_after_nodes.trim();
     if tail.len() >= 2 && tail[..2].eq_ignore_ascii_case("dc") {
-        let after = tail[2..].trim();
-        if after.is_empty()
-            || after.starts_with(|c: char| !c.is_ascii_alphabetic())
-            || after.starts_with('{')
-            || after.starts_with('$')
-        {
-            tail = after;
+        let rest = &tail[2..];
+        if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
+            tail = rest.trim();
         }
     }
     if tail.is_empty() {
@@ -299,7 +295,8 @@ fn parse_waveform(
         return None;
     }
     if let Some((kind, args)) = parse_paren_tail(tail) {
-        let toks: Vec<&str> = args.split_whitespace().collect();
+        let owned = tokenize_spice(&args);
+        let toks: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
         match kind.as_str() {
             "PULSE" => {
                 if toks.len() < 2 {
@@ -403,7 +400,7 @@ fn behavioral_expr(rest: &str) -> Option<String> {
     None
 }
 
-fn parse_if_comparator(expr: &str) -> Option<(String, String, f64, f64)> {
+fn parse_if_comparator(expr: &str, params: &BTreeMap<String, f64>) -> Option<(String, String, f64, f64)> {
     let inner = extract_call(expr.trim(), "if")?;
     let args = split_top_args(inner);
     if args.len() != 3 {
@@ -419,8 +416,8 @@ fn parse_if_comparator(expr: &str) -> Option<(String, String, f64, f64)> {
     };
     let inp = parse_v_ref(lhs)?;
     let inn = parse_v_ref(rhs)?;
-    let voh = parse_si(&args[1]).or_else(|| args[1].parse().ok())?;
-    let vol = parse_si(&args[2]).or_else(|| args[2].parse().ok())?;
+    let voh = eval_spice_value(&args[1], params).ok()?;
+    let vol = eval_spice_value(&args[2], params).ok()?;
     Some((inp, inn, voh, vol))
 }
 
@@ -632,9 +629,7 @@ fn parse_kv_fields(rest: &str) -> BTreeMap<String, String> {
             continue;
         }
         i += 1;
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
+        // Do not skip whitespace after '=': `key=` followed by space/EOL is an empty value.
         let mut val = String::new();
         if i < chars.len() && chars[i] == '"' {
             i += 1;
@@ -885,7 +880,8 @@ fn parse_element_line(
 ) -> Option<Element> {
     let (head, rest) = split_head(line);
     let first = head.chars().next().unwrap_or(' ').to_ascii_uppercase();
-    let tk: Vec<&str> = rest.split_whitespace().collect();
+    let tk_owned = tokenize_spice(rest);
+    let tk: Vec<&str> = tk_owned.iter().map(|s| s.as_str()).collect();
     let id = remap_id(head, prefix);
     if skip_ids.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         return None;
@@ -969,7 +965,7 @@ fn parse_element_line(
             })
         }
         'V' | 'I' if tk.len() >= 3 => {
-            let after_nodes = rest.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
+            let after_nodes = tk.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
             let wf = parse_waveform(&after_nodes, params, diagnostics, &id)?;
             if first == 'V' {
                 Some(Element::Vsource {
@@ -1019,17 +1015,34 @@ fn parse_element_line(
             let mut freq = None;
             let mut duty = None;
             let mut phase = 0.0;
+            let mut saw_freq = false;
+            let mut saw_duty = false;
             for t in &tk[5..] {
                 if let Some(eq) = t.find('=') {
                     let key = t[..eq].to_ascii_lowercase();
                     let val = &t[eq + 1..];
                     match key.as_str() {
-                        "freq" => freq = pval(val, params),
-                        "duty" => duty = pval(val, params),
-                        "phase" => phase = pval(val, params).unwrap_or(0.0),
+                        "freq" => {
+                            saw_freq = true;
+                            freq = Some(require_value(val, params, diagnostics, &format!("{id} FREQ"))?);
+                        }
+                        "duty" => {
+                            saw_duty = true;
+                            duty = Some(require_value(val, params, diagnostics, &format!("{id} DUTY"))?);
+                        }
+                        "phase" => {
+                            phase = require_value(val, params, diagnostics, &format!("{id} PHASE"))?;
+                        }
                         _ => {}
                     }
                 }
+            }
+            if (saw_freq || saw_duty) && !(saw_freq && saw_duty) {
+                push_error(
+                    diagnostics,
+                    format!("{id} clock switch needs both FREQ= and DUTY="),
+                );
+                return None;
             }
             let model_name = tk[4];
             let md = lookup_model(models, model_name);
@@ -1175,7 +1188,8 @@ fn expand_instance(
     laplace: &mut Vec<LaplaceSource>,
     behavioral: &mut Vec<BehavioralSource>,
 ) {
-    let tk: Vec<&str> = line.split_whitespace().collect();
+    let tk_owned = tokenize_spice(line);
+    let tk: Vec<&str> = tk_owned.iter().map(|s| s.as_str()).collect();
     if tk.len() < 3 {
         push_error(
             diagnostics,
@@ -1514,7 +1528,7 @@ fn materialize_behavioral(
             );
         }
         let id = strip_export_prefix(&b.spice_id, "B_");
-        if let Some((inp, inn, voh, vol)) = parse_if_comparator(&b.expr) {
+        if let Some((inp, inn, voh, vol)) = parse_if_comparator(&b.expr, params) {
             elements.push(Element::Comparator {
                 id,
                 out: b.p,
@@ -1738,7 +1752,8 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
                     format!("nested .subckt without .ends is not supported: {line}"),
                 );
             }
-            let mut toks = rest.split_whitespace();
+            let toks_owned = tokenize_spice(rest);
+            let mut toks = toks_owned.iter().map(|s| s.as_str());
             let name = toks.next().unwrap_or("").to_string();
             let mut pins = Vec::new();
             for tok in toks {
@@ -1769,7 +1784,8 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
             continue;
         }
         if hl == ".tran" {
-            let nums: Vec<&str> = rest.split_whitespace().collect();
+            let nums_owned = tokenize_spice(rest);
+            let nums: Vec<&str> = nums_owned.iter().map(|s| s.as_str()).collect();
             if nums.len() >= 2 {
                 match (parse_si(nums[0]), parse_si(nums[1])) {
                     (Some(_a), Some(b)) if b.is_finite() => {
@@ -1878,7 +1894,7 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
                 .iter()
                 .filter(|d| d.severity == Severity::Error)
                 .count();
-            if rest.split_whitespace().count()
+            if tokenize_spice(rest).len()
                 < match first {
                     'S' | 'E' | 'G' => 5,
                     'B' => 3,

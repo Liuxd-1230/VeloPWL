@@ -33,6 +33,9 @@ fn sp_expr(e: &NumExpr) -> String {
 fn velopwl_directive(kind: &str, fields: &[(&str, String)]) -> String {
     let mut line = format!("* @velopwl {kind}");
     for (k, v) in fields {
+        if v.is_empty() {
+            continue;
+        }
         line.push(' ');
         line.push_str(k);
         line.push('=');
@@ -427,10 +430,10 @@ pub fn export_spice_netlist(ir: &CircuitIR) -> ExportedNetlist {
                         ("vfb", vfb.clone()),
                         ("comp_type", comp_type.clone()),
                         ("f_ugf", sp_expr(f_ugf)),
-                        ("f_z1", f_z1.as_ref().map(sp_expr).unwrap_or_else(|| "".into())),
-                        ("f_p1", f_p1.as_ref().map(sp_expr).unwrap_or_else(|| "".into())),
-                        ("f_z2", f_z2.as_ref().map(sp_expr).unwrap_or_else(|| "".into())),
-                        ("f_p2", f_p2.as_ref().map(sp_expr).unwrap_or_else(|| "".into())),
+                        ("f_z1", f_z1.as_ref().map(sp_expr).unwrap_or_default()),
+                        ("f_p1", f_p1.as_ref().map(sp_expr).unwrap_or_default()),
+                        ("f_z2", f_z2.as_ref().map(sp_expr).unwrap_or_default()),
+                        ("f_p2", f_p2.as_ref().map(sp_expr).unwrap_or_default()),
                         ("lo", sp_expr(lo)),
                         ("hi", sp_expr(hi)),
                         ("ic", format!("{ic}")),

@@ -12,6 +12,9 @@ pub fn eval_spice_value(tok: &str, params: &BTreeMap<String, f64>) -> Result<f64
     if raw.is_empty() {
         return Err("empty numeric value".into());
     }
+    if has_unmatched_braces(raw) {
+        return Err(format!("unmatched braces in '{raw}'"));
+    }
     if let Some(v) = parse_spice_number(raw) {
         return finite(v, raw);
     }
@@ -26,6 +29,73 @@ pub fn eval_spice_value(tok: &str, params: &BTreeMap<String, f64>) -> Result<f64
         return lookup_param(raw, params);
     }
     eval_expr(raw, params)
+}
+
+pub fn has_unmatched_braces(s: &str) -> bool {
+    let mut depth = 0i32;
+    for c in s.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth != 0
+}
+
+/// Split a SPICE fragment on whitespace, keeping `{...}`, `(...)`, and quoted spans intact.
+pub fn tokenize_spice(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            '{' => {
+                brace += 1;
+                cur.push(c);
+            }
+            '}' => {
+                brace -= 1;
+                cur.push(c);
+            }
+            '(' => {
+                paren += 1;
+                cur.push(c);
+            }
+            ')' => {
+                paren -= 1;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && brace <= 0 && paren <= 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 pub fn unwrap_braces(s: &str) -> &str {
@@ -324,6 +394,16 @@ mod tests {
         assert!(eval_spice_value("{MissingParam}", &p).is_err());
         assert!(eval_spice_value("NaN", &p).is_err());
         assert!(eval_spice_value("{1/0}", &p).is_err());
+        assert!(eval_spice_value("{2", &p).is_err());
+        let mut p2 = p.clone();
+        p2.insert("R0".into(), 10.0);
+        assert!((eval_spice_value("{2 * R0}", &p2).unwrap() - 20.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tokenizer_keeps_spaced_braced_expressions() {
+        let toks = tokenize_spice("a 0 {2 * R0} ic=1");
+        assert_eq!(toks, vec!["a", "0", "{2 * R0}", "ic=1"]);
     }
 
     #[test]

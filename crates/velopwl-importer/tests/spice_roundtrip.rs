@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use velopwl_core::design::{synthesize_converter, DesignSpec};
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::solve_pop;
@@ -307,6 +308,252 @@ fn arithmetic_param_expression_resolves() {
             r: NumExpr::Number(v),
             ..
         } => assert!((*v - 24.0).abs() < 1e-12),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn base_ir(name: &str, elements: Vec<Element>) -> CircuitIR {
+    CircuitIR {
+        schema_version: "0.1.0".into(),
+        meta: velopwl_ir::Meta {
+            name: name.into(),
+            description: String::new(),
+            tags: vec![],
+        },
+        parameters: BTreeMap::new(),
+        nodes: vec!["0".into(), "vin".into()],
+        ground: "0".into(),
+        signals: vec!["q".into(), "s".into(), "r".into(), "dctrl".into()],
+        elements,
+        analyses: vec![velopwl_ir::Analysis::Transient(velopwl_ir::TransientAnalysis {
+            id: "tran".into(),
+            t_end: 1e-4,
+            t_start: 0.0,
+            h_init: 1e-9,
+            h_min: 1e-12,
+            h_max: 1e-7,
+            metrics_window_cycles: 4,
+            probes: vec!["v(vin)".into()],
+        })],
+        layout: Default::default(),
+        wire_offsets: Default::default(),
+        groups: vec![],
+    }
+}
+
+#[test]
+fn srlatch_without_out_bar_roundtrips() {
+    let ir = base_ir(
+        "sr-no-outbar",
+        vec![
+            Element::Vsource {
+                id: "V1".into(),
+                p: "vin".into(),
+                n: "0".into(),
+                waveform: Waveform::Dc {
+                    value: NumExpr::Number(1.0),
+                },
+            },
+            Element::SrLatch {
+                id: "SR1".into(),
+                out: "q".into(),
+                out_bar: None,
+                set: "s".into(),
+                reset: "r".into(),
+                vth: 0.5,
+                voh: 1.0,
+                vol: 0.0,
+                init_high: false,
+            },
+        ],
+    );
+    let exported = export_spice_netlist(&ir);
+    assert!(
+        !exported.content.contains("out_bar="),
+        "None out_bar must be omitted, got:\n{}",
+        exported.content
+    );
+    let re = import_spice(&exported.content);
+    assert!(re.ok, "{:?}\n{}", re.diagnostics, exported.content);
+    assert!(re.elements.iter().any(|e| matches!(
+        e,
+        Element::SrLatch {
+            id,
+            out_bar: None,
+            set,
+            reset,
+            ..
+        } if id == "SR1" && set == "s" && reset == "r"
+    )));
+
+    let handwritten = "\
+* @velopwl srlatch id=SR1 out=q out_bar= set=s reset=r vth=0.5 voh=1 vol=0 init_high=false
+V1 vin 0 DC 1
+.end
+";
+    let parsed = import_spice(handwritten);
+    assert!(parsed.ok, "{:?}", parsed.diagnostics);
+    assert!(parsed.elements.iter().any(|e| matches!(
+        e,
+        Element::SrLatch {
+            out_bar: None,
+            set,
+            reset,
+            ..
+        } if set == "s" && reset == "r"
+    )));
+}
+
+fn compensator_ir(comp_type: &str, z2: Option<f64>, p2: Option<f64>) -> CircuitIR {
+    let mut ir = base_ir(
+        &format!("{comp_type}-comp"),
+        vec![
+            Element::Vsource {
+                id: "V1".into(),
+                p: "vin".into(),
+                n: "0".into(),
+                waveform: Waveform::Dc {
+                    value: NumExpr::Number(1.0),
+                },
+            },
+            Element::Compensator {
+                id: "COMP1".into(),
+                out: "dctrl".into(),
+                vref: "vin".into(),
+                vfb: "vin".into(),
+                comp_type: comp_type.into(),
+                f_ugf: NumExpr::Number(1000.0),
+                f_z1: if comp_type == "type1" {
+                    None
+                } else {
+                    Some(NumExpr::Number(1500.0))
+                },
+                f_p1: if comp_type == "type1" {
+                    None
+                } else {
+                    Some(NumExpr::Number(20000.0))
+                },
+                f_z2: z2.map(NumExpr::Number),
+                f_p2: p2.map(NumExpr::Number),
+                lo: NumExpr::Number(0.05),
+                hi: NumExpr::Number(0.9),
+                ic: 0.0,
+                r1_ref: 10_000.0,
+            },
+        ],
+    );
+    ir.nodes.push("vin".into());
+    ir
+}
+
+#[test]
+fn type1_and_type2_compensator_roundtrip() {
+    for (kind, z2, p2) in [("type1", None, None), ("type2", None, None)] {
+        let ir = compensator_ir(kind, z2, p2);
+        let exported = export_spice_netlist(&ir);
+        assert!(
+            !exported.content.contains("f_z2=") && !exported.content.contains("f_p2="),
+            "{kind} must omit empty optional poles/zeros:\n{}",
+            exported.content
+        );
+        let re = import_spice(&exported.content);
+        assert!(re.ok, "{kind}: {:?}\n{}", re.diagnostics, exported.content);
+        assert!(re.elements.iter().any(|e| matches!(
+            e,
+            Element::Compensator {
+                id,
+                comp_type,
+                f_z2: None,
+                f_p2: None,
+                ..
+            } if id == "COMP1" && comp_type == kind
+        )));
+    }
+
+    let handwritten = "\
+* @velopwl compensator id=COMP1 out=dctrl vref=vin vfb=vin comp_type=type2 f_ugf=1000 f_z1=1500 f_p1=20000 f_z2= f_p2= lo=0.05 hi=0.9 ic=0 r1_ref=10000
+V1 vin 0 DC 1
+.end
+";
+    let parsed = import_spice(handwritten);
+    assert!(parsed.ok, "{:?}", parsed.diagnostics);
+    assert!(parsed.elements.iter().any(|e| matches!(
+        e,
+        Element::Compensator {
+            comp_type,
+            f_z1: Some(_),
+            f_z2: None,
+            f_p2: None,
+            ..
+        } if comp_type == "type2"
+    )));
+}
+
+#[test]
+fn spaced_braced_expression_and_unmatched_brace() {
+    let ok = import_spice(".param R0=10\nR1 a 0 {2 * R0}\n.end\n");
+    assert!(ok.ok, "{:?}", ok.diagnostics);
+    match &ok.elements[0] {
+        Element::Resistor {
+            r: NumExpr::Number(v),
+            ..
+        } => assert!((*v - 20.0).abs() < 1e-12, "got {v}"),
+        other => panic!("{other:?}"),
+    }
+
+    let bad = import_spice("R1 a 0 {2\n.end\n");
+    assert!(!bad.ok);
+    assert!(bad.diagnostics.iter().any(|d| d.code == "IMP-E002"));
+}
+
+#[test]
+fn clock_switch_missing_freq_is_imp_e002() {
+    let r = import_spice(
+        "S1 a 0 0 0 SW_CLK FREQ={MissingFreq} DUTY=0.5\n.model SW_CLK SW(Ron=0.05 Roff=1e7 Vt=0.5)\n.end\n",
+    );
+    assert!(!r.ok, "missing FREQ param must fail, diags={:?}", r.diagnostics);
+    assert!(r.diagnostics.iter().any(|d| d.code == "IMP-E002"));
+    assert!(!r.elements.iter().any(|e| matches!(
+        e,
+        Element::PwlSwitch {
+            control: SwitchControl::Signal { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn dc_prefix_only_strips_when_separated() {
+    let bracedless = import_spice(".param Vin=12\nV1 a 0 DC Vin\n.end\n");
+    assert!(bracedless.ok, "{:?}", bracedless.diagnostics);
+    match &bracedless.elements[0] {
+        Element::Vsource {
+            waveform: Waveform::Dc { value },
+            ..
+        } => assert!((num(value) - 12.0).abs() < 1e-12),
+        other => panic!("{other:?}"),
+    }
+
+    let ident = import_spice(".param DC_Vin=7\nV1 a 0 DC_Vin\n.end\n");
+    assert!(ident.ok, "{:?}", ident.diagnostics);
+    match &ident.elements[0] {
+        Element::Vsource {
+            waveform: Waveform::Dc { value },
+            ..
+        } => assert!((num(value) - 7.0).abs() < 1e-12),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn comparator_voh_vol_resolve_params() {
+    let r = import_spice(".param Vhi=1.2 Vlo=-0.1\nB1 out 0 V=if(V(x)>V(y),{Vhi},{Vlo})\n.end\n");
+    assert!(r.ok, "{:?}", r.diagnostics);
+    match &r.elements[0] {
+        Element::Comparator { voh, vol, .. } => {
+            assert!((*voh - 1.2).abs() < 1e-12);
+            assert!((*vol + 0.1).abs() < 1e-12);
+        }
         other => panic!("{other:?}"),
     }
 }
