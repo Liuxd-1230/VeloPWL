@@ -4,6 +4,8 @@
 
 VeloPWL 是用于电力电子设计的分段线性仿真器。你可以在原理图上修改参数、检查稳态与瞬态波形，并验证补偿器设计。求解器和波形计算使用 Rust，工作台使用 React 与 WebAssembly。
 
+**v0.6.1** · [Windows x64 安装包](https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.6.1/VeloPWL-Setup-v0.6.1-windows-x86_64.exe) · [便携版 ZIP](https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.6.1/VeloPWL-v0.6.1-windows-x86_64.zip) · [SHA-256 校验值](https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.6.1/SHA256SUMS.txt) · [更新说明](https://github.com/Liuxd-1230/VeloPWL/releases/tag/v0.6.1)
+
 > **源码可用（source-available）（仅限非商业用途）**：本项目采用 **VeloPWL Non-Commercial Software License (v1.0)**（详见 [LICENSE](./LICENSE)）。允许免费用于个人学习、高校教学与非商业科研；**未经书面授权，严禁任何形式的商业使用**。
 
 ![VeloPWL · Buck 12 V → 5 V](docs/workbench.png)
@@ -11,6 +13,21 @@ VeloPWL 是用于电力电子设计的分段线性仿真器。你可以在原理
 SIMPLIS、SIMetrix 等商标归各自权利人所有。格式兼容说明仅用于识别文件类型，不代表官方认可或完整兼容。
 
 ---
+
+## 试用 0.6.1
+
+打开内置的 **Buck 12V→5V CCM**，点击 **运行**，在示波器中查看 `v(vout)` 和 `i(L1)`。编辑原理图和运行仿真无需配置模型。
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 整理原理图 | 选中需要保留位置的器件，点击图钉，再点 **重排**。重排会重置手动走线，可撤销。 |
+| 让 Agent 分区 | 在 **Agent → 模型 & MCP** 配置支持工具调用的模型，发送“把 L1 和 C1 放进输出滤波分区，保持连线不变”。点 **对照** 检查草稿，再选择应用或丢弃。 |
+| 继续上次对话 | 切换图纸时对话会保留。点击历史图标重开或删除会话，点 **＋** 开始新对话。Agent 创建的新图独立保存。 |
+| 查看模型用量 | 点击输入框下方的柱状图，分别开启上下文、缓存命中率、输入和输出。缺失的数据显示为“—”，窗口上限可手动填写。 |
+
+**稳态调参预览**　展开 **稳态调参**，选择占空比 `D`，填入范围 `0.3–0.6`、Vout `5.00–5.15 V`、峰峰纹波上限 `5 mV`，直接发送。每次试探都由本地 POP 求解器复算，达标后才可应用。该模式每次调整一个参数，只验证当前工况的稳态指标。
+
+[对话、用量与草稿验收](./docs/agent-drafts.md) · [分区、固定器件与自动布线](./docs/schematic-regions.md)
 
 ## 核心能力
 
@@ -29,28 +46,11 @@ SIMPLIS、SIMetrix 等商标归各自权利人所有。格式兼容说明仅用�
 - **多核并行分析引擎（`rayon`）**：
   - 参数扫描（`sweep_params`）、**蒙特卡洛（Monte Carlo）** 容差良率与最坏情况分析（`run_monte_carlo`）、汉宁窗 **Radix-2 FFT**（DC、基波 $f_1$、THD%、$f_1/2$ 次谐波分量）、波形 A/B 标尺测量与多参数**设计优化器**（`optimize_design`）。
 
-#### Linux / macOS
-
-准备 Rust、Node.js 20+ 和 npm。macOS 需安装 Xcode 命令行工具。Linux 桌面构建需要 GTK 和 WebKitGTK，以下依赖命令适用于 Ubuntu。
-
-```sh
-# Ubuntu only
-sudo apt-get install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-# Linux / macOS
-rustup target add wasm32-unknown-unknown
-npm --prefix web ci
-npm --prefix web run build
-cargo build --release -p velopwl-desktop -p velopwl-server
-./target/release/VeloPWL
-# Browser
-./target/release/velopwl-server --host 127.0.0.1 --port 3001 --static-dir web/dist
-```
-
 ### 2. 现代 Web EDA 工作台（`web/` + `velopwl-server`）
 - **CAD 级自由绘制原理图编辑器**：
   - 支持 90° 旋转（`R`）、水平/垂直镜像（`X`/`Y`）、16 px 网格对齐、框选多选（`Shift+拖拽` 或框选开关）、对齐与等距分布、批量移动、复制粘贴（`Ctrl+C`/`Ctrl+V`/`Ctrl+D`）与批量删除。
   - **无线网络标签与全局电源端口（`Element::NetLabel`）**：支持 `Flag`、`VCC`、`GND`、`IN`、`OUT`，无须跨画布拉线即可清晰互连远端节点。
-  - **通道自动布局布线（`autoRouter.ts` + `OrthogonalEdge`）**：控制级采用 Sugiyama 重心排序分层，功率级与控制级之间预留独立**中央/下方布线走廊**与区间轨道分配（16 px 轨道间距），反馈抽头自动从母线外延避障，异网正交交叉处自动绘制半圆跨线桥，支持画布一键 **`智能重排`** 与手动拖拽导线拐点。
+  - **通道自动布局布线（`autoRouter.ts` + `OrthogonalEdge`）**：控制级采用 Sugiyama 重心排序分层，功率级与控制级之间预留独立**中央/下方布线走廊**与区间轨道分配（16 px 轨道间距），反馈抽头自动从母线外延避障，异网正交交叉处自动绘制半圆跨线桥，支持画布一键 **重排** 与手动拖拽导线拐点。
   - **层次化子电路宏封装**：框选 2 个及以上元件一键打包为可折叠/展开的 IC 宏模块，自动推导边界引脚并可存入本地**子电路宏库**跨工程复用，仿真时使用展平后的网表。
   - **SIMetrix / SIMPLIS（`.sxsch` / `.sxcmp` / `.wxsch`）与 SPICE / LTspice 双向互导**：支持直接导入真实 SIMetrix/SIMPLIS 原理图与 `.sxcmp` 子组件（同时支持 `Netnames` 与几何导线并查集重建 + 并联理想电容自动补齐 `1 mΩ` ESR），并支持导出为 `.sxsch`、`.sxcmp`、`.wxsch`、SPICE `.cir` 及 LTspice `.asc`（`export_netlist`）。
   - 垂直接地符号、T 型节点焊点、28+ 功率/端口/控制/逻辑矢量符号、撤销/重做、SVG 矢量图导出与本地工程库。
@@ -61,22 +61,24 @@ cargo build --release -p velopwl-desktop -p velopwl-server
   - 支持分图/合图同步缩放 `uPlot` 波形窗、电压/电流/信号探针（`P`）、波形数学计算器（`ƒx`）、A/B 双标尺、FFT 频谱与 CSV 导出。
   - **交互式波特图零极点设计器与运放 RC 实时预览**：可在波特图上直接点击放置 `f_ugf / fz1 / fp1 / fz2 / fp2`，绿色虚线实时叠加预测补偿后的环路增益 $T_{\text{new}}(s)$，并同步预览运放 RC 电路与阻容参数，一键应用回原理图 `COMP` 模块。
   - **稳态起始的动态阶跃验证器**：基于 POP 稳态初始化的负载阶跃 / 线电压阶跃瞬态测试，自动统计下冲、过冲、恢复时间与电感峰值电流。
-- **实时 AI Agent（自动识别系统环境变量 API Key）与 MCP 画布桥**：
-  - 内置 OpenAI 兼容 Tool-Calling Agent，通过服务端安全代理（`/api/llm/chat`）自动检测系统环境变量（`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY`、`VELOPWL_LLM_API_KEY` 等）并支持 `$ENV_VAR` 引用，密钥不暴露给浏览器前端。
-  - 内置 Agent 与外部 MCP 客户端共享 **同一组工具**，可直接实时绘制原理图、改参、运行仿真与导出网表。
 
 ---
 
 ## 快速开始
 
-### 0. Windows 安装包与一键远程升级（推荐）
+### Windows 安装与更新
 
-前往 [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases) 下载 **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`**：
+运行上方安装包，或将便携版完整解压后启动 `VeloPWL.exe`。
+
 - 默认用户级免 UAC 安装至 `%LOCALAPPDATA%\VeloPWL`，附带开始菜单、桌面快捷方式与标准卸载程序，双击启动 WebView2 桌面窗口。如果 WebView2 无法初始化，程序会提示原因并使用默认浏览器打开。也可运行 `VeloPWL.exe --browser` 直接使用浏览器。
 - 远程更新要求构建时固定 Ed25519 公钥，并验证版本、平台和 ZIP 的 SHA-256 签名。未配置公钥或验签失败时，请使用手动安装。
 - 本地打包发布命令：`pwsh -File packaging/build-release.ps1`（在 `dist-release/` 下生成 `.exe` 安装包、便携 `.zip`、`manifest.json` 与 `SHA256SUMS.txt`）。
 
-### 1. 从源码编译并启动（单进程模式）
+### 从源码编译并启动
+
+#### Windows PowerShell
+
+准备 Rust、Node.js 20+ 和 npm。
 
 ```powershell
 cargo build --release -p velopwl-server -p velopwl-mcp
@@ -89,7 +91,30 @@ npm --prefix web run build
 控制台打印 `VELOPWL_SERVER_LISTENING` 后，浏览器打开 `http://127.0.0.1:3001` 即可。  
 如需前端热更新开发，可在 `web/` 目录下执行 `npm run dev`（Vite 自动代理 `/api` 与 `/ws` 到 `127.0.0.1:3001`）。
 
-### 2. MCP 客户端配置（`mcpServers` · 共 29 个工具）
+#### Linux / macOS
+
+准备 Rust、Node.js 20+ 和 npm。macOS 需安装 Xcode 命令行工具。Linux 桌面构建需要 GTK 和 WebKitGTK，以下依赖命令适用于 Ubuntu。
+
+```sh
+# Ubuntu only
+sudo apt-get install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+# Linux / macOS
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
+cargo build --release -p velopwl-desktop -p velopwl-server -p velopwl-mcp
+./target/release/VeloPWL
+# Browser
+./target/release/velopwl-server --host 127.0.0.1 --port 3001 --static-dir web/dist
+```
+
+### 内置 Agent 与外部 MCP
+
+内置 Agent 通过 `/api/agent/pi/stream` 在独立草稿中处理改动。可在模型设置中使用 `$OPENAI_API_KEY` 等环境变量引用。使用远程模型时，指令、近期对话和相关电路数据会发送给所选服务商。对话历史按浏览器和站点保存在本机，每个会话最多保留最近 160 条消息。刷新后可恢复对话，待确认草稿仅保留在内存中。
+
+外部 MCP 客户端可直接修改实时画布。若外部更新与未保存的本地修改冲突，可选择接收或忽略。
+
+#### MCP 客户端配置（`mcpServers` · 共 29 个工具）
 
 在 MCP 客户端配置中添加如下项（设置 `VELOPWL_SERVER_URL` 后，MCP 调用可直接驱动已打开的 Web 画布实时绘图与仿真）：
 
@@ -109,11 +134,8 @@ npm --prefix web run build
 
 > 若从源码编译，可将 `command` 替换为你的 `<项目目录>\\target\\release\\velopwl-mcp.exe`（或直接从界面右上角 `Agent → 模型 & MCP` 一键复制本机真实路径）。
 
-[Agent 对话历史、用量与草稿验收](./docs/agent-drafts.md)
+**MCP 工具清单（29 个）**
 
-[原理图分区与自动走线说明](./docs/schematic-regions.md) 包含 AI 分区参数示例、嵌套规则和相关论文。
-
-**已暴露的 29 个 MCP & 内置 Agent 统一工具**：
 - **实时画布与原理图编辑（13）**：`get_schematic`、`new_schematic`、`set_schematic`、`add_element`、`update_element`、`remove_element`、`transform_element`、`manage_subcircuit`、`set_regions`、`connect_pins`、`add_port`、`set_parameter`、`run_simulation`
 - **仿真、综合、报告与导入导出（16）**：`validate_circuit`、`run_pop`、`run_transient`、`run_ac_bode`、`sweep_params`、`analyze_stability`、`run_monte_carlo`、`design_compensator`、`run_fft_spectrum`、`measure_waveform`、`optimize_design`、`run_step_response`、`synthesize_converter`、`generate_design_report`、`export_netlist`、`import_model`
 
@@ -164,7 +186,7 @@ npm --prefix web run build
 | `m9` | 统一 Type I/II/III 补偿器 + 交互式波特图零极点 RC 设计器、饱和电感、开关/$C_{\text{oss}}$ 损耗与人机统一工具 | PASS |
 | `m10` | 基于 POP 稳态的负载/线电压阶跃验证器（`run_step_response`）与四合一分析弹窗 | PASS |
 | `m11` | CAD 级原理图编辑器（旋转镜像、框选、复制粘贴、无线网络标签、导线拐点拖拽、可折叠子电路宏库、25 个统一工具） | PASS |
-| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（29 个统一工具） | PASS |
+| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（29 个 MCP 工具） | PASS |
 
 可通过 `cargo xtask gate m0` ... `cargo xtask gate m9` 运行任意门禁验证。
 

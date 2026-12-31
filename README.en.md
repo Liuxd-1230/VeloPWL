@@ -4,6 +4,8 @@
 
 VeloPWL is a piecewise-linear power electronics simulator. Edit circuits, inspect steady-state and transient waveforms, and check compensator designs in a React workbench backed by Rust and WebAssembly.
 
+**v0.6.1** · [Windows x64 installer](https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.6.1/VeloPWL-Setup-v0.6.1-windows-x86_64.exe) · [Portable ZIP](https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.6.1/VeloPWL-v0.6.1-windows-x86_64.zip) · [SHA-256 checksums](https://github.com/Liuxd-1230/VeloPWL/releases/download/v0.6.1/SHA256SUMS.txt) · [Release notes](https://github.com/Liuxd-1230/VeloPWL/releases/tag/v0.6.1)
+
 > **Source-available (non-commercial use only)**: VeloPWL is licensed under the **VeloPWL Non-Commercial Software License (v1.0)** — see [LICENSE](./LICENSE). Free for personal, academic, and non-commercial research use. **Commercial use is strictly prohibited** without explicit written authorization.
 
 ![VeloPWL · Buck 12 V → 5 V](docs/workbench.png)
@@ -11,6 +13,21 @@ VeloPWL is a piecewise-linear power electronics simulator. Edit circuits, inspec
 SIMPLIS and SIMetrix are trademarks of their respective owners. Format references imply neither endorsement nor full compatibility.
 
 ---
+
+## Try 0.6.1
+
+Open **Buck 12V→5V CCM** and click **Run** (运行) to inspect `v(vout)` and `i(L1)` in the scope. Editing and simulation work without a model.
+
+| Task | How to try it |
+| --- | --- |
+| Organize a schematic | Pin the components you want to keep in place, then click **Rearrange** (重排). This resets manual wire routes and can be undone. |
+| Group components with the Agent | Configure a model that supports tool calls under **Agent → 模型 & MCP**. Ask “Group L1 and C1 in an output filter region and preserve all connections.” Compare the draft (对照) before applying or discarding it. |
+| Resume a conversation | Switching schematics keeps the chat open. Use the history icon to reopen or delete a chat, or **＋** to start another. Schematics created by the Agent save as separate projects. |
+| Inspect token usage | Click the chart icon below the input to toggle context, cache hit rate, input and output. Missing metrics show “—”. You can set a context limit manually. |
+
+**Steady-state tuning preview** — Open 稳态调参, select duty ratio `D`, enter bounds of `0.3–0.6`, a Vout range of `5.00–5.15 V` and a peak-to-peak ripple limit of `5 mV`, then send. The local POP solver checks each trial before you can apply a passing draft. This mode tunes one parameter and checks steady-state targets at a single operating point.
+
+[Chat, usage and draft review (Chinese)](./docs/agent-drafts.md) · [Regions, pinning and routing (Chinese)](./docs/schematic-regions.md)
 
 ## Key Capabilities
 
@@ -29,6 +46,52 @@ SIMPLIS and SIMetrix are trademarks of their respective owners. Format reference
 - **Parallel Analysis Engines (`rayon`)**:
   - Parameter sweeps (`sweep_params`), **Monte Carlo** tolerance & worst-case yield analysis (`run_monte_carlo`), Hann-windowed **Radix-2 FFT** (DC, $f_1$, THD%, $f_1/2$ subharmonic spur), waveform A/B measurement, and multi-parameter **design optimization** (`optimize_design`).
 
+### 2. Modern Web EDA Workbench (`web/` + `velopwl-server`)
+- **CAD-Grade Free-Drawing Schematic Editor**:
+  - Rotate (`R` 90°), Horizontal/Vertical Mirror (`X`/`Y`), 16px Snap-to-Grid, Marquee Box-Select (`Shift+drag` or Box-Select toggle), Alignment & Equal Distribution (`left`, `top`, `center-x/y`, `dist-x/y`), Batch Move, Copy/Paste (`Ctrl+C`/`Ctrl+V`, `Ctrl+D`), and Batch Delete (`Delete`).
+  - **Wireless Net Labels & Global Power Ports (`Element::NetLabel`)**: Place `Flag`, `VCC`, `GND`, `IN`, `OUT` ports to connect distant nodes cleanly without cross-canvas wires.
+  - **Smart Obstacle-Avoiding, Track-Allocated Orthogonal Routing (`autoRouter.ts` + `OrthogonalEdge`)**: Sugiyama barycenter control-stage ordering, dedicated non-overlapping Central & Lower routing corridors (`16px` track spacing), automatic SVG bridge jump arcs at perpendicular different-net crossings, one-click **Rearrange** (重排), plus manual draggable midpoint handles (`wireOffsets`).
+  - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation on a flattened netlist.
+  - **Bidirectional SIMetrix/SIMPLIS (`.sxsch` / `.sxcmp` / `.wxsch`) & SPICE/LTspice Export**: Import real SIMetrix/SIMPLIS schematics & `.sxcmp` component modules (supporting both `Netnames` and geometric wire Union-Find reconstruction + automatic parallel-cap ESR regularization), and export to `.sxsch`, `.sxcmp`, `.wxsch`, SPICE `.cir`, or LTspice `.asc` (`export_netlist`).
+  - Crisp vertical-GND shunt symbols, T-junction solder dots, 28+ power/port/control/logic symbols, Undo/Redo, SVG vector export, and local project library.
+- **Spec-to-Circuit Power Design Wizard & Engineering Review Reports**:
+  - Enter electrical specs (`Vin / Vout / Iout / fsw / Ripple / Phase Margin / Load Step`) → automatically selects topology (`Buck`/`Boost`/`Flyback`), sizes $L/C/\text{ESR}/\text{DCR}$, synthesizes closed-loop Type II/III compensation + Op-Amp RC BOM, and runs full POP + Bode + Stability + Load Step + Monte Carlo sign-off (`synthesize_converter`).
+  - One-click **Engineering Design Review Report** (`generate_design_report`) exporting both Markdown (`.md`) and self-contained print-ready HTML/PDF with embedded schematic SVG, sign-off scorecard, and power + RC BOMs.
+- **Multi-Pane Oscilloscope, Bode & Stability Dock**:
+  - Split/merge synchronized `uPlot` panes, voltage/current/signal probe tool (`P`), waveform math calculator (`ƒx`), A/B dual cursors, FFT spectrum view, and CSV export.
+  - **Interactive Bode Pole-Zero Designer & Live Op-Amp RC Preview**: Secondary menu in the Bode tab supporting Type I/II/III switching, clicking directly on the Bode plot to place `f_ugf / fz1 / fp1 / fz2 / fp2`, live green dashed overlay of predicted compensated loop gain $T_{\text{new}}(s)$, live SVG Op-Amp RC circuit & component value preview, and one-click Apply to the schematic's single `COMP` module.
+  - **POP-Seeded Dynamic Step Verifier**: POP-seeded Load Step & Line Step transient test with automated undershoot, overshoot, settling time, recovery excursion, and peak inductor current metrics.
+
+---
+
+## Quick Start
+
+### Windows installation and updates
+
+Run the installer above or extract the entire portable ZIP and launch `VeloPWL.exe`.
+
+- Installs cleanly per-user into `%LOCALAPPDATA%\VeloPWL` (no admin/UAC required) with Start Menu & optional Desktop shortcuts and uninstaller.
+- In-app updates require a pinned Ed25519 key and a valid signature binding the platform, version and ZIP digest. Use manual installation for builds without a key or a verified signature.
+- Build a release installer locally: `pwsh -File packaging/build-release.ps1` (produces `.exe` installer, portable `.zip`, `manifest.json`, and `SHA256SUMS.txt` under `dist-release/`).
+
+### Build from source
+
+#### Windows PowerShell
+
+Install Rust, Node.js 20+ and npm.
+
+```powershell
+cargo build --release -p velopwl-server -p velopwl-mcp
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
+.\target\release\velopwl-server.exe --host 127.0.0.1 --port 3001 --static-dir web\dist
+```
+
+Open `http://127.0.0.1:3001` once `velopwl-server` prints `VELOPWL_SERVER_LISTENING`.
+
+For frontend hot-reload development: run `npm run dev` inside `web/` (Vite proxies `/api` and `/ws` to `127.0.0.1:3001`).
+
 #### Linux / macOS
 
 Install Rust, Node.js 20+ and npm. On macOS install Xcode Command Line Tools. On Ubuntu install the GTK and WebKitGTK development packages shown below.
@@ -40,28 +103,42 @@ sudo apt-get install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-d
 rustup target add wasm32-unknown-unknown
 npm --prefix web ci
 npm --prefix web run build
-cargo build --release -p velopwl-desktop -p velopwl-server
+cargo build --release -p velopwl-desktop -p velopwl-server -p velopwl-mcp
 ./target/release/VeloPWL
 # Browser
 ./target/release/velopwl-server --host 127.0.0.1 --port 3001 --static-dir web/dist
 ```
 
-### 2. Modern Web EDA Workbench (`web/` + `velopwl-server`)
-- **CAD-Grade Free-Drawing Schematic Editor**:
-  - Rotate (`R` 90°), Horizontal/Vertical Mirror (`X`/`Y`), 16px Snap-to-Grid, Marquee Box-Select (`Shift+drag` or Box-Select toggle), Alignment & Equal Distribution (`left`, `top`, `center-x/y`, `dist-x/y`), Batch Move, Copy/Paste (`Ctrl+C`/`Ctrl+V`, `Ctrl+D`), and Batch Delete (`Delete`).
-  - **Wireless Net Labels & Global Power Ports (`Element::NetLabel`)**: Place `Flag`, `VCC`, `GND`, `IN`, `OUT` ports to connect distant nodes cleanly without cross-canvas wires.
-  - **Smart Obstacle-Avoiding, Track-Allocated Orthogonal Routing (`autoRouter.ts` + `OrthogonalEdge`)**: Sugiyama barycenter control-stage ordering, dedicated non-overlapping Central & Lower routing corridors (`16px` track spacing), automatic SVG bridge jump arcs at perpendicular different-net crossings, one-click **`智能重排`**, plus manual draggable midpoint handles (`wireOffsets`).
-  - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation on a flattened netlist.
-  - **Bidirectional SIMetrix/SIMPLIS (`.sxsch` / `.sxcmp` / `.wxsch`) & SPICE/LTspice Export**: Import real SIMetrix/SIMPLIS schematics & `.sxcmp` component modules (supporting both `Netnames` and geometric wire Union-Find reconstruction + automatic parallel-cap ESR regularization), and export to `.sxsch`, `.sxcmp`, `.wxsch`, SPICE `.cir`, or LTspice `.asc` (`export_netlist`).
-  - Crisp vertical-GND shunt symbols, T-junction solder dots, 28+ power/port/control/logic symbols, Undo/Redo, SVG vector export, and local project library.
-- **Spec-to-Circuit Power Design Wizard & Engineering Review Reports**:
-  - Enter electrical specs (`Vin / Vout / Iout / fsw / Ripple / Phase Margin / Load Step`) → automatically selects topology (`Buck`/`Boost`/`Flyback`), sizes $L/C/\text{ESR}/\text{DCR}$, synthesizes closed-loop Type II/III compensation + Op-Amp RC BOM, and runs full POP + Bode + Stability + Load Step + Monte Carlo sign-off (`synthesize_converter`).
-  - One-click **Engineering Design Review Report** (`generate_design_report`) exporting both Markdown (`.md`) and self-contained print-ready HTML/PDF with embedded schematic SVG, sign-off scorecard, and power + RC BOMs.
-- **Multi-Pane Oscilloscope, Bode & Stability Dock**:
-  - Split/merge synchronized `uPlot` panes, voltage/current/signal probe tool (`P`), waveform math calculator (`ƒx`), A/B dual cursors, FFT spectrum view, and CSV export.
-  - **Interactive Bode Pole-Zero Designer & Live Op-Amp RC Preview**: Secondary menu in the Bode tab supporting Type I/II/III switching, clicking directly on the Bode plot to place `f_ugf / fz1 / fp1 / fz2 / fp2`, live green dashed overlay of predicted compensated loop gain $T_{\text{new}}(s)$, live SVG Op-Amp RC circuit & component value preview, and one-click Apply to the schematic's single `COMP` module.
-  - **POP-Seeded Dynamic Step Verifier**: POP-seeded Load Step & Line Step transient test with automated undershoot, overshoot, settling time, recovery excursion, and peak inductor current metrics.
-- **Live AI Agent (Env API Key Auto-Detection) & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent backed by a secure server proxy (`/api/llm/chat`) that automatically detects OS environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `VELOPWL_LLM_API_KEY`, etc.) and supports `$ENV_VAR` references without leaking secrets to the browser. Both the built-in Agent and external MCP clients share **a common tool registry**.
+### Built-in Agent and external MCP clients
+
+The built-in Agent edits a private draft via `/api/agent/pi/stream`. Model settings accept environment variable references such as `$OPENAI_API_KEY`. When you use a remote model, the selected provider receives your instruction, recent chat context and relevant circuit data. The browser stores up to 160 recent messages per conversation locally for the current origin. Reloading restores chat history. Pending drafts live only in memory.
+
+External MCP clients can edit the live canvas directly. If an incoming change conflicts with unsaved local edits, you can accept or ignore it.
+
+#### MCP Configuration (`mcpServers` — 29 Tools)
+
+Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so MCP commands draw and simulate live on the open web canvas):
+
+```json
+{
+  "mcpServers": {
+    "velopwl": {
+      "command": "%LOCALAPPDATA%\\VeloPWL\\velopwl-mcp.exe",
+      "args": [],
+      "env": {
+        "VELOPWL_SERVER_URL": "http://127.0.0.1:3001"
+      }
+    }
+  }
+}
+```
+
+> When building from source, replace `command` with `<repo>/target/release/velopwl-mcp.exe` (or copy the auto-detected path directly from `Agent → Model & MCP` in the UI).
+
+**MCP tools (29)**
+
+- **Live Canvas & Schematic (13)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `set_regions`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
+- **Simulation, Design & Export (16)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `run_step_response`, `synthesize_converter`, `generate_design_report`, `export_netlist`, `import_model`
 
 ---
 
@@ -109,57 +186,9 @@ cargo build --release -p velopwl-desktop -p velopwl-server
 | `m9` | Unified Type I/II/III Compensator + interactive Bode pole-zero RC designer, saturating inductor, switching/$C_{\text{oss}}$ loss, unified Human/AI tools (`design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`) | PASS |
 | `m10` | Zero-startup POP-seeded Load Step & Line Step transient verifier (`run_step_response`) + 4-tab Analysis Dialog | PASS |
 | `m11` | CAD-grade schematic editor (rotate/mirror, marquee multi-select, copy/paste, NetLabel/Power ports, orthogonal wire waypoint drag, collapsible hierarchical Subcircuit macros + local library, 25 unified MCP/Agent tools) | PASS |
-| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution, Sugiyama + track-allocated corridor orthogonal router with bridge arcs, bidirectional SIMetrix/SIMPLIS (`.sxsch`/`.sxcmp`/`.wxsch`) & SPICE/LTspice export, OS env-var API key auto-detection proxy, 29 unified MCP/Agent tools | PASS |
+| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution, Sugiyama + track-allocated corridor orthogonal router with bridge arcs, bidirectional SIMetrix/SIMPLIS (`.sxsch`/`.sxcmp`/`.wxsch`) & SPICE/LTspice export, OS env-var API key auto-detection proxy, 29 MCP tools | PASS |
 
 Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
-
----
-
-## Quick Start
-
-### 0. Windows Release Installer & Remote Auto-Update (Recommended)
-
-Download **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`** from [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases):
-- Installs cleanly per-user into `%LOCALAPPDATA%\VeloPWL` (no admin/UAC required) with Start Menu & optional Desktop shortcuts and uninstaller.
-- In-app updates require a pinned Ed25519 key and a valid signature binding the platform, version and ZIP digest. Use manual installation for builds without a key or a verified signature.
-- Build a release installer locally: `pwsh -File packaging/build-release.ps1` (produces `.exe` installer, portable `.zip`, `manifest.json`, and `SHA256SUMS.txt` under `dist-release/`).
-
-### 1. Build & Launch from Source (One-Command Single Process)
-
-```powershell
-cargo build --release -p velopwl-server -p velopwl-mcp
-rustup target add wasm32-unknown-unknown
-npm --prefix web ci
-npm --prefix web run build
-.\target\release\velopwl-server.exe --host 127.0.0.1 --port 3001 --static-dir web\dist
-```
-
-Open `http://127.0.0.1:3001` once `velopwl-server` prints `VELOPWL_SERVER_LISTENING`.  
-For frontend hot-reload development: run `npm run dev` inside `web/` (Vite proxies `/api` and `/ws` to `127.0.0.1:3001`).
-
-### 2. MCP Configuration (`mcpServers` — 29 Tools)
-
-Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so MCP commands draw and simulate live on the open web canvas):
-
-```json
-{
-  "mcpServers": {
-    "velopwl": {
-      "command": "%LOCALAPPDATA%\\VeloPWL\\velopwl-mcp.exe",
-      "args": [],
-      "env": {
-        "VELOPWL_SERVER_URL": "http://127.0.0.1:3001"
-      }
-    }
-  }
-}
-```
-
-> When building from source, replace `command` with `<repo>/target/release/velopwl-mcp.exe` (or copy the auto-detected path directly from `Agent → Model & MCP` in the UI).
-
-**Exposed 29 MCP & Live Agent Tools**:
-- **Live Canvas & Schematic (13)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `set_regions`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
-- **Simulation, Design & Export (16)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `run_step_response`, `synthesize_converter`, `generate_design_report`, `export_netlist`, `import_model`
 
 ---
 
