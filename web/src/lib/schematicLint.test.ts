@@ -1,3 +1,6 @@
+import { checkedReflow, solvePlacement } from "./placement.ts";
+import { Position } from "@xyflow/react";
+import { computeOrthogonalWaypoints, polylineHitsObstacles, polylineToSvgPath } from "./autoRouter.ts";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -5,6 +8,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { duplicateElementsInCircuit, outputDiagnostics, connectElementPins, disconnectEdgeInCircuit, insertLoopBodeKit, renameElementId, renameNetLabel } from "./circuitEdit.ts";
 import { buildCircuitGraph, reflowCircuit, pinWorldPos } from "./circuitLayout.ts";
+import { inspectDraft, reviewDraft, type DraftProposal } from "./agentDraft.ts";
+import { fitRegions, suggestRegions } from "./regions.ts";
 import { collectGraphWireYs, lintCircuitSchematic } from "./schematicLint.ts";
 import { WIZARD_BOOST, WIZARD_BUCK, WIZARD_FLYBACK } from "./wizardFixtures.ts";
 import type { CircuitIR } from "../types.ts";
@@ -45,6 +50,110 @@ function assertClean(label: string, circuit: CircuitIR) {
 
 describe("schematic lint gate", () => {
   const examples = loadExamples();
+
+  it("ranks placements without mutating the input, and applies the selected checked candidate", () => {
+    const base = examples.find(e => e.id.includes("m1_buck_12v5v_ccm"))!.circuit;
+    const input = structuredClone(base);
+    const args = {id:"L1",anchor:"S1",direction:"below"} as const;
+    const result = solvePlacement(input,{name:"find_placement",args});
+    assert.equal(result.candidates?.length,3);
+    for (const [i,option] of result.candidates!.entries()) {
+      const chosen = solvePlacement(input,{name:"place_relative",args:{...args,candidate:i+1}});
+      assert.deepEqual(chosen.moves,option.moves);
+      const [move] = option.moves;
+      assert.ok(move.y >= 184);
+      assert.equal(move.x,192);
+      const next = {...input,layout:{...input.layout,L1:{x:move.x,y:move.y}}};
+      assert.equal(lintCircuitSchematic(next).pass,true);
+      const g = buildCircuitGraph(next,{},null,null,"select",new Set(),null,true,false,false,null);
+      assert.equal(g.edges.filter(e => [e.source,e.target].includes("L1") && e.data?.netName==="sw").length,1);
+    }
+    assert.deepEqual(input,base);
+    assert.deepEqual(solvePlacement(input,{name:"place_relative",args:{...args,direction:"right"}}).moves,[]);
+    for (const bad of [{...args,anchor:"missing"},{...args,candidate:4},{...args,anchor:"L1"}]) {
+      assert.ok(solvePlacement(input,{name:"place_relative",args:bad}).blocked);
+    }
+  });
+
+  it("optimizes collisions, preserves pinned parts and refuses an impossible placement", () => {
+    const base = examples.find(e => e.id.includes("m1_buck_12v5v_ccm"))!.circuit;
+    const layout = {...base.layout,L1:{x:560,y:64},C1:{x:648,y:96,pinned:true}};
+    const bad = {...base,layout};
+    const optimize = {name:"optimize_layout",args:{}} as const;
+    const repaired = solvePlacement(bad,optimize);
+    assert.deepEqual(repaired.moves,[{id:"L1",x:512,y:56}]);
+    assert.deepEqual(reflowCircuit(bad).layout?.C1,layout.C1);
+    const locked = {...bad,layout:{...layout,L1:{...layout.L1,pinned:true}}};
+    assert.equal(solvePlacement(locked,optimize).blocked,true);
+    assert.equal(checkedReflow(locked),null);
+    const pinInsideAuto = {...base,layout:{...base.layout,C1:{x:512,y:56,pinned:true}}};
+    const adjusted = checkedReflow(pinInsideAuto);
+    assert.ok(adjusted);
+    assert.equal(lintCircuitSchematic(adjusted).overlaps,0);
+    assert.deepEqual(adjusted.layout?.C1,pinInsideAuto.layout.C1);
+    const raised = checkedReflow({...base,layout:{C1:{x:528,y:64,pinned:true}}})!;
+    const graph = buildCircuitGraph(raised,{},null,null,"select",new Set(),null,true,false,false,null);
+    const outputs = graph.edges.filter(e => e.data?.netName==="vout" && [e.source,e.target].includes("L1"));
+    assert.equal(outputs.length,1);
+    assert.equal(lintCircuitSchematic(raised).penetrations,0);
+    assert.ok(solvePlacement(locked,{name:"place_relative",args:{id:"L1",anchor:"S1",direction:"right"}}).blocked);
+    const check = reviewDraft({circuit:locked,overrides:{},generation:1},
+      {circuit:base,changed:["layout"],valid:true,diagnostics:[]});
+    assert.ok(check.blocked && check.newIssues.some(i => i.includes("已固定")));
+    assert.deepEqual(solvePlacement(base,optimize).moves,[]);
+  });
+
+  it("keeps reflow available on all bundled circuits", () => {
+    for (const {circuit,id} of examples) assert.ok(checkedReflow(circuit),id);
+  });
+
+  it("routes past staggered obstacles and blocked corridors without moving pins", () => {
+    const boxes = [{id:"A",x:48,y:-80,w:40,h:96},{id:"B",x:112,y:-16,w:40,h:96}];
+    for (const reverse of [true,false]) {
+      const x = reverse ? 200 : 0, end = 200-x;
+      const side = reverse ? Position.Left : Position.Right;
+      const other = reverse ? Position.Right : Position.Left;
+      const route = computeOrthogonalWaypoints(x,0,end,0,side,other,"src","dst",0,boxes,0);
+      assert.deepEqual(route.pts[0],{x,y:0});
+      assert.deepEqual(route.pts.at(-1),{x:end,y:0});
+      assert.equal(polylineHitsObstacles(route.pts,boxes,new Set()),false);
+      assert.ok(route.pts.length <= 8);
+      assert.ok(route.pts.every((p,i) => !i || p.x === route.pts[i-1].x || p.y === route.pts[i-1].y));
+    }
+    const manual = computeOrthogonalWaypoints(3,5,199,5,Position.Right,Position.Left,"a","b",24,boxes);
+    assert.deepEqual(manual.pts[0],{x:3,y:5});
+    assert.deepEqual(manual.pts.at(-1),{x:199,y:5});
+    assert.equal(manual.handleY,29);
+  });
+
+  it("keeps gate clear after L1 is dragged onto the closed-loop control lane", () => {
+    const base = examples.find(e => e.id.includes("closed_loop"))!.circuit;
+    const next = {...base, layout:{...base.layout,L1:{x:528,y:160}}};
+    const id = "sig-gate-CMP-S1-0";
+    const original = collectGraphWireYs(base).get(id)!;
+    const routed = collectGraphWireYs(next).get(id)!;
+    assert.ok(original.includes(208));
+    assert.ok(!routed.includes(208));
+    assert.deepEqual([routed[0],routed.at(-1)],[original[0],original.at(-1)]);
+    assert.equal(lintCircuitSchematic(next,"shift").penetrations,0);
+    assert.deepEqual(collectGraphWireYs(base).get(id),original);
+  });
+
+  it("draws bridges only over routed spans of other nets", () => {
+    const base = examples.find(e => e.id.includes("m1_buck_12v5v_ccm"))!.circuit;
+    const graph = (c:CircuitIR) => buildCircuitGraph(c,{},null,null,"select",new Set(),null,true,false,false,null);
+    const initial = graph(base);
+    const rail = initial.edges.find(e => e.source === "L1" && e.data?.netName === "vout")!;
+    const shifted = graph({...base, wireOffsets:{[rail.id]:-48}});
+    const previous = initial.edges[0].data!.verticalCrossings!;
+    const spans = shifted.edges[0].data!.verticalCrossings!;
+    const added = spans.find(v => v.net === "vout" && !previous.some(p => p.x === v.x && p.y1 === v.y1 && p.y2 === v.y2))!;
+    assert.ok(added);
+    const y = (added.y1+added.y2)/2;
+    const wire = [{x:added.x-32,y},{x:added.x+32,y}];
+    assert.match(polylineToSvgPath(wire,[added],"sw"),/A 5 5/);
+    assert.doesNotMatch(polylineToSvgPath(wire,[added],"vout"),/A 5 5/);
+  });
 
   for (const reversed of [false, true]) {
     it(`keeps a parallel resistor off the main rail (reversed=${reversed})`, () => {
@@ -188,7 +297,21 @@ describe("schematic lint gate", () => {
     const vac = kit.elements.find((e) => e.kind === "ac_source");
     assert.ok(bp && vac, "kit inserts VAC and BP");
     const bpEdges = graph.edges.filter((e) => e.source === bp!.id || e.target === bp!.id);
-    assert.ok(bpEdges.length >= 2, "bode_probe num/den wires are present");
+    assert.equal(bpEdges.length, 2);
+    const byId = (id: string) => graph.nodes.find(n => n.id === id)!;
+    assert.equal(byId(bp.id).position.x, byId(vac.id).position.x);
+    assert.equal(pinWorldPos(byId(vac.id), "pin:n").side, "left");
+    assert.equal(pinWorldPos(byId(vac.id), "pin:p").side, "right");
+    const den = bpEdges.find(e => e.targetHandle === "pin:den-tgt")!;
+    const tap = byId(den.source);
+    assert.equal(den.sourceHandle, "left");
+    assert.equal(pinWorldPos(tap, "left").y, pinWorldPos(byId(bp.id), "pin:den").y);
+    assert.ok(graph.edges.some(e => e.source === vac.id && e.target === tap.id && e.targetHandle === "top-tgt"));
+    assert.ok(graph.edges.some(e => e.source === tap.id && e.sourceHandle === "bottom"));
+    assert.ok(bpEdges.every(e => e.data?.corridorY === undefined));
+    const reset = reflowCircuit(kit);
+    assert.deepEqual(reset.elements, kit.elements);
+    assert.equal(reset.layout?.[vac.id].flipX, true);
     assert.ok(
       bpEdges.every((e) => String(e.targetHandle ?? "").startsWith("pin:num") || String(e.targetHandle ?? "").startsWith("pin:den") || e.source.startsWith("__junc_") || e.target.startsWith("__junc_")),
       "bode_probe uses mapped num/den handles"
@@ -256,6 +379,58 @@ describe("schematic lint gate", () => {
       const track = nodes.find(n => n.id === drop.source)!.position.x + 8;
       assert.ok(track < move.C1.x || track > move.C1.x + 48);
     }
+  });
+
+  it("fits functional frames, strictly nests children, and suppresses conflicting rectangles", () => {
+    const base = examples.find(e => e.id.includes("closed_loop"))!.circuit;
+    const kit = insertLoopBodeKit(base).circuit;
+    const {nodes} = buildCircuitGraph(kit, {}, null, null, "select", new Set(), null, true, false, false, null);
+    const auto = suggestRegions(nodes);
+    assert.equal(auto.length, 3);
+    const child = {id:"filter", name:"输出滤波", members:["L1","C1"]};
+    const {frames, hidden} = fitRegions([...auto,child],nodes);
+    assert.deepEqual(hidden, []);
+    const a = frames.find(f => f.region.name === "功率级")!;
+    const b = frames.find(f => f.id === "filter")!;
+    assert.ok(a.x < b.x && a.y < b.y && a.x+a.w > b.x+b.w && a.y+a.h > b.y+b.h);
+    const conflict = {id:"conflict", name:"冲突", members:["D1","R1"]};
+    const rejected = fitRegions([child,conflict],nodes);
+    assert.equal(rejected.frames.length,1);
+    assert.equal(rejected.conflicts[0].with,child.id);
+    const moved = nodes.map(n => n.id === "BP1" ? {...n, position:{x:300,y:120}} : n);
+    assert.ok(fitRegions(auto,moved).hidden.length > 0);
+    assert.equal(fitRegions(auto,nodes).frames.length,3);
+    const renamed = renameElementId({...kit, regions:[child]}, "C1","COUT");
+    assert.deepEqual(renamed?.regions?.[0].members,["L1","COUT"]);
+  });
+
+  it("reviews Agent changes against the editor snapshot and blocks new collisions", () => {
+    const circuit = examples.find(e => e.id.includes("m1_buck_12v5v_ccm"))!.circuit;
+    const base = {circuit, generation:1, overrides:{Load:2}};
+    const regions = [{id:"filter", name:"滤波", members:["L1","C1"]}];
+    const proposal: DraftProposal = {changed:["regions"], circuit:{...circuit, regions},
+      valid:true, diagnostics:[]};
+    const review = reviewDraft(base, proposal);
+    assert.equal(review.blocked,false);
+    assert.equal(review.next.parameters.Load,2);
+    assert.equal(review.next.elements,circuit.elements);
+    assert.equal(review.layoutOnly,true);
+    assert.equal(reviewDraft(base,{...proposal,valid:false}).blocked,true);
+    const collision = reviewDraft(base,{...proposal,changed:["layout","regions"],
+      circuit:{...proposal.circuit,layout:{...circuit.layout,L1:{x:560,y:64}}}});
+    assert.ok(collision.blocked && collision.newIssues.some(i => i.includes("重叠")));
+    const inspection = inspectDraft(base,null,true);
+    assert.equal(inspection.blocked,false);
+    const inductor = inspection.parts.find(p => p.id === "L1")!;
+    assert.deepEqual(inductor.nets,["sw","vout"]);
+    assert.equal(inductor.bounds.length,4);
+    const feedback = inspectDraft(base,{...proposal,changed:["layout","regions"], circuit:collision.next},false);
+    assert.ok(feedback.blocked && feedback.parts.some(p => p.id === "C1"));
+    assert.ok(!feedback.issues.some(s => s.includes("穿过 D1")));
+    assert.ok(feedback.issues.some(s => s.includes("穿过 C1")));
+    const cleared = reviewDraft({...base,circuit:review.next},{...proposal,circuit});
+    assert.equal(cleared.next.regions,undefined);
+    assert.equal(review.next.regions,regions);
   });
 
   it("example display names drop milestone prefixes", () => {

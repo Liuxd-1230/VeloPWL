@@ -25,6 +25,7 @@ pub struct PtcExecutionOutput {
     pub result: Value,
     pub logs: Vec<String>,
     pub tool_calls: Vec<String>,
+    pub converged: Option<bool>,
     pub elapsed_ms: f64,
     pub error: Option<String>,
 }
@@ -137,6 +138,7 @@ pub fn execute_ptc_blocking(state: AppState, code: String) -> PtcExecutionOutput
                 result: Value::Null,
                 logs: vec![],
                 tool_calls: vec![],
+                converged: None,
                 elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
                 error: Some(format!("PTC sandbox recovered from internal panic: {msg}")),
             }
@@ -148,6 +150,7 @@ fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecution
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let tool_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let solver_status = Arc::new(Mutex::new(None::<bool>));
     let mut ctx = Context::default();
     ctx.runtime_limits_mut().set_loop_iteration_limit(200_000);
     ctx.runtime_limits_mut().set_recursion_limit(64);
@@ -156,9 +159,20 @@ fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecution
     let call_tool = {
         let state = state.clone();
         let tool_calls = tool_calls.clone();
+        let solver_status = solver_status.clone();
         move |name: &str, args: Value| -> Result<Value, String> {
+            if velopwl_core::cancellation::Token::current().is_some_and(|t| t.cancelled()) {
+                return Err("task cancelled".into());
+            }
+            if name == "run_ptc" {
+                return Err("nested PTC is not supported".into());
+            }
             tool_calls.lock().unwrap().push(name.to_string());
             let v = crate::execute_canvas_tool_sync(&state, name, &args)?;
+            if let Some(ok) = crate::agent_draft::convergence(&v) {
+                let mut status = solver_status.lock().unwrap();
+                *status = Some(ok && status.unwrap_or(true));
+            }
             Ok(summarize_sim_value(v))
         }
     };
@@ -417,6 +431,7 @@ fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecution
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
     let out_logs = logs.lock().unwrap().clone();
     let out_calls = tool_calls.lock().unwrap().clone();
+    let converged = *solver_status.lock().unwrap();
 
     match eval_res {
         Ok(js_val) => PtcExecutionOutput {
@@ -424,6 +439,7 @@ fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecution
             result: js_to_json(&js_val, &mut ctx),
             logs: out_logs,
             tool_calls: out_calls,
+            converged,
             elapsed_ms,
             error: None,
         },
@@ -432,6 +448,7 @@ fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecution
             result: Value::Null,
             logs: out_logs,
             tool_calls: out_calls,
+            converged,
             elapsed_ms,
             error: Some(err.to_string()),
         },

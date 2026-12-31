@@ -13,6 +13,7 @@ import type { CircuitIR } from "../types";
 
 export interface LintIssue {
   code: string;
+  ids?: string[];
   message: string;
 }
 
@@ -23,6 +24,7 @@ export interface SchematicLintReport {
   offGrid: number;
   crossings: number;
   bends: number;
+  wireLength: number;
   aspect: number;
   pass: boolean;
 }
@@ -98,7 +100,7 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
       if (boxesOverlap(boxes[i], boxes[j], 1)) {
         overlaps += 1;
         issues.push({
-          code: "overlap",
+          code: "overlap", ids:[boxes[i].id, boxes[j].id],
           message: `${label}: ${boxes[i].id} overlaps ${boxes[j].id}`,
         });
       }
@@ -179,7 +181,7 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
         if (segmentHitsBox(a.x, a.y, b.x, b.y, box)) {
           penetrations += 1;
           issues.push({
-            code: "wire-through-body",
+            code: "wire-through-body", ids:[box.id, edge.source, edge.target],
             message: `${label}: ${edge.id} (${edge.data?.netName}) penetrates ${box.id}`,
           });
         }
@@ -228,6 +230,7 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
     offGrid,
     crossings,
     bends,
+    wireLength: segs.reduce((sum,s) => sum + Math.abs(s.x2-s.x1) + Math.abs(s.y2-s.y1),0),
     aspect,
     pass: hard.length === 0 && overlaps === 0 && penetrations === 0 && offGrid === 0 && handleMismatches === 0,
   };

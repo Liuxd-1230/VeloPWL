@@ -57,6 +57,11 @@ if (Test-Path (Join-Path $Root "plugins")) {
     Copy-Item -Recurse (Join-Path $Root "plugins") (Join-Path $StageRoot "plugins")
 }
 
+New-Item -ItemType Directory -Force -Path (Join-Path $StageRoot "docs") | Out-Null
+foreach ($doc in @("agent-drafts.md", "schematic-regions.md")) {
+    Copy-Item (Join-Path $Root "docs/$doc") (Join-Path $StageRoot "docs")
+}
+
 # 4. Create Portable / Auto-Update Payload ZIP
 $ZipName = "VeloPWL-$Tag-windows-x86_64.zip"
 $ZipPath = Join-Path $OutDir $ZipName
@@ -106,7 +111,7 @@ $Manifest = [ordered]@{
     tag = $Tag
     published_at = $PublishedAt
     release_url = "https://github.com/$Repo/releases/tag/$Tag"
-    notes = "VeloPWL $Tag — 改进原理图布线和撤销、SPICE 回导、LTspice 与 SIMPLIS 导出，修复轻载阶跃与设计向导仿真问题，新增蒙特卡洛失败诊断。"
+    notes = "VeloPWL $Tag — 新增 Agent 对话历史与可选用量栏，切换图纸保留对话，支持草稿审核、稳态调参、器件固定与原理图分区。"
     windows_x86_64 = [ordered]@{
         name = $ZipName
         url = "$BaseDl/$ZipName"

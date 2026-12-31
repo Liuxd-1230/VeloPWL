@@ -1,7 +1,7 @@
 import type { Edge, Node } from "@xyflow/react";
-import { MarkerType } from "@xyflow/react";
+import { MarkerType, type Position } from "@xyflow/react";
 import type { CircuitElement, CircuitIR, ProbeChannel, SimMetrics, SubcircuitGroup } from "../types";
-import { TrackAllocator, type RouteBox } from "./autoRouter";
+import { computeOrthogonalWaypoints, TrackAllocator, type RouteBox } from "./autoRouter";
 import { isShuntToGround, LOGIC_KINDS } from "./circuitEdit";
 import { effectiveParams, formatSI, resolveNumExpr } from "./format";
 import { computeSubcircuitBoundaryPorts } from "./subcircuits";
@@ -477,6 +477,13 @@ export function reflowCircuit(circuit: CircuitIR): CircuitIR {
   for (const [id, {reversed}] of parallelBranches(circuit)) {
     if (reversed) layout[id] = { flipX: true };
   }
+  for (const probe of circuit.elements.filter(e => e.kind === "bode_probe")) {
+    const source = circuit.elements.find(e => e.id === probe.source && e.kind === "ac_source");
+    if (source && source.n === probe.num && source.p === probe.den) layout[source.id] = { flipX: true };
+  }
+  for (const [id,entry] of Object.entries(circuit.layout ?? {})) {
+    if (entry.pinned) layout[id] = entry;
+  }
   return { ...circuit, layout, wireOffsets: {} };
 }
 
@@ -771,17 +778,24 @@ export function buildCircuitGraph(
       .filter((e) => isControlElement(e) && e.kind !== "ac_source" && e.kind !== "bode_probe")
       .map((e) => positions.get(e.id)?.x ?? 0)
   );
-  for (const el of circuit.elements) {
-    if (el.kind === "ac_source") {
-      positions.set(el.id, { x: snapToGrid(rightPower + 192), y: RAIL_Y - HORIZ_CENTER_OFFSET });
+  // Keep measurement pairs in their own column, outside the gate return.
+  const kitX = snapToGrid(Math.max(rightPower, maxCtrlX) + COL_STEP);
+  const sources = circuit.elements.filter(e => e.kind === "ac_source");
+  const probes = circuit.elements.filter(e => e.kind === "bode_probe");
+  const paired = new Map<string, string>();
+  sources.forEach((source, index) => {
+    const x = kitX + index * 240;
+    positions.set(source.id, { x, y: RAIL_Y - HORIZ_CENTER_OFFSET });
+    const probe = probes.find(p => p.source === source.id && p.num === source.n && p.den === source.p);
+    if (probe) {
+      paired.set(probe.id, source.id);
+      positions.set(probe.id, { x, y: RAIL_Y - HORIZ_CENTER_OFFSET + 112 });
     }
-    if (el.kind === "bode_probe") {
-      positions.set(el.id, {
-        x: snapToGrid(Math.max(rightPower, maxCtrlX) + 192),
-        y: controlTop - HORIZ_CENTER_OFFSET,
-      });
-    }
-  }
+  });
+  probes.filter(p => !paired.has(p.id)).forEach((p, i) =>
+    positions.set(p.id, { x: kitX + (sources.length + i) * 240, y: controlTop - HORIZ_CENTER_OFFSET }));
+  const kitSources = new Set(paired.values());
+  const flipped = (id: string) => circuit.layout?.[id]?.flipX ?? kitSources.has(id);
 
   // Helper to get current placed position of an element (transient drag > persisted layout > auto-layout)
   const posOf = (id: string): { x: number; y: number } => {
@@ -859,6 +873,7 @@ export function buildCircuitGraph(
     nodes.push({
       id: el.id,
       type: "circuit",
+      className: lay?.pinned ? "auto-pinned" : undefined,
       position: pos,
       selected: isNodeSelected(el.id),
       data: {
@@ -871,7 +886,7 @@ export function buildCircuitGraph(
         isGrounded: pins.isGrounded,
         isVerticalGnd,
         rot: lay?.rot ?? 0,
-        flipX: !!lay?.flipX,
+        flipX: flipped(el.id),
         flipY: !!lay?.flipY,
         hasOverride,
         cleanSchematic,
@@ -1029,7 +1044,32 @@ export function buildCircuitGraph(
   };
 
   for (const [netName, members] of netMembers.entries()) {
-    if (members.length < 2) continue;
+    // A single injection terminal feeds both the B input and feedback.
+    // Put a real junction outside the symbol so they share one visible stem.
+    if (members.length === 1) {
+      const m = members[0];
+      if (!m.isGroup && kitSources.has(m.nodeId) && m.pinHandle === "pin:p" &&
+          flipped(m.nodeId) && !circuit.layout?.[m.nodeId]?.rot) {
+        const p = nodePosOf(m.nodeId);
+        const id = `__junc_${netName}_tap`;
+        const probe = probes.find(bp => paired.get(bp.id) === m.nodeId)!;
+        const bp = nodePosOf(probe.id);
+        const aligned = bp.x === p.x && bp.y > p.y && !collapsedGroupByMember.has(probe.id) &&
+          !circuit.layout?.[probe.id]?.rot && !circuit.layout?.[probe.id]?.flipX;
+        const x = p.x + HORIZ_W + 40, y = (aligned ? bp.y : p.y) + HORIZ_CENTER_OFFSET;
+        const st = makeNetEdgeStyle(netName, false);
+        nodes.push({ id, type:"junction", draggable:false, selectable:false,
+          position:{ x:x-JUNC_SIZE/2, y:y-JUNC_SIZE/2 },
+          data:{netName, isBode:st.isBodeNode, isProbed:st.isNetProbed} });
+        const eid = `net-${netName}-${m.nodeId}-${id}`;
+        addEdge({id:eid, source:m.nodeId, sourceHandle:m.pinHandle, target:id, targetHandle:aligned ? "top" : "left",
+          type:"orthogonal", selected:selectedEdgeId === eid,
+          data:{edgeKind:"net",netName,wireOffset:wireOffsetOf(eid),onWireOffsetChange},
+          style:{stroke:st.stroke,strokeWidth:st.strokeWidth}});
+        netTapNode.set(netName,{id,handle:"bottom"});
+      }
+      continue;
+    }
 
     // Sort left-to-right by X coordinate
     const sorted = [...members].sort((a, b) => canonicalPos(a.nodeId).x - canonicalPos(b.nodeId).x);
@@ -1161,17 +1201,31 @@ export function buildCircuitGraph(
       if (m.isVert) {
         let cx = p.x + VERT_CENTER_X;
         const pinY = snapToGrid(p.y);
+        let jointY = railY;
         // Above the rail, a straight drop would pass through its own target.
         if (pinY < railY) {
           const box = obstacles.find(b => b.id === m.nodeId)!;
           const nearby = obstacles.filter(b => b.y <= railY && b.y + b.h >= pinY);
           const tracks = nearby.flatMap(b => [snapToGrid(b.x - 16), snapToGrid(b.x + b.w + 16)]);
+          // Keep a raised shunt on the outgoing side of a nearby series pin.
+          // Otherwise the rail doubles back through that pin to reach the tap.
+          const series = sorted.find(other => !other.isVert && !other.isGroup &&
+            !circuit.layout?.[other.nodeId]?.rot && !flipped(other.nodeId) &&
+            Math.abs(nodePosOf(other.nodeId).x+HORIZ_W/2-cx) < HORIZ_W/2);
+          const exit = series && nodePosOf(series.nodeId).x;
+          if (series && nodePosOf(series.nodeId).y + HORIZ_CENTER_OFFSET < pinY) jointY = pinY;
+          const penalty = (x:number) => {
+            if (exit === undefined) return 0;
+            if (series?.pinHandle === "pin:n" && x < exit+HORIZ_W+8) return HORIZ_W*2;
+            if (series?.pinHandle === "pin:p" && x > exit-8) return HORIZ_W*2;
+            return 0;
+          };
           cx = tracks
             .filter(x => nearby.every(b => x < b.x || x > b.x + b.w))
-            .sort((a, b) => Math.abs(a - cx) - Math.abs(b - cx))[0] ?? snapToGrid(box.x - 16);
+            .sort((a, b) => Math.abs(a-cx)+penalty(a)-Math.abs(b-cx)-penalty(b))[0] ?? snapToGrid(box.x - 16);
         }
         const jId = `__junc_${netName}_${jIdx++}`;
-        const jPos = customPositions?.[jId] ?? { x: cx - JUNC_SIZE / 2, y: railY - JUNC_SIZE / 2 };
+        const jPos = customPositions?.[jId] ?? { x: cx - JUNC_SIZE / 2, y: jointY - JUNC_SIZE / 2 };
         nodes.push({
           id: jId,
           type: "junction",
@@ -1183,7 +1237,6 @@ export function buildCircuitGraph(
         const dropEid = `net-${netName}-${jId}-${m.nodeId}`;
         const isSel = selectedEdgeId === dropEid;
         const st = makeNetEdgeStyle(netName, isSel);
-        verticalCrossings.push({ x: cx, y1: railY, y2: pinY, net: netName });
         addEdge({
           id: dropEid,
           source: jId,
@@ -1230,7 +1283,6 @@ export function buildCircuitGraph(
           const eid = `net-${netName}-branch-${main.nodeId}-${m.nodeId}`;
           const selected = selectedEdgeId === eid;
           const {stroke, strokeWidth} = makeNetEdgeStyle(netName, selected);
-          verticalCrossings.push({x, y1: railY, y2: p.y + HORIZ_CENTER_OFFSET, net: netName});
           addEdge({ id: eid, source: tap, sourceHandle: "bottom", target: m.nodeId,
             targetHandle: m.pinHandle, type: "orthogonal", selected, interactionWidth: 22,
             data: { edgeKind: "net", netName, wireOffset: wireOffsetOf(eid), onWireOffsetChange },
@@ -1260,7 +1312,7 @@ export function buildCircuitGraph(
       const end = ordered[ordered.length - 1];
       const last = sorted.find(m => m.nodeId === end.nodeId);
       const endsOnLeft = last && !last.isGroup &&
-        (["pin:p", "pin:anode", "pin:p1"].includes(last.pinHandle) !== !!circuit.layout?.[last.nodeId]?.flipX);
+        (["pin:p", "pin:anode", "pin:p1"].includes(last.pinHandle) !== flipped(last.nodeId));
       const joints = ordered.filter(a => a.nodeId.startsWith("__junc_"));
 
       const rightJoint = joints.at(-1);
@@ -1275,7 +1327,9 @@ export function buildCircuitGraph(
             x >= b.x - 8 && x <= b.x + b.w + 8)) return [];
         return [x];
       });
-      const tapX = endsOnLeft && rightJoint
+      const tapX = endsOnLeft && kitSources.has(end.nodeId) && !circuit.layout?.[end.nodeId]?.rot
+        ? nodePosOf(end.nodeId).x - 40
+        : endsOnLeft && rightJoint
         ? gaps.at(-1) ?? snapToGrid((rightJoint.x + nodePosOf(end.nodeId).x) / 2)
         : snapToGrid(railEnd + 128);
       const tapId = `__junc_${netName}_tap`;
@@ -1291,7 +1345,21 @@ export function buildCircuitGraph(
       busAnchors.push({ nodeId: tapId, leftHandle: "left", rightHandle: "right", x: tapX });
       netTapNode.set(netName, { id: tapId, handle: "bottom" });
     }
+    // A series device moved above/below its neighbour must remain a leaf
+    // on this net. Passing the bus through its pin would draw two returns.
     busAnchors.sort((a, b) => a.x - b.x);
+    const joint = busAnchors.find(a => a.nodeId.startsWith("__junc_"));
+    if (joint && busAnchors.length === 3) {
+      const series = busAnchors.filter(a => !a.nodeId.startsWith("__junc_"));
+      if (series.length === 2 && Math.abs(series[0].x-series[1].x)<HORIZ_W) {
+        const onRail = series.find(a => nodePosOf(a.nodeId).y + HORIZ_CENTER_OFFSET === railY);
+        const offRail = series.find(a => nodePosOf(a.nodeId).y + HORIZ_CENTER_OFFSET !== railY);
+        if (onRail && offRail) {
+          const order = [onRail,joint,offRail];
+          busAnchors.splice(0,3,...(joint.x >= onRail.x ? order : order.reverse()));
+        }
+      }
+    }
     for (let i = 0; i < busAnchors.length - 1; i++) {
       const a = busAnchors[i];
       const b = busAnchors[i + 1];
@@ -1411,7 +1479,10 @@ export function buildCircuitGraph(
       if (srcGrp && dstGrp && srcGrp.id === dstGrp.id) return; // internal to collapsed subcircuit
 
       const effSrcId = srcGrp ? srcGrp.id : rawSrc.id;
-      const effSrcHandle = srcGrp ? `port:${sig}` : rawSrc.handle;
+      const probeTee = paired.has(el.id) && sig === el.den && !dstGrp && !srcGrp &&
+        rawSrc.id === `__junc_${sig}_tap` &&
+        placedNodes.get(rawSrc.id)?.position.y === nodePosOf(el.id).y + HORIZ_CENTER_OFFSET - JUNC_SIZE/2;
+      const effSrcHandle = srcGrp ? `port:${sig}` : probeTee ? "left" : rawSrc.handle;
       const effDstId = dstGrp ? dstGrp.id : el.id;
 
       const isGateDrive = el.kind === "pwl_switch";
@@ -1437,7 +1508,12 @@ export function buildCircuitGraph(
       const dp = nodePosOf(effDstId);
       const isBackward = dp.x < sp.x + (effSrcHandle.startsWith("pin:out") ? HORIZ_W + 16 : -16);
       let corridorY: number | undefined;
-      if (isGateDrive || isCurrSense) {
+      const localProbe = paired.has(el.id) && !dstGrp && effSrcId.startsWith("__junc_") &&
+        (targetHandle === "pin:num" ? sp.x < dp.x : sp.x > dp.x + HORIZ_W);
+      if (localProbe) {
+        // The two short sense wires approach opposite sides directly.
+        corridorY = undefined;
+      } else if (isGateDrive || isCurrSense) {
         const lane = midTracks.alloc(sp.x, dp.x, 16);
         corridorY = localCorridorBase(effSrcId, effDstId, false) + lane * 16;
       } else if (isElecFeedback && isBackward && el.kind === "summer" &&
@@ -1477,7 +1553,7 @@ export function buildCircuitGraph(
         selected: isSelected,
         className: isSelected ? "edge-selected" : undefined,
         animated: isGateDrive || isSelected,
-        label: sig,
+        label: localProbe ? undefined : sig,
         interactionWidth: 20,
         data: {
           edgeKind: isElecFeedback ? "net" : "signal",
@@ -1500,6 +1576,22 @@ export function buildCircuitGraph(
     });
   }
 
+  // A detour or manual wire offset can add, move or remove vertical spans.
+  // Derive jump arcs from routed spans, never from nominal rail drops.
+  const endpoints = new Map(nodes.map(n => [n.id,n]));
+  for (const edge of edges) {
+    const src = endpoints.get(edge.source), dst = endpoints.get(edge.target);
+    if (!src || !dst || !edge.data) continue;
+    const a = pinWorldPos(src, edge.sourceHandle), b = pinWorldPos(dst, edge.targetHandle);
+    const {pts} = computeOrthogonalWaypoints(a.x,a.y,b.x,b.y,a.side as Position,b.side as Position,
+      src.id,dst.id,edge.data.wireOffset ?? 0,obstacles,edge.data.corridorY);
+    for (let i=1; i<pts.length; i++) {
+      const u = pts[i-1], v = pts[i];
+      if (u.x === v.x && u.y !== v.y) {
+        verticalCrossings.push({x:u.x,y1:u.y,y2:v.y,net:edge.data.netName});
+      }
+    }
+  }
   return { nodes, edges };
 }
 
@@ -1526,7 +1618,7 @@ export function pinWorldPos(
     return { x: x + VERT_CENTER_X, y, side: "top" };
   }
   if (data.flipX && !data.rot && (handle === "pin:p" || handle === "pin:n") &&
-      ["inductor", "resistor", "capacitor", "pwl_switch"].includes(data.element.kind)) {
+      ["inductor", "resistor", "capacitor", "pwl_switch", "ac_source"].includes(data.element.kind)) {
     const right = handle === "pin:p";
     return {x: right ? x + HORIZ_W : x, y: y + HORIZ_CENTER_OFFSET, side: right ? "right" : "left"};
   }

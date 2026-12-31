@@ -1,6 +1,9 @@
+import { accepted, emptyFields, fingerprint, parseTarget, readCheckpoint, saveCheckpoint, type Checkpoint, type Measurement, type Target } from "../lib/agentTask";
+import { listThreads, saveThread, openThread, deleteThread, selectThread, summarizeUsage, type Thread, type Usage } from "../lib/agentHistory";
+import { SlidersHorizontal, History, Plus, Trash2, ChartNoAxesColumn } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain,
+  ScanEye, Brain,
   Check,
   CheckCircle2,
   Copy,
@@ -23,11 +26,15 @@ import {
   apiLlmSaveConfig,
   apiLlmStatus,
   apiLlmTest,
-  apiPiStream,
+  apiPiStream, submitGeometry,
   type DetectedLlmProvider,
   type ThinkingLevel,
 } from "../api";
-import type { CircuitIR, StabilityReport } from "../types";
+import { solvePlacement } from "../lib/placement";
+import { inspectDraft, reviewDraft, snapshot, type AgentBaseline, type DraftProposal } from "../lib/agentDraft";
+import type { WsUiGuide } from "../lib/ws";
+import type { StabilityReport } from "../types";
+import { DraftPreview } from "./DraftPreview";
 import { RichMarkdown } from "./RichMarkdown";
 
 export interface AgentUiContext {
@@ -55,7 +62,9 @@ export interface AgentUiContext {
 }
 
 interface AgentPanelProps {
-  circuit: CircuitIR | null;
+  baseline: AgentBaseline | null;
+  onApply: (base: AgentBaseline, review: ReturnType<typeof reviewDraft>) => boolean;
+  onGuide: (event: WsUiGuide) => void;
   stability: StabilityReport | null;
   uiContext?: AgentUiContext;
   pendingPrompt?: string | null;
@@ -81,6 +90,10 @@ interface ChatMessage {
   thinking?: string;
   tools?: ToolRunCard[];
   streaming?: boolean;
+  drawing?:string;
+  usage?:Usage[];
+  retryPrompt?: string;
+  tuning?: {base:AgentBaseline; history:Measurement[]; target:Target; confirmed?:boolean; resolved?:"applied"|"discarded"};
   model?: string;
   thinkingLevel?: ThinkingLevel;
 }
@@ -218,13 +231,46 @@ function buildMcpSnippet(mcpExePath: string): string {
 }
 
 export function AgentPanel({
-  circuit,
+  baseline,
+  onApply,
+  onGuide,
   stability,
   uiContext,
   pendingPrompt,
   onPendingPromptConsumed,
   onClose,
 }: AgentPanelProps) {
+  const [pending, setPending] = useState<{
+    target?:Target; base: AgentBaseline; proposal: DraftProposal; review: ReturnType<typeof reviewDraft>; messageId: string; instruction: string;
+  } | null>(null);
+  const [editing,setEditing]=useState(false);
+  useEffect(()=>{setEditing(false);setFields(emptyFields);setSelected("");},[baseline]);
+  const [fields,setFields]=useState(emptyFields);
+  const [selected,setSelected]=useState("");
+  const [checkpoint,setCheckpoint]=useState(readCheckpoint);
+  const [identity,setIdentity]=useState<{base:AgentBaseline;digest:string}>();
+  useEffect(()=>{
+    if (!baseline || !checkpoint || identity?.base===baseline) return;
+    let active=true;
+    void fingerprint(snapshot(baseline)).then(digest=>{ if(active) setIdentity({base:baseline,digest}); }).catch(()=>{});
+    return ()=>{active=false;};
+  },[baseline,checkpoint]);
+  const remember=(cp:Checkpoint|null)=>{saveCheckpoint(cp);setCheckpoint(cp);};
+  const compatible=!!checkpoint && identity?.base===baseline && identity?.digest===checkpoint.digest;
+  const params=baseline ? snapshot(baseline).parameters : {};
+  const keys=Object.keys(params);
+  const param=keys.includes(selected) ? selected : keys.includes("D") ? "D" : keys[0] ?? "";
+  const goal=parseTarget(param,fields);
+  const [preview, setPreview] = useState(false);
+  const stale = pending && pending.base !== baseline;
+  const resolveDraft = (apply: boolean) => {
+    if (!pending) return;
+    if (apply && !onApply(pending.base, pending.review)) return;
+    const note = apply ? pending.review.newDocument ? "已打开新图纸，可撤销。" : "已应用到当前图纸，可撤销。" : "已丢弃草稿，原图未更改。";
+    setMessages(prev => prev.map(m => m.id === pending.messageId ? {...m, tuning:m.tuning ? {...m.tuning,resolved:apply ? "applied" : "discarded"} : undefined, text:m.text+"\n\n"+note} : m));
+    setPreview(false);
+    setPending(null);
+  };
   const [tab, setTab] = useState<"chat" | "config">("chat");
   const [cfg, setCfg] = useState<LlmConfig>(loadLocalLlmConfig);
   const [envProviders, setEnvProviders] = useState<DetectedLlmProvider[]>([]);
@@ -241,7 +287,33 @@ export function AgentPanel({
     text: string;
   } | null>(null);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [initial]=useState(openThread);
+  const [threadId,setThreadId]=useState(initial.id);
+  const [messages, setMessages] = useState<ChatMessage[]>(initial.messages);
+  const [threads,setThreads]=useState<Thread[]|null>(null);
+  const [storeError,setStoreError]=useState(false);
+  const [confirmDelete,setConfirmDelete]=useState("");
+  const lastSaved=useRef<ChatMessage[]>(initial.messages);
+  useEffect(()=>{
+    selectThread(threadId);
+    if (messages===lastSaved.current) return;
+    const persist=()=>{
+      if (saveThread(threadId,messages)) {lastSaved.current=messages;setStoreError(false);}
+      else setStoreError(true);
+    };
+    if(!messages.at(-1)?.streaming){persist();return;}
+    const timer=setTimeout(persist,350);
+    window.addEventListener("pagehide",persist);
+    return ()=>{clearTimeout(timer);window.removeEventListener("pagehide",persist);};
+  },[messages,threadId]);
+  const switchThread=(thread?:Thread)=>{
+    if (running || pending) return;
+    const next=thread?.messages ?? [];
+    lastSaved.current=next;
+    setThreadId(thread?.id ?? crypto.randomUUID());
+    setMessages(next);setThreads(null);setTab("chat");setInput("");setEditing(false);
+    setConfirmDelete("");setStoreError(false);
+  };
   const [input, setInput] = useState("");
   const [ptcMode, setPtcMode] = useState<boolean>(() => {
     try {
@@ -264,6 +336,10 @@ export function AgentPanel({
   const [running, setRunning] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
+  const latestBase = useRef(baseline);
+  latestBase.current = baseline;
+  const inputRef = useRef<HTMLInputElement>(null);
   const msgsEndRef = useRef<HTMLDivElement | null>(null);
 
   const mcpSnippet = useMemo(() => buildMcpSnippet(mcpExePath), [mcpExePath]);
@@ -324,7 +400,7 @@ export function AgentPanel({
 
   useEffect(() => {
     msgsEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, liveStatus]);
+  }, [messages, liveStatus, tab, threads]);
 
   const isLocalOllama = /localhost|127\.0\.0\.1/.test(cfg.baseUrl);
   const isEnvRef = /^\$\{?[A-Za-z0-9_]+\}?$/.test(cfg.apiKey.trim());
@@ -477,8 +553,9 @@ export function AgentPanel({
 
   // Auto-dispatch context-aware guide prompts triggered from anywhere in the workbench
   useEffect(() => {
-    if (!pendingPrompt || running) return;
+    if (!pendingPrompt || running || pending || !baseline) return;
     setTab("chat");
+    setThreads(null);
     if (isConfigured) {
       void handleSend(pendingPrompt);
     } else {
@@ -486,26 +563,36 @@ export function AgentPanel({
     }
     onPendingPromptConsumed?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPrompt, running, isConfigured]);
+  }, [pendingPrompt, running, isConfigured, pending, baseline]);
 
   const handleStop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
   };
 
-  const handleSend = async (raw?: string) => {
-    const text = (raw ?? input).trim();
-    if (!text || running || !isConfigured) return;
-    if (!raw) setInput("");
+  const handleSend = async (raw?: string, retry = false, resume?:Checkpoint) => {
+    const target=resume?.target ?? (retry ? pending?.target : raw===undefined && editing ? goal ?? undefined : undefined);
+    if (editing && raw===undefined && !target) return;
+    const text = (resume?.prompt ?? raw ?? input).trim() || (target ? "按所设范围调整参数" : "");
+    if (!text || running || !isConfigured || !baseline || abortRef.current) return;
+    if (pending && !retry) return;
+    if (retry && (!pending || (!stale && !pending.review.blocked))) return;
+    if (retry) { setPreview(false); setPending(null); }
+    const circuit = snapshot(baseline);
+    if (!raw && !resume) setInput("");
+    setEditing(false);
+    let history=resume?.history ?? [];
 
-    const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: "user", text };
-    const assistantId = `a-${Date.now() + 1}`;
+    const userMsg: ChatMessage = { drawing:circuit.meta?.name, id: `u-${Date.now()}`, role: "user", text: retry ? "根据检查结果重新生成" : text };
+    const assistantId = crypto.randomUUID();
     const assistantInit: ChatMessage = {
       id: assistantId,
       role: "assistant",
       text: "",
       thinking: "",
       tools: [],
+      usage:[],
+      tuning:target ? {base:baseline,history,target} : undefined,
       streaming: true,
       model: cfg.model,
       thinkingLevel: cfg.thinkingLevel,
@@ -521,12 +608,12 @@ export function AgentPanel({
                 .map((t) => `${t.name}(${t.status}${t.summary ? `: ${t.summary}` : ""})`)
                 .join("; ")}]\n`
             : "";
-        return { role: m.role, content: `${toolLog}${m.text}`.trim() };
+        return { role: m.role, content: `${m.drawing ? "[当时图纸 "+m.drawing+"] " : ""}${toolLog}${m.text}`.trim() };
       });
 
     setMessages((prev) => [...prev, userMsg, assistantInit]);
     setRunning(true);
-    setLiveStatus("Pi Harness 连接流式通道…");
+    setLiveStatus("正在连接…");
 
     const uiLines = uiContext
       ? ` Live UI state: layout=${uiContext.viewLayout}, bottomTab=${uiContext.dockTab}, scopeSource=${uiContext.scopeSource}, selectedElement=${uiContext.selectedId ?? "none"}, bodeConfig={mode:${uiContext.acOpts.mode}, acSource:${uiContext.acOpts.sourceId}, bodeProbe:v(${uiContext.acOpts.outputNode}), f:${uiContext.acOpts.fStart}-${uiContext.acOpts.fStop}Hz}, transientCfg={tEnd:${uiContext.transientCfg.tEnd}, hMax:${uiContext.transientCfg.hMax}, windowCycles:${uiContext.transientCfg.windowCycles}}. POP=${uiContext.popSummary ?? "none"}; AC=${uiContext.acSummary ?? "none"}; Transient=${uiContext.transientSummary ?? "none"}; Diagnostics=${uiContext.diagnosticsSummary ?? "none"}.`
@@ -543,31 +630,75 @@ export function AgentPanel({
     };
 
     try {
+      const digest=target ? await fingerprint(circuit) : "";
+      if (resume && digest!==resume.digest) throw new Error("图纸已变化，请重新设置目标");
       await apiPiStream(
         {
           base_url: cfg.baseUrl.trim(),
           model: cfg.model.trim(),
           api_key: cfg.apiKey.trim() || undefined,
           thinking_level: cfg.thinkingLevel,
-          ptc_mode: ptcMode,
+          ptc_mode: target ? false : ptcMode,
+          target,
+          resume_value:resume?.history.at(-1)?.value,
+          geometry_checks:true,
+          circuit,
+          request_id: assistantId,
           history: historySnapshot,
           prompt: text,
           context_summary: contextSummary,
         },
         (ev) => {
+          if (ac.signal.aborted) return;
           switch (ev.type) {
+            case "usage":
+              updateAssistant(m=>({...m,usage:m.usage?.map((r,i)=>i===ev.turn-1 ? ev.stats : r)}));
+              break;
+            case "verifying":
+              setLiveStatus("求解周期稳态…");
+              break;
+            case "measurement": {
+              if (!target) break;
+              const r=ev.report;
+              history=[...history,r].slice(-32);
+              updateAssistant(m=>({...m,tuning:{base:baseline,history,target}}));
+              if (r.param===target.param && r.value>=target.lower && r.value<=target.upper)
+                remember({target,history,digest,prompt:text});
+              setLiveStatus(r.passed ? "核对草稿…" : "调整参数…");
+              break;
+            }
+            case "geometry_check": {
+              let report: unknown;
+              try {
+                if (ev.placement) {
+                  const current = ev.proposal ? reviewDraft(baseline,ev.proposal).next : circuit;
+                  report = solvePlacement(current, ev.placement);
+                } else {
+                  report = inspectDraft(baseline, ev.proposal, ev.detailed);
+                }
+              } catch {
+                report = {error:"Cannot compute layout. Check the draft structure."};
+              }
+              void submitGeometry(ev.ticket, report, ac.signal).catch(() => {
+                if (!ac.signal.aborted && abortRef.current === ac) setLiveStatus("画布检查未送达");
+              });
+              break;
+            }
+            case "ui_guide":
+              if (latestBase.current === baseline) onGuide(ev);
+              break;
             case "agent_start":
-              setLiveStatus(`Pi · ${ev.model} · 思考:${ev.thinking_level}`);
+              setLiveStatus("已连接");
+              break;
+            case "retrying":
+              setLiveStatus("正在重新连接…");
               break;
             case "turn_start":
-              setLiveStatus(ev.turn > 1 ? `第 ${ev.turn} 轮工具协同推理中…` : "流式生成中…");
+              updateAssistant(m=>({...m,usage:[...m.usage ?? [],{input:null,output:null,cached:null,capacity:null}]}));
+              setLiveStatus(ev.turn > 1 ? `处理中 · ${ev.turn}` : "生成中…");
               break;
             case "thinking_delta":
-              setLiveStatus("思考推理中…");
-              updateAssistant((m) => ({
-                ...m,
-                thinking: (m.thinking ?? "") + ev.delta,
-              }));
+              setLiveStatus("思考中…");
               break;
             case "text_delta":
               setLiveStatus("流式输出中…");
@@ -602,7 +733,7 @@ export function AgentPanel({
               updateAssistant((m) => ({
                 ...m,
                 tools: (m.tools ?? []).map((t) =>
-                  t.id === ev.tool_call_id
+                  t.status === "running" && t.id === ev.tool_call_id
                     ? {
                         ...t,
                         status: ev.ok ? "done" : "error",
@@ -618,16 +749,34 @@ export function AgentPanel({
             case "error":
               updateAssistant((m) => ({
                 ...m,
-                text: m.text ? `${m.text}\n\n错误：${ev.message}` : `请求失败：${ev.message}`,
+                text: ev.message,
+                retryPrompt: target ? undefined : pending?.instruction ?? text,
                 streaming: false,
               }));
               break;
             case "agent_end":
+              if (target) {
+                const next=ev.proposal?.circuit.parameters ?? circuit.parameters;
+                const otherKeys=new Set([...Object.keys(next),...Object.keys(circuit.parameters)]);
+                if (ev.request_id!==assistantId || !accepted(target,ev.verification,next)
+                  || !accepted(target,history.at(-1),next)
+                  || (ev.proposal && (ev.proposal.changed.length!==1 || ev.proposal.changed[0]!=="parameters"))
+                  || [...otherKeys].some(k=>k!==target.param && next[k]!==circuit.parameters[k])) {
+                  updateAssistant(m=>({...m,text:"测量与草稿不一致，已停止。",streaming:false}));
+                  break;
+                }
+                remember(null);
+                updateAssistant(m=>({...m,tuning:{base:baseline,history,target,confirmed:true},
+                  text:ev.proposal ? "参数草稿待确认。" : "原图已满足目标。"}));
+              }
+              if (ev.proposal && ev.request_id === assistantId) {
+                setPending({target,base:baseline, proposal:ev.proposal, review:reviewDraft(baseline,ev.proposal), messageId:assistantId, instruction:pending?.instruction ?? text});
+              }
               updateAssistant((m) => ({
                 ...m,
                 text:
                   m.text ||
-                  ((m.tools?.length ?? 0) > 0 ? "已完成画布工具调用与仿真更新。" : "（无输出）"),
+                  (ev.proposal ? "草稿待检查，尚未应用。" : "没有新的图纸改动。"),
                 streaming: false,
               }));
               break;
@@ -639,21 +788,32 @@ export function AgentPanel({
       const aborted = e instanceof DOMException && e.name === "AbortError";
       updateAssistant((m) => ({
         ...m,
-        text: aborted
-          ? m.text
-            ? `${m.text}\n\n（已手动停止生成）`
-            : "已停止生成。"
-          : m.text
-            ? `${m.text}\n\n请求失败：${String(e instanceof Error ? e.message : e)}`
-            : `请求失败：${String(e instanceof Error ? e.message : e)}`,
+        text: aborted ? "已停止" : String(e instanceof Error ? e.message : e),
+        retryPrompt: target ? undefined : pending?.instruction ?? text,
         streaming: false,
       }));
     } finally {
       abortRef.current = null;
       setRunning(false);
       setLiveStatus(null);
-      updateAssistant((m) => ({ ...m, streaming: false }));
+      updateAssistant((m) => ({ ...m, streaming: false, tools:m.tools?.map(t =>
+        t.status === "running" ? {...t, status:"error", summary:"已中断"} : t) }));
     }
+  };
+
+  const retryDraft = () => {
+    if (!pending) return;
+    if (stale) {
+      void handleSend(pending.instruction, true);
+      return;
+    }
+    const reasons = [
+      ...pending.review.newIssues,
+      ...pending.proposal.diagnostics.map(d => d.message),
+      ...pending.review.conflicts.map(c => c.name + "：" + c.reason),
+    ].slice(0, 8);
+    void handleSend("原任务：" + pending.instruction + "\n上次草稿已丢弃。请从原图重新完成完整任务，修正以下问题：\n" +
+      reasons.join("\n"), true);
   };
 
   const handleCopyMcp = () => {
@@ -669,19 +829,23 @@ export function AgentPanel({
           <button
             type="button"
             className={tab === "chat" ? "active" : ""}
-            onClick={() => setTab("chat")}
+            onClick={() => {setThreads(null);setTab("chat");}}
           >
             <Sparkles size={12} /> 对话
           </button>
           <button
             type="button"
             className={tab === "config" ? "active" : ""}
-            onClick={() => setTab("config")}
+            onClick={() => {setThreads(null);setTab("config");}}
           >
             <Settings size={12} /> 模型 & MCP
           </button>
         </div>
 
+        <button className="icon-btn" aria-label="历史对话" title="历史对话" aria-pressed={!!threads}
+          disabled={running || !!pending} onClick={()=>{setConfirmDelete("");setThreads(threads ? null : listThreads());}}><History size={15}/></button>
+        <button className="icon-btn" aria-label="新对话" title="新对话" disabled={running || !!pending}
+          onClick={()=>switchThread()}><Plus size={16}/></button>
         <button
           type="button"
           className="icon-btn"
@@ -693,7 +857,21 @@ export function AgentPanel({
         </button>
       </div>
 
-      {tab === "chat" ? (
+      {storeError && <div role="alert">本地记录未保存，请检查浏览器存储空间。</div>}
+      {threads ? <section className="inspector-body thread-list" aria-label="历史对话">
+        {!threads.length && <p className="muted">暂无历史对话</p>}
+        {threads.map(t=><div key={t.id} className="thread-row">
+          <button className="thread-open" aria-current={t.id===threadId} onClick={()=>switchThread(t)}>
+            <strong>{t.messages[0].text}</strong>
+            <small>{new Date(t.updated).toLocaleString()} · {t.messages.length} 条</small>
+          </button>
+          {confirmDelete===t.id ? <>
+            <button className="btn" onClick={()=>{if(!deleteThread(t.id)){setStoreError(true);return;}
+              if(t.id===threadId) switchThread(); else setThreads(listThreads());}}>删除</button>
+            <button className="btn" onClick={()=>setConfirmDelete("")}>取消</button>
+          </> : <button className="icon-btn" aria-label="删除对话" onClick={()=>setConfirmDelete(t.id)}><Trash2 size={14}/></button>}
+        </div>)}
+      </section> : tab === "chat" ? (
         <div className="agent-chat">
           {!isConfigured ? (
             <div className="agent-setup-card">
@@ -705,7 +883,7 @@ export function AgentPanel({
                 <button
                   type="button"
                   className="btn btn-xs primary"
-                  onClick={() => setTab("config")}
+                  onClick={() => {setThreads(null);setTab("config");}}
                 >
                   <Settings size={11} /> 配置接口
                 </button>
@@ -728,10 +906,11 @@ export function AgentPanel({
                   <div className="agent-empty-stage">
                     <div className="agent-prompts">
                       {[
-                        "🧭 带我快速熟悉 VeloPWL 界面与核心功能",
-                        "🔍 结合当前界面帮我诊断电路与波形",
-                        "📈 波特图扫频和补偿器应该怎么配？",
-                        "⚡ 搭一个 18V→1V 20A 500kHz ACOT Buck",
+                        "优化布局，保留连线和固定位置",
+                        "按功能分区，保留原有连线",
+                        "诊断电路与波形",
+                        "配置波特图与补偿器",
+                        "搭一个 18V→1V 20A 500kHz ACOT Buck",
                       ].map((q) => (
                         <button
                           key={q}
@@ -748,20 +927,14 @@ export function AgentPanel({
 
                 {messages.map((m) => (
                   <div key={m.id} className={`agent-msg ${m.role}`}>
-                    {m.thinking && m.thinking.trim().length > 0 && (
-                      <details className="agent-thinking" open={m.streaming && !m.text}>
-                        <summary>
-                          <Brain size={11} />
-                          <span>{m.streaming && !m.text ? "正在思考…" : "思考过程"}</span>
-                        </summary>
-                        <div className="agent-thinking-body">{m.thinking}</div>
-                      </details>
-                    )}
-
+                    {m.drawing && <small className="muted">{m.drawing}</small>}
                     {m.tools && m.tools.length > 0 && (
-                      <div className="agent-tool-list">
-                        {m.tools.map((t) => (
-                          <div key={t.id} className={`agent-tool-pill ${t.status}`}>
+                      <details className="agent-steps">
+                        <summary>{m.tools.at(-1)?.status === "running" ? "执行中" :
+                          m.tools.at(-1)?.status === "error" ? "检查未通过" : "操作记录"} · {m.tools.length}</summary>
+                        <div className="agent-tool-list">
+                        {m.tools.map((t,i) => (
+                          <div key={i} className={`agent-tool-pill ${t.status}`}>
                             {t.status === "running" ? (
                               <Loader2 size={11} className="spin" />
                             ) : t.status === "done" ? (
@@ -795,9 +968,10 @@ export function AgentPanel({
                             )}
                           </div>
                         ))}
-                      </div>
+                      </div></details>
                     )}
 
+                    {m.tuning && <Measurements task={m.tuning} stale={m.tuning.base!==baseline}/>}
                     <div className="agent-msg-text">
                       {m.role === "assistant" ? (
                         <RichMarkdown content={m.text} />
@@ -805,6 +979,10 @@ export function AgentPanel({
                         m.text
                       )}
                       {m.streaming && <span className="stream-caret" aria-hidden="true" />}
+                      {m.retryPrompt && messages.at(-1) === m && !running && !pending && !input &&
+                        <button className="btn btn-xs" onClick={() => { setInput(m.retryPrompt!); inputRef.current?.focus(); }}>
+                          <RefreshCw size={12}/> 恢复指令
+                        </button>}
                     </div>
                   </div>
                 ))}
@@ -818,7 +996,72 @@ export function AgentPanel({
                 <div ref={msgsEndRef} />
               </div>
 
+              {pending && <section className="agent-review" aria-label="检查草稿">
+                <div className="review-head">
+                  <strong>{stale ? "原图已变化" : pending.review.blocked ? "需要修正" : pending.review.newDocument ? "新图纸 · 待打开" : "待应用"}</strong>
+                  {!stale && <button className="btn" onClick={() => setPreview(true)}><ScanEye size={14}/>对照</button>}
+                </div>
+                {preview && !stale && <DraftPreview review={pending.review} close={() => setPreview(false)}
+                  apply={() => resolveDraft(true)} />}
+                {stale ? <p role="alert">请基于最新图纸重试</p> : <>
+                  {pending.review.blocked && <p className="region-warning" role="alert">{pending.review.reason ?? "拓扑异常"}</p>}
+                  {!pending.review.blocked && <p>{pending.review.changes.join("、")}</p>}
+                  {pending.review.added.length > 0 && <p>新增 {pending.review.added.length} 个元件</p>}
+                  {pending.review.removed.length > 0 && <p className="region-warning">移除 {pending.review.removed.length} 个元件</p>}
+                  {!pending.review.blocked && pending.review.paramChanges.slice(0,2).map(line =>
+                    <p className="numeric" key={line}>{line}</p>)}
+                  {!pending.review.blocked && !pending.review.layoutOnly && <p className="muted">应用后需重新仿真</p>}
+                </>}
+                <details><summary>检查详情</summary>
+                  <p>{pending.proposal.valid ? "拓扑通过" : "拓扑异常"} · 几何预检{pending.review.lint.pass ? "通过" : "有警告"}</p>
+                  {pending.review.diagnostics.map((d,i) => <p key={i} className="region-warning">{d}</p>)}
+                  {pending.review.conflicts.map(c => <p className="region-warning" key={c.id}>{c.name} · {c.reason}</p>)}
+                  {pending.review.added.length > 0 && <p>新增 {pending.review.added.join("、")}</p>}
+                  {pending.review.removed.length > 0 && <p>移除 {pending.review.removed.join("、")}</p>}
+                  {pending.review.paramChanges.map(line => <p className="numeric" key={line}>{line}</p>)}
+                  {pending.review.lint.issues.filter(issue => issue.code !== "aspect").map((issue,i) =>
+                    <p key={i}>{issue.message}</p>)}
+                  {pending.proposal.changed.map(key => <div key={key}>
+                    <b>{key}</b>
+                    <pre>原值 {JSON.stringify(pending.review.before[key] ?? null, null, 2)}</pre>
+                    <pre>新值 {JSON.stringify(pending.review.next[key] ?? null, null, 2)}</pre>
+                  </div>)}
+                </details>
+                <div className="agent-review-actions">
+                  <button className="btn" disabled={running} aria-label="丢弃草稿" onClick={() => resolveDraft(false)}>丢弃</button>
+                  {(pending.review.blocked || stale) && <button className="btn" disabled={running || !isConfigured}
+                    onClick={retryDraft} title={stale ? "基于最新图纸重新生成" : "丢弃这份草稿，将检查结果交给 Agent，从原图重新开始"}>重新生成</button>}
+                  <button className="btn primary" disabled={running || !!stale || pending.review.blocked}
+                    aria-label="应用更改" onClick={() => resolveDraft(true)}>应用</button>
+                </div>
+              </section>}
               <div className="agent-composer-wrap">
+                {!running && !pending && baseline && <div className="tune">
+                  {checkpoint ? <><div>{checkpoint.target.v_min}–{checkpoint.target.v_max} V
+                    {checkpoint.target.ripple_mv && " · ≤ "+checkpoint.target.ripple_mv+" mV"}</div><div className="tune-row">
+                    <span>{compatible ? checkpoint.target.param+" = "+Number(checkpoint.history.at(-1)!.value.toPrecision(7)) : "检查点与图纸不匹配"}</span>
+                    <button className="btn" disabled={!compatible || !isConfigured} onClick={()=>void handleSend(undefined,false,checkpoint)}>继续调参</button>
+                    <button className="btn" onClick={()=>remember(null)}>清除</button>
+                  </div></> : <>
+                    <button className="btn" aria-expanded={editing} onClick={()=>setEditing(!editing)}>
+                      <SlidersHorizontal size={13}/> 稳态调参 {editing ? "−" : "+"}
+                    </button>
+                    {editing && (!keys.length ? <span> 图纸没有可调参数</span> : <>
+                      <div className="tune-row">
+                        <select className="input" aria-label="可调参数" value={param} onChange={e=>{setSelected(e.target.value);setFields({...fields,lower:"",upper:""});}}>
+                          {keys.map(k=><option key={k}>{k}</option>)}
+                        </select>
+                        <span>当前 {Number(params[param]?.toPrecision(7))}</span>
+                      </div>
+                      <div className="tune-grid">{(Object.keys(emptyFields) as (keyof typeof emptyFields)[]).map((key,i)=>
+                        <label key={key}>{["参数下限","参数上限","Vout 下限 · V","Vout 上限 · V","纹波峰峰值 ≤ mV"][i]}
+                          <input className="input" type="number" step="any" placeholder={i===4?"可选":"必填"} value={fields[key]}
+                            onChange={e=>setFields({...fields,[key]:e.target.value})}/>
+                        </label>)}</div>
+                      {!goal && Object.values(fields).slice(0,4).every(Boolean) && <span role="alert">请检查上下限，纹波须大于零</span>}
+                    </>)}
+                  </>}
+                </div>}
                 <div className="agent-composer-controls">
                   {/* Provider-color-coded compact model pill (no redundant "模型" word!) */}
                   <label className="model-chip" title={`切换模型（当前：${cfg.model}）`}>
@@ -868,8 +1111,8 @@ export function AgentPanel({
                   {/* DSH / PTC Programmatic Tool Calling mode toggle */}
                   <button
                     type="button"
-                    className={`ptc-pill ${ptcMode ? "on" : ""}`}
-                    disabled={running}
+                    className={`ptc-pill ${ptcMode && !editing ? "on" : ""}`}
+                    disabled={running || editing}
                     onClick={togglePtcMode}
                     title={
                       ptcMode
@@ -894,9 +1137,11 @@ export function AgentPanel({
                     type="text"
                     className="input"
                     style={{ flex: 1 }}
+                    ref={inputRef}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder="输入指令…"
+                    placeholder={pending ? "请先处理草稿" : editing ? "补充要求（可选）" : "输入指令…"}
+                    disabled={!!pending}
                   />
                   {running ? (
                     <button
@@ -912,13 +1157,14 @@ export function AgentPanel({
                     <button
                       type="submit"
                       className="btn primary"
-                      disabled={!input.trim()}
+                      disabled={(editing ? !goal : !input.trim()) || !!pending || !baseline || !isConfigured}
                       aria-label="发送"
                     >
                       <Send size={13} />
                     </button>
                   )}
                 </form>
+                <UsageBar model={cfg.model} provider={cfg.baseUrl} messages={messages}/>
               </div>
             </>
           )}
@@ -1202,4 +1448,54 @@ export function AgentPanel({
       )}
     </aside>
   );
+}
+
+function Measurements({task,stale}:{task:NonNullable<ChatMessage["tuning"]>; stale:boolean}) {
+  const {history,target:t}=task;
+  const last=history.at(-1);
+  return <details className="tune-report">
+    <summary>{task.resolved==="applied" ? "应用时测量" : task.resolved==="discarded" ? "已丢弃" : stale ? "原图已变化" : task.confirmed ? "稳态达标" : !last || last.passed ? "待核验" : "未达标"}
+      {last && <span> {last.vout.toFixed(4)} V · {last.ripple_mv.toPrecision(4)} mV</span>}
+    </summary>
+    <div>{t.param} ∈ [{t.lower}, {t.upper}] · {t.v_min}–{t.v_max} V {t.ripple_mv && " · ≤ "+t.ripple_mv+" mV"}</div>
+    {history.map((r,i)=><div key={i}>{r.param} = {r.value} · {r.vout.toPrecision(6)} V · {r.ripple_mv.toPrecision(4)} mV</div>)}
+    {last && <div>POP · {(last.period_s*1e6).toPrecision(4)} µs · {last.samples} 点 · 残差 {last.residual.toExponential(2)}</div>}
+  </details>;
+}
+
+const usageLabels={context:"上下文",hit:"缓存命中",input:"输入",output:"输出"};
+type Metric=keyof typeof usageLabels;
+const metrics=Object.keys(usageLabels) as Metric[];
+function UsageBar({model,provider,messages}:{model:string;provider:string;messages:ChatMessage[]}) {
+  const [show,setShow]=useState(false);
+  const [visible,setVisible]=useState<Metric[]>(()=>{
+    try {const list=JSON.parse(localStorage.getItem("velopwl.usage")??"[]");return metrics.filter(k=>list.includes(k));}
+    catch {return [];}
+  });
+  const key="velopwl.window."+provider+"."+model;
+  const [limit,setLimit]=useState("");
+  useEffect(()=>{try{setLimit(localStorage.getItem(key)??"");}catch{setLimit("");}},[key]);
+  const latest=messages.at(-1);
+  const stats=summarizeUsage(latest?.usage ?? []);
+  const capacity=stats.capacity ?? (latest?.model===model ? Number(limit) : null);
+  const fmt=(n:number|null)=>n===null?"—":n.toLocaleString();
+  const values={context:fmt(stats.context)+(capacity ? " / "+fmt(capacity) : ""),
+    hit:stats.hit===null?"—":stats.hit.toFixed(1)+"%",input:fmt(stats.input),output:fmt(stats.output)};
+  return <div className="usage-wrap">
+    <div className="usage-row" title={"最近一次回复 · "+(latest?.model ?? model)+" · 上下文为最后一轮输入，其余为各轮合计"}>
+      <button className="icon-btn" title="显示用量" aria-label="显示用量" aria-expanded={show}
+        onClick={()=>setShow(!show)}><ChartNoAxesColumn size={14}/></button>
+      {metrics.filter(k=>visible.includes(k)).map(k=><span key={k}>{usageLabels[k]} <b>{values[k]}</b></span>)}
+    </div>
+    {show && <div className="usage-menu" onKeyDown={e=>{if(e.key==="Escape")setShow(false);}}>
+      {metrics.map(k=><label key={k}><input type="checkbox" checked={visible.includes(k)} onChange={e=>{
+        const next=e.target.checked?[...visible,k]:visible.filter(m=>m!==k);
+        setVisible(next);try{localStorage.setItem("velopwl.usage",JSON.stringify(next));}catch{}
+      }}/>{usageLabels[k]}</label>)}
+      <label>窗口上限<input type="number" className="input" min="1" step="1" value={limit} placeholder="自动"
+        onChange={e=>{const v=e.target.value;if(v && (!Number.isSafeInteger(+v)||+v<=0)) return;
+          setLimit(v);try{localStorage.setItem(key,v);}catch{}}}/></label>
+      <button className="btn" onClick={()=>setShow(false)}>完成</button>
+    </div>}
+  </div>;
 }

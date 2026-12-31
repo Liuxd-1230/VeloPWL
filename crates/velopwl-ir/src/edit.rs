@@ -496,6 +496,13 @@ pub fn update_element(ir: &mut CircuitIR, id: &str, patch: &Value) -> Result<Str
         return Err(format!("duplicate element id '{new_id}'"));
     }
     ir.elements[idx] = updated;
+    if new_id != id {
+        for member in ir.regions.iter_mut().flat_map(|r| &mut r.members) {
+            if member == id {
+                member.clone_from(&new_id);
+            }
+        }
+    }
     sync_nets(ir);
     Ok(new_id)
 }
@@ -506,6 +513,13 @@ pub fn remove_element(ir: &mut CircuitIR, id: &str) -> Result<(), String> {
     if ir.elements.len() == before {
         return Err(format!("element '{id}' not found"));
     }
+    for region in &mut ir.regions {
+        region.members.retain(|member| member != id);
+    }
+    let mut seen = BTreeSet::new();
+    ir.regions.retain(|region| {
+        !region.members.is_empty() && seen.insert(region.members.iter().cloned().collect::<BTreeSet<_>>())
+    });
     sync_nets(ir);
     Ok(())
 }
@@ -807,4 +821,71 @@ mod tests {
         .expect("not alias normalization");
         assert!(ir.elements.len() >= 4);
     }
+}
+
+pub const REGIONS_HELP: &str = "Replace all translucent schematic frames using nearby element IDs, without changing wiring. Read get_schematic first. Use unique ids, short names and non-empty members. Regions must be disjoint or strict subsets. The editor fits frames and hides spatial conflicts. Use [] to clear.";
+
+pub fn regions_schema() -> Value {
+    json!({
+        "type":"object","required":["regions"],
+        "properties":{"regions":{"type":"array","maxItems":64,"items":{
+            "type":"object","required":["id","name","members"],
+            "properties":{
+                "id":{"type":"string"},"name":{"type":"string","maxLength":32},
+                "members":{"type":"array","minItems":1,"items":{"type":"string"}}
+            }
+        }}}
+    })
+}
+
+pub fn set_regions(ir: &mut CircuitIR, args: &Value) -> Result<(), String> {
+    let regions: Vec<crate::SchematicRegion> =
+        serde_json::from_value(args.get("regions").ok_or("missing regions")?.clone())
+            .map_err(|e| e.to_string())?;
+    if regions.len() > 64 {
+        return Err("at most 64 regions".into());
+    }
+    let elements: BTreeSet<_> = ir.elements.iter().map(|e| e.id()).collect();
+    let mut ids = BTreeSet::new();
+    let mut sets: Vec<BTreeSet<&str>> = Vec::new();
+    for r in &regions {
+        if r.id.trim().is_empty() || !ids.insert(&r.id) || r.name.trim().is_empty()
+            || r.name.chars().count() > 32
+        {
+            return Err(format!("invalid region name or duplicate id: {}", r.id));
+        }
+        let members: BTreeSet<_> = r.members.iter().map(String::as_str).collect();
+        if members.is_empty() || members.len() != r.members.len() || !members.is_subset(&elements) {
+            return Err(format!("region {} needs distinct existing element IDs", r.id));
+        }
+        for other in &sets {
+            if members == *other || !(members.is_disjoint(other)
+                || members.is_subset(other) || other.is_subset(&members))
+            {
+                return Err(format!("region {} must nest or be disjoint", r.id));
+            }
+        }
+        sets.push(members);
+    }
+    ir.regions = regions;
+    Ok(())
+}
+
+#[test]
+fn regions_are_atomic_and_nested() {
+    let mut ir = new_schematic("buck_ol", "test");
+    let ids: Vec<_> = ir.elements.iter().map(|e| e.id().to_string()).collect();
+    let parent = json!({"id":"p","name":"Power","members":ids[..2]});
+    let child = json!({"id":"c","name":"Input","members":[ids[0]]});
+    set_regions(&mut ir, &json!({"regions":[parent, child]})).unwrap();
+    for bad in [json!([ids[1],ids[2]]), json!(["unknown"]), json!([]), json!(ids[..2])] {
+        assert!(set_regions(&mut ir, &json!({"regions":[parent,{"id":"x","name":"X","members":bad}]})).is_err());
+        assert_eq!(ir.regions.len(), 2);
+    }
+    update_element(&mut ir, &ids[0], &json!({"new_id":"RENAMED"})).unwrap();
+    assert_eq!(ir.regions[1].members, ["RENAMED"]);
+    remove_element(&mut ir, &ids[1]).unwrap();
+    assert_eq!(ir.regions.len(), 1);
+    set_regions(&mut ir, &json!({"regions":[]})).unwrap();
+    assert!(ir.regions.is_empty());
 }

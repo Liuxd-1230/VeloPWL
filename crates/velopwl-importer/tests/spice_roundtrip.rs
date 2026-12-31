@@ -347,6 +347,7 @@ fn base_ir(name: &str, elements: Vec<Element>) -> CircuitIR {
             probes: vec!["v(vin)".into()],
         })],
         layout: Default::default(),
+        regions: Vec::new(),
         wire_offsets: Default::default(),
         groups: vec![],
     }

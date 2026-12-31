@@ -1,5 +1,7 @@
 //! velopwl-server — local REST + WebSocket backend + Live Canvas Bridge for VeloPWL.
 
+mod agent_draft;
+mod agent_verify;
 pub mod auth;
 pub mod guide;
 pub mod llm;
@@ -36,6 +38,7 @@ use velopwl_ir::CircuitIR;
 
 #[derive(Clone)]
 pub struct AppState {
+    checks: pi_harness::Checks,
     pub canvas: Arc<RwLock<Option<CircuitIR>>>,
     pub scope_snapshots: Arc<RwLock<HashMap<String, Value>>>,
     pub tx: broadcast::Sender<Value>,
@@ -52,6 +55,7 @@ impl AppState {
         let (tx, _) = broadcast::channel(64);
         let auth = auth::local_auth();
         Self {
+            checks: Default::default(),
             canvas: Arc::new(RwLock::new(None)),
             scope_snapshots: Arc::new(RwLock::new(HashMap::new())),
             tx,
@@ -1129,6 +1133,7 @@ pub(crate) fn execute_canvas_tool_sync(state: &AppState, name: &str, args: &Valu
                 "result": out.result,
                 "logs": out.logs,
                 "toolCalls": out.tool_calls,
+                "converged": out.converged,
                 "elapsedMs": out.elapsed_ms,
                 "error": out.error
             }))
@@ -1519,6 +1524,13 @@ pub(crate) fn execute_canvas_tool_sync(state: &AppState, name: &str, args: &Valu
                 "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)
             }))
         }
+        "set_regions" => {
+            let mut canvas = state.canvas.write().unwrap();
+            let ir = canvas.as_mut().ok_or("open a schematic first")?;
+            velopwl_ir::edit::set_regions(ir, args)?;
+            broadcast_canvas(state, "set_regions", ir, None);
+            Ok(json!({"ok":true, "regions":ir.regions}))
+        }
         "manage_subcircuit" => {
             let mut ir = ensure_canvas_circuit(&state);
             let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("group");
@@ -1900,6 +1912,7 @@ pub fn build_router_with_assets(static_dir: Option<PathBuf>, assets: WebAssets) 
         .route("/api/llm/models", post(llm::api_llm_models))
         .route("/api/llm/test", post(llm::api_llm_test))
         .route("/api/llm/chat", post(llm::api_llm_chat))
+        .route("/api/agent/pi/check", post(pi_harness::submit_check))
         .route("/api/agent/pi/stream", post(pi_harness::api_pi_stream))
         .route("/api/plugins", get(plugins::api_plugins_list))
         .route("/api/plugins/toggle", post(plugins::api_plugins_toggle))

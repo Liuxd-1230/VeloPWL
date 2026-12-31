@@ -229,7 +229,13 @@ export const apiLlmSaveConfig = (payload: {
     config_path: string;
   }>("/api/llm/config", payload);
 
+import type { Measurement, Target } from "./lib/agentTask";
 export type PiStreamEvent =
+  | { type:"usage"; turn:number; stats:import("./lib/agentHistory").Usage }
+  | { type:"verifying" }
+  | { type:"measurement"; report:Measurement; attempt:number }
+  | {type:"geometry_check"; placement?:import("./lib/placement").PlacementCommand | null; ticket:string; proposal:import("./lib/agentDraft").DraftProposal | null; detailed:boolean}
+  | import("./lib/ws").WsUiGuide
   | {
       type: "agent_start";
       harness: string;
@@ -239,6 +245,7 @@ export type PiStreamEvent =
       auth_source?: string;
       max_turns: number;
     }
+  | { type: "retrying" }
   | { type: "turn_start"; turn: number }
   | { type: "thinking_delta"; delta: string }
   | { type: "text_delta"; delta: string }
@@ -253,13 +260,17 @@ export type PiStreamEvent =
       tool_call_id: string;
       tool_name: string;
       ok: boolean;
+      execution_ok?: boolean;
+      converged?: boolean | null;
+      valid?: boolean | null;
       summary: string;
       elapsed_ms: number;
       logs?: string[];
       tool_calls?: string[];
     }
   | { type: "turn_end"; turn: number; stop_reason: string }
-  | { type: "agent_end"; harness?: string; turns: number; actions: string[] }
+  | { type: "agent_end"; verification?:Measurement|null; harness?: string; turns: number; actions: string[];
+      request_id?: string; proposal?: import("./lib/agentDraft").DraftProposal | null }
   | { type: "error"; message: string };
 
 /** Stream typed Pi Agent Harness SSE events from `POST /api/agent/pi/stream`. */
@@ -270,6 +281,11 @@ export async function apiPiStream(
     api_key?: string;
     thinking_level: ThinkingLevel;
     ptc_mode?: boolean;
+    geometry_checks?: boolean;
+    target?:Target;
+    resume_value?:number;
+    request_id: string;
+    circuit: CircuitIR;
     history: Array<{ role: "user" | "assistant"; content: string }>;
     prompt: string;
     context_summary?: string;
@@ -303,16 +319,19 @@ export async function apiPiStream(
   const decoder = new TextDecoder();
   let buf = "";
 
+  let ended = false;
   const flushLine = (rawLine: string) => {
     const line = rawLine.trim();
     if (!line || line.startsWith(":")) return;
     const data = line.startsWith("data:") ? line.slice(5).trim() : line;
     if (!data || data === "[DONE]") return;
-    try {
-      onEvent(JSON.parse(data) as PiStreamEvent);
-    } catch {
-      // ignore malformed keepalive lines
+    if (ended || signal?.aborted) return;
+    const event = JSON.parse(data) as PiStreamEvent;
+    if (event.type === "agent_end" && event.proposal && event.request_id !== payload.request_id) {
+      throw new Error("草稿与本次请求不匹配，已忽略。");
     }
+    ended = event.type === "error" || event.type === "agent_end";
+    onEvent(event);
   };
 
   while (true) {
@@ -327,7 +346,10 @@ export async function apiPiStream(
       nl = buf.indexOf("\n");
     }
   }
+  buf += decoder.decode();
   if (buf.trim()) flushLine(buf);
+  signal?.throwIfAborted();
+  if (!ended) throw new Error("连接提前中断，未收到完整结果。原图未更改。");
 }
 
 export const apiDesignSynthesize = (spec: AnyObj, signal?: AbortSignal) =>
@@ -494,3 +516,7 @@ export const pluginAssetUrl = (pluginId: string, relPath: string) =>
     .split("/")
     .map(encodeURIComponent)
     .join("/")}`;
+
+export function submitGeometry(ticket:string, report:unknown, signal:AbortSignal) {
+  return post("/api/agent/pi/check", {ticket,report}, signal);
+}

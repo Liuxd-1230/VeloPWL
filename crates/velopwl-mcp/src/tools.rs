@@ -16,7 +16,7 @@ use velopwl_core::stability::analyze_stability;
 use velopwl_core::transient::{run_transient, TransientResult};
 use velopwl_ir::CircuitIR;
 
-pub const TOOL_NAMES: [&str; 28] = [
+pub const TOOL_NAMES: [&str; 29] = [
     "validate_circuit",
     "run_transient",
     "run_pop",
@@ -44,6 +44,7 @@ pub const TOOL_NAMES: [&str; 28] = [
     "set_parameter",
     "run_simulation",
     "transform_element",
+    "set_regions",
     "manage_subcircuit",
 ];
 
@@ -874,6 +875,13 @@ fn execute_canvas_tool_local(name: &str, args: &Value) -> Result<Value, String> 
             *local_canvas().lock().unwrap() = Some(ir);
             Ok(json!({"ok": true, "id": id, "layout": serde_json::to_value(&layout).unwrap_or(Value::Null)}))
         }
+        "set_regions" => {
+            let mut ir = ensure_local_canvas();
+            velopwl_ir::edit::set_regions(&mut ir, args)?;
+            let result = json!({"ok": true, "regions": ir.regions});
+            *local_canvas().lock().unwrap() = Some(ir);
+            Ok(result)
+        }
         "manage_subcircuit" => {
             let mut ir = ensure_local_canvas();
             let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("group");
@@ -1167,7 +1175,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value, String> {
         "export_netlist" => export_netlist_tool(args),
         "get_schematic" | "new_schematic" | "set_schematic" | "add_element" | "update_element"
         | "remove_element" | "connect_pins" | "add_port" | "set_parameter" | "run_simulation"
-        | "transform_element" | "manage_subcircuit" => {
+        | "transform_element" | "set_regions" | "manage_subcircuit" => {
             if let Some(res) = try_forward_to_live_server(name, args) {
                 res
             } else {

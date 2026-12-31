@@ -2009,6 +2009,7 @@ pub fn import_spice(text: &str) -> SpiceImportResult {
             probes: vec!["v(vout)".into()],
         })],
         layout: Default::default(),
+        regions: Vec::new(),
         wire_offsets: Default::default(),
         groups: vec![],
     };

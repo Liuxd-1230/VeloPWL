@@ -1,4 +1,4 @@
-import { reflowCircuit } from "./lib/circuitLayout";
+import { checkedReflow } from "./lib/placement";
 import { version as appVersion } from "../package.json";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -102,7 +102,8 @@ import {
 } from "./lib/subcircuits";
 import type { CompDesignState } from "./lib/compensator";
 import { extractProbeRefs } from "./lib/mathExpr";
-import { SimWsClient, type WsStatus } from "./lib/ws";
+import type { AgentBaseline, reviewDraft } from "./lib/agentDraft";
+import { SimWsClient, type WsCanvasSync, type WsStatus, type WsUiGuide } from "./lib/ws";
 import { applyTheme, effectiveTheme, readTheme, watchSystemTheme, type ThemeMode } from "./theme";
 import type {
   AcMode,
@@ -494,24 +495,88 @@ export default function App() {
     });
   }, [theme]);
 
-  // Persistent WebSocket connection: sub-ms live tuning + live MCP/Agent canvas sync!
-  useEffect(() => {
-    const client = new SimWsClient(
-      (s) => setWsStatus(s),
-      (res) => {
-        setPop(res.pop);
-        setAc(res.ac ?? null);
-        setLastLatencyMs(res.elapsedMs);
-        setDiagnostics(res.pop.diagnostics ?? []);
-        setErr(null);
-      },
-      (msg) => { invalidateResults(); setErr(msg); },
-      (syncEv) => {
+  const handleGuide = useCallback((guideEv: WsUiGuide) => {
+    const act = guideEv.action ?? {};
+    if (act.view_layout === "schematic" || act.view_layout === "split" || act.view_layout === "scope") {
+      setViewLayout(act.view_layout);
+      setDockOpen(act.view_layout !== "schematic");
+    }
+    if (act.tab === "scope" || act.tab === "bode" || act.tab === "stability") {
+      setDockTab(act.tab);
+      setDockOpen(true);
+    }
+    if (act.scope_source === "pop" || act.scope_source === "transient") {
+      setScopeSource(act.scope_source);
+    }
+    if (typeof act.focus_element === "string" && act.focus_element.trim()) {
+      setSelectedId(act.focus_element.trim());
+    }
+    if (act.open_comp_designer === true) {
+      setDockTab("bode");
+      setDockOpen(true);
+      setCompDesignerOpen(true);
+      setDockH((h) => Math.max(h, 430));
+    }
+    if (act.open_shortcuts === true) {
+      setShowShortcuts(true);
+    }
+    if (act.ac_mode || act.ac_source || act.bode_probe || act.run_ac) {
+      const cur = latestSimStateRef.current;
+      const nextAc = {
+        ...cur.acOpts,
+        ...(act.ac_mode ? { mode: act.ac_mode } : {}),
+        ...(act.ac_source ? { sourceId: act.ac_source } : {}),
+        ...(act.bode_probe ? { outputNode: act.bode_probe } : {}),
+      };
+      setAcOpts(nextAc);
+      if (act.run_ac && cur.circuit) {
+        setDockTab("bode");
+        setDockOpen(true);
+        const request = ++fullRun.current;
+        setBusy(false);
+        void apiAc(cur.circuit, cur.overrides, nextAc)
+          .then((a) => { if (request === fullRun.current) setAc(a); })
+          .catch(() => {});
+      }
+    }
+    const hintText = guideEv.hint || act.hint;
+    if (typeof hintText === "string" && hintText.trim()) {
+      setGuideHint(hintText.trim());
+      window.setTimeout(() => {
+        setGuideHint((cur) => (cur === hintText.trim() ? null : cur));
+      }, 5000);
+    }
+  }, []);
+
+  const [incoming,setIncoming]=useState<WsCanvasSync|null>(null);
+  const [agentOpened,setAgentOpened]=useState(false);
+  useEffect(()=>{ if(rightPane==="agent") setAgentOpened(true); },[rightPane]);
+  const receiveCanvas = useCallback((syncEv:WsCanvasSync, accepted=false) => {
         if (isPopoutScope) return;
         if (syncEv.circuit) {
           const cir = syncEv.circuit;
           const current = latestSimStateRef.current.circuit;
-          if (current && hasChanges() && !window.confirm("收到远程原理图，确定替换当前未保存的修改吗？")) return;
+          if (current && syncEv.action==="run_simulation") {
+            if (Object.keys(latestSimStateRef.current.overrides).length || !sameCanvas(current,cir)) return;
+          } else if (current && sameCanvas(current,cir)) {
+            return;
+          } else {
+          if (syncEv.action === "set_regions" && current && !accepted) {
+            // A region-only update must not replace local edits, overrides or simulation data.
+            if (cir.elements.length !== current.elements.length ||
+                cir.elements.some((e, i) => e.id !== current.elements[i].id || e.kind !== current.elements[i].kind) ||
+                cir.meta?.name !== current.meta?.name) return;
+            setUndoStack(stack => [...stack.slice(-29), current]);
+            setRedoStack([]);
+            setCircuit({...current, regions:cir.regions ?? []});
+            return;
+          }
+          if (!accepted && current && hasChanges()) {
+            setIncoming(syncEv);
+            return;
+          }
+          setIncoming(null);
+          setSelectedId(null);
           if (current) {
             const params = { ...current.parameters, ...latestSimStateRef.current.overrides };
             setUndoStack((stack) => [...stack.slice(-29), { ...current, parameters: params }]);
@@ -544,64 +609,28 @@ export default function App() {
             fStop: hasLoop ? 150000 : prev.fStop,
           }));
         }
+        }
         if (syncEv.simulation?.pop) setPop(syncEv.simulation.pop);
         if (syncEv.simulation?.ac) setAc(syncEv.simulation.ac);
         if (syncEv.simulation?.transient) setTransient(syncEv.simulation.transient);
         if (syncEv.simulation?.stability) setStability(syncEv.simulation.stability);
         setErr(null);
+      },[isPopoutScope,hasChanges,invalidateResults]);
+
+  // Persistent WebSocket connection: sub-ms live tuning + live MCP/Agent canvas sync!
+  useEffect(() => {
+    const client = new SimWsClient(
+      (s) => setWsStatus(s),
+      (res) => {
+        setPop(res.pop);
+        setAc(res.ac ?? null);
+        setLastLatencyMs(res.elapsedMs);
+        setDiagnostics(res.pop.diagnostics ?? []);
+        setErr(null);
       },
-      (guideEv) => {
-        const act = guideEv.action ?? {};
-        if (act.view_layout === "schematic" || act.view_layout === "split" || act.view_layout === "scope") {
-          setViewLayout(act.view_layout);
-          setDockOpen(act.view_layout !== "schematic");
-        }
-        if (act.tab === "scope" || act.tab === "bode" || act.tab === "stability") {
-          setDockTab(act.tab);
-          setDockOpen(true);
-        }
-        if (act.scope_source === "pop" || act.scope_source === "transient") {
-          setScopeSource(act.scope_source);
-        }
-        if (typeof act.focus_element === "string" && act.focus_element.trim()) {
-          setSelectedId(act.focus_element.trim());
-        }
-        if (act.open_comp_designer === true) {
-          setDockTab("bode");
-          setDockOpen(true);
-          setCompDesignerOpen(true);
-          setDockH((h) => Math.max(h, 430));
-        }
-        if (act.open_shortcuts === true) {
-          setShowShortcuts(true);
-        }
-        if (act.ac_mode || act.ac_source || act.bode_probe || act.run_ac) {
-          const cur = latestSimStateRef.current;
-          const nextAc = {
-            ...cur.acOpts,
-            ...(act.ac_mode ? { mode: act.ac_mode } : {}),
-            ...(act.ac_source ? { sourceId: act.ac_source } : {}),
-            ...(act.bode_probe ? { outputNode: act.bode_probe } : {}),
-          };
-          setAcOpts(nextAc);
-          if (act.run_ac && cur.circuit) {
-            setDockTab("bode");
-            setDockOpen(true);
-            const request = ++fullRun.current;
-            setBusy(false);
-            void apiAc(cur.circuit, cur.overrides, nextAc)
-              .then((a) => { if (request === fullRun.current) setAc(a); })
-              .catch(() => {});
-          }
-        }
-        const hintText = guideEv.hint || act.hint;
-        if (typeof hintText === "string" && hintText.trim()) {
-          setGuideHint(hintText.trim());
-          window.setTimeout(() => {
-            setGuideHint((cur) => (cur === hintText.trim() ? null : cur));
-          }, 5000);
-        }
-      },
+      (msg) => { invalidateResults(); setErr(msg); },
+      receiveCanvas,
+      handleGuide,
       (snapEv) => {
         if (isPopoutScope && snapEv.snapshot && (!snapEv.session || snapEv.session === scopeSessionId)) {
           applyScopeSnapshot(snapEv.snapshot);
@@ -613,7 +642,7 @@ export default function App() {
       client.dispose();
       wsRef.current = null;
     };
-  }, [isPopoutScope, applyScopeSnapshot]);
+  }, [isPopoutScope, applyScopeSnapshot, handleGuide, receiveCanvas, invalidateResults]);
 
   // Keep server live canvas synchronized whenever user switches/edits schematics in browser
   useEffect(() => {
@@ -744,7 +773,7 @@ export default function App() {
     const prev = latestSimStateRef.current.circuit;
     // Moving a symbol or a wire does not change the operating point.
     const onlyLayout = prev && Object.keys({...prev, ...next}).every(key =>
-      key === "layout" || key === "wireOffsets" || prev[key as keyof CircuitIR] === next[key as keyof CircuitIR]);
+      key === "layout" || key === "regions" || key === "wireOffsets" || prev[key as keyof CircuitIR] === next[key as keyof CircuitIR]);
     setCircuit(next);
     if (onlyLayout) return;
     // Only explicit renames may retarget a live probe. A rewire or deletion
@@ -1221,7 +1250,13 @@ export default function App() {
 
   const handleResetLayout = useCallback(() => {
     if (!circuit) return;
-    const next = reflowCircuit(circuit);
+    const next = checkedReflow(circuit);
+    if (!next) {
+      const message = "未找到无冲突的排布，已保留原图";
+      setGuideHint(message);
+      window.setTimeout(() => setGuideHint(v => v === message ? null : v), 3200);
+      return;
+    }
     if (Object.keys(circuit.wireOffsets ?? {}).length ||
         JSON.stringify(next.layout) !== JSON.stringify(circuit.layout ?? {})) commitCircuitEdit(next);
   }, [circuit, commitCircuitEdit]);
@@ -1470,6 +1505,7 @@ export default function App() {
   saveAction.current = handleSaveToLocalProjects;
 
   const activateCircuit = (id: string, cir: CircuitIR, projectId: string | null = null) => {
+    setIncoming(null);
     documentGeneration.current++;
     invalidateResults();
     setActiveProjectId(projectId);
@@ -1777,6 +1813,29 @@ export default function App() {
     [circuit, acOpts, pop, overrides, traces]
   );
 
+  const generation = documentGeneration.current;
+  const agentBase = useMemo<AgentBaseline | null>(() => circuit
+    ? {circuit, overrides, generation} : null, [circuit, overrides, generation]);
+  const currentBase = useRef(agentBase);
+  currentBase.current = agentBase;
+  const acceptDraft = (base: AgentBaseline, review: ReturnType<typeof reviewDraft>) => {
+    if (review.blocked || currentBase.current !== base || documentGeneration.current !== base.generation) return false;
+    currentBase.current = null;
+    if (review.newDocument) {
+      activateCircuit("__custom__",review.next);
+      setUndoStack([review.before]);
+    } else if (review.layoutOnly) {
+      commitCircuitEdit({...review.next, parameters:base.circuit.parameters});
+    } else {
+      setUndoStack(stack => [...stack.slice(-29), review.before]);
+      setRedoStack([]);
+      setOverrides({});
+      setSelectedId(null);
+      applyEdit(review.next);
+    }
+    return true;
+  };
+
   const agentUiContext = useMemo<AgentUiContext>(
     () => ({
       viewLayout,
@@ -2011,7 +2070,7 @@ export default function App() {
                   setAc(null);
                   setStability(null);
                   setShowDocMenu(false);
-                  void apiCanvasSync(blank);
+                  setIncoming(null);
                 }}
               >
                 <Trash2 size={12} /> 清空当前画布
@@ -2392,10 +2451,10 @@ export default function App() {
       </header>
 
       <main className="workspace">
-        {viewLayout !== "scope" && (
           <div
             className="stage-area"
             style={{
+              display:viewLayout==="scope" ? "none" : undefined,
               paddingBottom:
                 viewLayout === "schematic" ? 0 : dockOpen ? dockH : 38,
             }}
@@ -2430,6 +2489,8 @@ export default function App() {
               onDisconnectEdge={handleDisconnectEdge}
               onRenameNetLabel={handleRenameNetLabel}
               onCommitPositions={handleCommitPositions}
+              onSetRegions={regions => { if (circuit) commitCircuitEdit({...circuit, regions}); }}
+              onPinLayout={layout => { if (circuit) commitCircuitEdit({...circuit,layout}); }}
               onResetLayout={handleResetLayout}
               onRotateElements={handleRotateElements}
               onFlipElements={handleFlipElements}
@@ -2443,7 +2504,12 @@ export default function App() {
               onSaveSubcircuitMacro={handleSaveSubcircuitMacro}
               onAlignElements={handleAlignElements}
             />
-            {guideHint && !err && (
+            {incoming && !err && <div className="toast-guide" role="status">
+              <span>外部更新 · {incoming.circuit.meta?.name || "未命名"}</span>
+              <button className="btn" onClick={()=>receiveCanvas(incoming,true)}>接收并替换</button>
+              <button className="btn" onClick={()=>setIncoming(null)}>忽略</button>
+            </div>}
+            {guideHint && !err && !incoming && (
               <div className="toast-guide" role="status">
                 <span>{guideHint}</span>
                 <button
@@ -2471,7 +2537,7 @@ export default function App() {
             )}
           </div>
 
-          {rightPane === "inspector" ? (
+          {rightPane === "inspector" && (
             <InspectorPanel
               circuit={circuit}
               overrides={overrides}
@@ -2507,18 +2573,20 @@ export default function App() {
                 if (dockH < 430) setDockH(430);
               }}
             />
-          ) : (
+          )}
+          {(agentOpened || rightPane==="agent") && <div className="agent-slot" hidden={rightPane!=="agent"}>
             <Suspense fallback={<span role="status">加载中…</span>}><AgentPanel
-              circuit={circuit}
+              baseline={agentBase}
+              onApply={acceptDraft}
+              onGuide={handleGuide}
               stability={stability}
               uiContext={agentUiContext}
               pendingPrompt={pendingAgentPrompt}
               onPendingPromptConsumed={() => setPendingAgentPrompt(null)}
               onClose={() => setRightPane("inspector")}
             /></Suspense>
-          )}
+          </div>}
         </div>
-        )}
 
         {viewLayout !== "schematic" && (
           <WaveformDock
@@ -2906,4 +2974,11 @@ export default function App() {
       />
     </div>
   );
+}
+
+// JSON object order may differ between Rust maps and a browser-created circuit.
+function sameCanvas(a:CircuitIR,b:CircuitIR) {
+  const stable=(_:string,v:unknown)=>v && typeof v==="object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.entries(v).sort(([x],[y])=>x<y?-1:x>y?1:0)) : v;
+  return JSON.stringify(a,stable)===JSON.stringify(b,stable);
 }

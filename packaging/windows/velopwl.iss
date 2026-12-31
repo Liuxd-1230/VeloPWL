@@ -2,7 +2,7 @@
 ; Installs per-user under %LOCALAPPDATA%\VeloPWL (no UAC needed, enabling seamless remote self-updates!)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.6.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist-release\stage\VeloPWL"

@@ -92,11 +92,107 @@ export function polylineHitsObstacles(
   return false;
 }
 
+// Keep the inexpensive normal path for straight rails, manual edits and clear
+// feedback lanes. Only blocked automatic wires need a visibility-grid search.
+export function computeOrthogonalWaypoints(...args: Parameters<typeof preferredRoute>): ReturnType<typeof preferredRoute> {
+  const initial = preferredRoute(...args);
+  const [sx,sy,tx,ty,sPos,tPos,source,target,offset,boxes] = args;
+  const excluded = new Set([source,target]);
+  if (Math.abs(offset) >= 0.5 || !polylineHitsObstacles(initial.pts,boxes,excluded)) return initial;
+  const pts = routeAroundBoxes({x:sx,y:sy},{x:tx,y:ty},sPos,tPos,boxes,excluded);
+  if (!pts) return initial;
+  const spans = pts.slice(1).map((b,i) => {
+    const a = pts[i];
+    return {a,b,length:Math.abs(b.x-a.x)+Math.abs(b.y-a.y)};
+  });
+  const inner = spans.length > 2 ? spans.slice(1,-1) : spans;
+  const {a,b} = inner.reduce((best,s) => s.length > best.length ? s : best);
+  const handleX = (a.x+b.x)/2, handleY = (a.y+b.y)/2;
+  return {pts,handleX,handleY,dragAxis:a.x === b.x ? "x" : "y",labelX:handleX,labelY:handleY-9};
+}
+
+function routeAroundBoxes(start:Point2D, end:Point2D, from:Position, to:Position,
+  boxes:RouteBox[], excluded:Set<string>):Point2D[] | null {
+  const stub = (p:Point2D, side:Position) => ({
+    x:p.x + (side === "right" ? 8 : side === "left" ? -8 : 0),
+    y:p.y + (side === "bottom" ? 8 : side === "top" ? -8 : 0),
+  });
+  const a = stub(start,from), b = stub(end,to);
+  // A shunt tee shares its point with a device pin on the top boundary.
+  // Let the bus run along that boundary, but never enter the shunt body.
+  const clear = (p:Point2D, q:Point2D, lead=false) => !boxes.some(box => {
+    if (excluded.has(box.id)) return !lead && segIntersectsBox(p.x,p.y,q.x,q.y,box,-1);
+    const onRail = p.y === q.y && Math.abs(p.y-box.y)<0.5 &&
+      [start,end].some(t => Math.abs(t.y-box.y)<0.5 && t.x >= box.x && t.x <= box.x+box.w);
+    return segIntersectsBox(p.x,p.y,q.x,q.y,box,onRail ? -0.5 : 4);
+  });
+  if (!clear(start,a,true) || !clear(b,end,true)) return null;
+  const xs = new Set([a.x,b.x]), ys = new Set([a.y,b.y]);
+  for (const box of boxes) {
+    xs.add(Math.floor((box.x-6)/8)*8);
+    xs.add(Math.ceil((box.x+box.w+6)/8)*8);
+    ys.add(Math.floor((box.y-6)/8)*8);
+    ys.add(Math.ceil((box.y+box.h+6)/8)*8);
+  }
+  // Bound work during drag. Retain the existing route and its lint warning if
+  // the graph is too large or no clear path reaches the pin.
+  if (xs.size*ys.size > 6400) return null;
+  const X = [...xs].sort((u,v)=>u-v), Y = [...ys].sort((u,v)=>u-v);
+  const width = X.length;
+  const index = (p:Point2D) => Y.indexOf(p.y)*width+X.indexOf(p.x);
+  const point = (i:number) => ({x:X[i%width], y:Y[Math.floor(i/width)]});
+  const distance = (u:Point2D,v:Point2D) => Math.abs(u.x-v.x)+Math.abs(u.y-v.y);
+  // Retain incoming axis in the state so a shorter path with more bends
+  // cannot discard the best approach to the next segment.
+  const origin = index(a);
+  const first = 2*origin+Number(a.x === start.x);
+  const goal = index(b), lastAxis = Number(b.x === end.x);
+  const cost = new Map([[first,0]]), prev = new Map<number,number>();
+  const open = new Set([first]);
+  let best = Infinity, winner = -1;
+  while (open.size) {
+    let key = -1, estimate = best;
+    for (const k of open) {
+      const f = cost.get(k)!+distance(point(k>>1),b);
+      if (f < estimate) { estimate=f; key=k; }
+    }
+    if (key < 0) break;
+    open.delete(key);
+    const i = key>>1, p = point(i);
+    if (i === goal) {
+      const total = cost.get(key)! + ((key&1) === lastAxis ? 0 : 24);
+      if (total < best) { best=total; winner=key; }
+      continue;
+    }
+    const col = i%width;
+    for (const next of [col ? i-1 : -1,col+1<width ? i+1 : -1,i-width,i+width]) {
+      if (next < 0 || next >= width*Y.length) continue;
+      const q = point(next);
+      if (i === origin && (q.x-p.x)*(a.x-start.x)+(q.y-p.y)*(a.y-start.y)<0) continue;
+      if (next === goal && (p.x-q.x)*(b.x-end.x)+(p.y-q.y)*(b.y-end.y)<0) continue;
+      const axis = Number(q.x === p.x), k = next*2+axis;
+      const c = cost.get(key)!+distance(p,q)+(axis === (key&1) ? 0 : 24);
+      if (c >= (cost.get(k) ?? Infinity)) continue;
+      if (!clear(p,q)) continue;
+      cost.set(k,c);
+      prev.set(k,key);
+      open.add(k);
+    }
+  }
+  if (winner < 0) return null;
+  const path = [end];
+  for (let k:number|undefined=winner; k !== undefined; k=prev.get(k)) path.push(point(k>>1));
+  path.push(start);
+  const route = simplifyOrtho(path.reverse());
+  if (route.length < 2 || route.slice(1).some((p,i) => !clear(route[i],p,i===0 || i===route.length-2))) return null;
+  return route;
+}
+
 /**
  * Compute clean orthogonal polyline waypoints from (sx, sy, sPos) to (tx, ty, tPos),
  * honoring dedicated corridor tracks and avoiding all intermediate component boxes!
  */
-export function computeOrthogonalWaypoints(
+function preferredRoute(
   sx: number,
   sy: number,
   tx: number,
@@ -416,7 +512,12 @@ export function computeOrthogonalWaypoints(
 const snap8 = (v: number) => Math.round(v / 8) * 8;
 
 export function simplifyOrtho(pts: Point2D[]): Point2D[] {
-  const snapped = pts.map((p) => ({ x: snap8(p.x), y: snap8(p.y) }));
+  if (pts.length < 2) return pts;
+  const first = pts[0], last = pts[pts.length-1];
+  const snapped = pts.map(p => ({
+    x:p.x === first.x || p.x === last.x ? p.x : snap8(p.x),
+    y:p.y === first.y || p.y === last.y ? p.y : snap8(p.y),
+  }));
   if (snapped.length <= 2) return snapped;
   const out: Point2D[] = [snapped[0]];
   for (let i = 1; i < snapped.length; i++) {

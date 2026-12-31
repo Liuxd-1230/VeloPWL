@@ -3746,3 +3746,85 @@ dialog[open].modal-dialog, .palette, .inspector-body, .sweep-results { animation
 .pane-bar .pane-traces { min-width: 0; }
 .toast-guide { border-radius: 9px; padding: 4px 6px 4px 12px; box-shadow: 0 4px 15px #0002; animation: panel-in 160ms ease-out; }
 .toast-guide .icon-btn { width: 30px; height: 30px; font-size: 17px; }
+
+/* Schematic annotations sit below the React Flow renderer and never catch a pin drag. */
+.region-layer { position: absolute; inset: 0; transform-origin: 0 0; pointer-events: none; z-index: 0; }
+.schematic-region {
+  position: absolute;
+  border: 1.5px solid color-mix(in srgb, currentColor 42%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  padding: 7px 13px;
+}
+.schematic-region span {
+  display: inline-block; max-width: 100%; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; font-size: 15px; line-height: 21px; font-weight: 650;
+  letter-spacing: .04em; color: color-mix(in srgb, currentColor 65%, var(--ink));
+}
+.region-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.region-tools input { width: 110px; height: 30px; font-size: 12px; }
+.region-tools select { max-width: 130px; height: 30px; font-size: 12px; }
+.region-warning { color: var(--err); font-size: 12px; }
+
+.agent-review {
+  max-height: 45%; overflow: auto; overflow-wrap: anywhere; margin: 6px 10px;
+  padding: 12px 12px 0; background: var(--surface-2); color: var(--ink);
+  border: 1px solid var(--border); border-radius: 10px; font-size: 12px; line-height: 1.55;
+}
+.agent-review p { margin: 4px 0; }
+.agent-review summary { cursor: pointer; padding: 6px 0; color: var(--accent); }
+.agent-review pre { white-space: pre-wrap; font: 11px/1.5 var(--mono); }
+.agent-review-actions {
+  flex-wrap: wrap;
+  position: sticky; bottom: 0; display: flex; gap: 8px; justify-content: flex-end;
+  background: var(--surface-2); padding: 8px 0;
+}
+.agent-review-actions button { min-height: 32px; padding-inline: 7px; }
+
+.agent-steps > summary { cursor:pointer; font-size:12px; color:var(--muted); padding:5px 0; }
+.review-head, .draft-compare footer { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.review-head .btn { min-height:30px; gap:5px; }
+.draft-compare .canvas-wrap { position:relative; inset:auto; height:min(62vh,600px); min-height:160px; flex:1 1 auto; }
+.draft-compare footer { padding:12px 16px; border-top:1px solid var(--border); }
+.draft-compare footer .btn { flex:none; }
+.draft-compare .draft-conflict, .draft-compare .draft-moved {
+  outline:2px solid currentColor; outline-offset:5px; border-radius:6px;
+  background:color-mix(in srgb,currentColor 10%, transparent); color:var(--accent);
+}
+.draft-compare .draft-conflict { color:var(--err); }
+
+.auto-pinned::after {
+  content:""; position:absolute; right:1px; top:1px; width:14px; height:14px;
+  pointer-events:none; background:var(--accent);
+  clip-path:polygon(24% 6%,76% 6%,69% 17%,69% 44%,88% 62%,55% 62%,50% 100%,45% 62%,12% 62%,31% 44%,31% 17%);
+}
+.tune,.tune-report {font-size:12px;line-height:1.6;color:var(--ink);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tune {padding:6px 8px 0;max-height:34vh;overflow:auto}
+.tune .btn {min-height:28px;gap:5px}
+.tune .btn[aria-expanded=true],.tune-report summary {color:var(--accent)}
+.tune-row {display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0}
+.tune-row select {max-width:48%}
+.tune-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 8px}
+.tune-grid .input {display:block;min-width:0;width:100%;height:30px}
+.tune-grid label:last-child {grid-column:1/-1}
+.tune-report {background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:7px;margin:4px 0}
+.tune-report summary {cursor:pointer;font-weight:600}
+.agent-slot:not([hidden]) {display:flex;flex:none}
+.agent-slot .inspector-head {gap:3px;padding-inline:6px}
+.agent-slot .inspector-head .icon-btn {flex:none;width:27px;height:29px}
+.thread-row,.usage-row,.usage-menu label {display:flex;align-items:center;gap:5px}
+.thread-row {border-bottom:1px solid var(--border);padding:4px 0}
+.thread-open {min-width:0;flex:1;text-align:left;border:none;color:var(--ink);background:transparent;padding:9px;border-radius:7px;cursor:pointer}
+.thread-open[aria-current=true],.thread-open:hover {background:var(--surface-2)}
+.thread-open strong,.thread-open small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thread-open small {color:var(--muted);margin-top:5px}
+.usage-wrap {position:relative;padding:0 8px 4px}
+.usage-row {flex-wrap:wrap;gap:3px 9px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.usage-row b {color:var(--ink);font-weight:500}
+.usage-row .icon-btn {height:24px;width:26px}
+.usage-menu {position:absolute;bottom:100%;left:8px;right:8px;z-index:14;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px;border:1px solid var(--border);border-radius:9px;background:var(--panel);box-shadow:0 6px 24px #0002;font-size:12px}
+.usage-menu label {cursor:pointer;min-height:28px}
+.usage-menu label:last-of-type {grid-column:1/-1}
+.usage-menu .input {width:55%;min-width:0}
+.usage-menu .btn {grid-column:2}
+.agent-msg small {font-size:10px;display:block;overflow-wrap:anywhere}

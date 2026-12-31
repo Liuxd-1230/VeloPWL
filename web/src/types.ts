@@ -32,6 +32,7 @@ export interface CircuitElement {
 }
 
 export interface ElementLayout {
+  pinned?: boolean;
   x?: number;
   y?: number;
   rot?: number;
@@ -46,7 +47,14 @@ export interface SubcircuitGroup {
   collapsed: boolean;
 }
 
+export interface SchematicRegion {
+  id: string;
+  name: string;
+  members: string[];
+}
+
 export interface CircuitIR {
+  regions?: SchematicRegion[];
   schemaVersion: string;
   meta?: CircuitMeta;
   parameters: Record<string, number>;

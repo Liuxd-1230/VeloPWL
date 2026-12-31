@@ -3887,7 +3887,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "velopwl-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rayon",
  "serde",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "velopwl-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "tao",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "velopwl-importer"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3921,7 +3921,7 @@ dependencies = [
 
 [[package]]
 name = "velopwl-ir"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "schemars",
  "serde",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "velopwl-mcp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rayon",
  "serde",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "velopwl-server"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "velopwl-wave"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde_json",
  "velopwl-core",

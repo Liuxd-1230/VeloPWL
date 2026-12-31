@@ -3,6 +3,8 @@ import {
   Background,
   ConnectionMode,
   Controls,
+  ControlButton,
+  getViewportForBounds,
   MiniMap,
   ReactFlow,
   SelectionMode,
@@ -27,6 +29,7 @@ import {
   FolderArchive,
   Grid3x3,
   Layers,
+  Pin, PinOff,
   Maximize2,
   RotateCcw,
   RotateCw,
@@ -46,6 +49,8 @@ import {
   type CircuitNodeData,
 } from "../lib/circuitLayout";
 import { CircuitNode, JunctionNode, SubcircuitNode } from "./CircuitNode";
+import { RegionLayer } from "./RegionLayer";
+import { fitRegions, suggestRegions, type RegionFrame } from "../lib/regions";
 import { OrthogonalEdge } from "./OrthogonalEdge";
 
 const nodeTypes = { circuit: CircuitNode, junction: JunctionNode, subcircuit: SubcircuitNode };
@@ -54,28 +59,49 @@ const edgeTypes = { orthogonal: OrthogonalEdge };
 // Keep labels clear of the floating edit tools and reserve space for zoom controls.
 const fitPadding = { top: "62px", bottom: "26px", left: "56px", right: "24px" } as const;
 
-function AutoFitOnCircuitChange({ signature }: { signature: string }) {
-  const { fitView } = useReactFlow();
+function AutoFitOnCircuitChange({ signature, frames }: { signature: string; frames: RegionFrame[] }) {
+  const { fitView, getNodes, getNodesBounds, setViewport } = useReactFlow();
+  const latest = useRef(frames);
+  latest.current = frames;
   const anchor = useRef<HTMLSpanElement>(null);
+  const fit = useCallback((duration: number) => {
+    const container = anchor.current?.closest(".canvas-wrap");
+    const boxes = latest.current;
+    if (!container || !boxes.length) return fitView({padding:fitPadding,duration});
+    const b = getNodesBounds(getNodes());
+    const x = Math.min(b.x, ...boxes.map(f => f.x));
+    const y = Math.min(b.y, ...boxes.map(f => f.y));
+    const width = Math.max(b.x+b.width, ...boxes.map(f => f.x+f.w)) - x;
+    const height = Math.max(b.y+b.height, ...boxes.map(f => f.y+f.h)) - y;
+    return setViewport(getViewportForBounds({x,y,width,height}, container.clientWidth,
+      container.clientHeight, 0.18, 2.2, fitPadding), {duration});
+  }, [fitView, getNodes, getNodesBounds, setViewport]);
   useEffect(() => {
     const container = anchor.current?.closest(".canvas-wrap");
     if (!container) return;
     let timer = 0;
     const observer = new ResizeObserver(() => {
       clearTimeout(timer);
-      timer = window.setTimeout(() => void fitView({ padding: fitPadding, duration: 0 }), 120);
+      timer = window.setTimeout(() => void fit(0), 120);
     });
     observer.observe(container);
     return () => { clearTimeout(timer); observer.disconnect(); };
-  }, [fitView]);
+  }, [fit]);
   useEffect(() => {
     if (!signature) return;
     const t = window.setTimeout(() => {
-      void fitView({ padding: fitPadding, duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180 });
+      void fit(matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180);
     }, 30);
     return () => window.clearTimeout(t);
-  }, [signature, fitView]);
-  return <span ref={anchor} hidden />;
+  }, [signature, fit]);
+  return <>
+    <span ref={anchor} hidden />
+    <Controls position="bottom-left" showInteractive={false} showFitView={false}>
+      <ControlButton title="适应画布" aria-label="Fit View" onClick={() => void fit(0)}>
+        <Maximize2 size={13} style={{fill:"none"}} />
+      </ControlButton>
+    </Controls>
+  </>;
 }
 
 interface SchematicCanvasProps {
@@ -100,6 +126,8 @@ interface SchematicCanvasProps {
   onDisconnectEdge: (targetId: string, netName: string, pin: string) => void;
   onRenameNetLabel: (oldNet: string, newNet: string) => void;
   onCommitPositions: (positions: Record<string, { x: number; y: number }>) => void;
+  onSetRegions: (regions: NonNullable<CircuitIR["regions"]>) => void;
+  onPinLayout: (layout: NonNullable<CircuitIR["layout"]>) => void;
   onResetLayout: () => void;
   onRotateElements: (ids: string[], deltaDeg?: number) => void;
   onFlipElements: (ids: string[], axis: "x" | "y") => void;
@@ -138,6 +166,8 @@ export function SchematicCanvas({
   onDisconnectEdge,
   onRenameNetLabel,
   onCommitPositions,
+  onSetRegions,
+  onPinLayout,
   onResetLayout,
   onRotateElements,
   onFlipElements,
@@ -257,6 +287,34 @@ export function SchematicCanvas({
       onWireOffsetChange,
     ]
   );
+  const allPinned = selectedElementIds.every(id => circuit?.layout?.[id]?.pinned);
+  const togglePinned = () => {
+    const layout = {...circuit?.layout};
+    for (const n of computedNodes) {
+      if (!selectedElementIds.includes(n.id)) continue;
+      layout[n.id] = {...layout[n.id], ...n.position, pinned:!allPinned || undefined};
+    }
+    onPinLayout(layout);
+  };
+  const [regionOpen, setRegionOpen] = useState(false);
+  const [regionName, setRegionName] = useState("");
+  const [regionError, setRegionError] = useState("");
+  const regions = circuit?.regions ?? [];
+  const {frames, hidden} = useMemo(() => fitRegions(circuit?.regions ?? [], computedNodes),
+    [circuit?.regions, computedNodes]);
+  const addRegion = () => {
+    const name = regionName.trim();
+    if (!name || !selectedElementIds.length) return;
+    const next = [...regions, {id: crypto.randomUUID(), name, members:selectedElementIds}];
+    if (next.length > 64 || fitRegions(next, computedNodes).hidden.length > hidden.length) {
+      setRegionError("分区边界冲突，请完整包含已有分区或留出间距");
+      return;
+    }
+    onSetRegions(next);
+    setRegionName("");
+    setRegionError("");
+    setRegionOpen(false);
+  };
   const edges = useMemo(
     () =>
       rawEdges.map((e) => ({
@@ -304,6 +362,7 @@ export function SchematicCanvas({
 
       const key = ev.key.toLowerCase();
       if (key === "escape") {
+        setRegionOpen(false);
         setSelectedEdge(null);
         setSelectedIds([]);
         onSelectElement(null);
@@ -598,9 +657,10 @@ export function SchematicCanvas({
         maxZoom={2.2}
         proOptions={{ hideAttribution: true }}
       >
+        {frames.length > 0 && <RegionLayer frames={frames} />}
         <Background gap={gridSize} size={1} color="var(--dot)" />
-        <AutoFitOnCircuitChange signature={JSON.stringify([circuitNameSig, circuit?.elements.map(el => el.id)])} />
-        <Controls position="bottom-left" showInteractive={false} />
+        <AutoFitOnCircuitChange frames={frames}
+          signature={JSON.stringify([circuitNameSig, circuit?.elements.map(el => el.id), circuit?.regions])} />
         {viewSettings.showMinimap && (
           <MiniMap
             position="bottom-right"
@@ -643,7 +703,7 @@ export function SchematicCanvas({
               setCustomPos({});
               onResetLayout();
             }}
-            title="按电路连接重新排布，清除手动位置和走线（可撤销）"
+            title="按连接重排，保留固定位置并重置走线（可撤销）"
           >
             <RotateCcw size={12} /> 重排
           </button>
@@ -656,12 +716,54 @@ export function SchematicCanvas({
             <Grid3x3 size={11} /> {gridSize}px
           </button>
 
+          <button type="button" className={`btn btn-xs ${regionOpen ? "primary" : ""}`}
+            aria-expanded={regionOpen} title="按功能自动分区，或框选元件后命名分区"
+            onClick={() => { setRegionOpen(!regionOpen); setRegionError(""); }}>
+            <Layers size={12} /> 分区{regions.length ? ` · ${frames.length}` : ""}
+          </button>
+          {hidden.length > 0 && <span className="region-warning" role="status"
+            title={hidden.join("、")}>边界冲突或元件折叠，已隐藏 {hidden.length} 区</span>}
+          {regionOpen && <div className="region-tools">
+            <button type="button" className="btn btn-xs" disabled={!circuit?.elements.length}
+              title="根据元件功能替换分区，可撤销"
+              onClick={() => { onSetRegions(suggestRegions(computedNodes)); setRegionOpen(false); }}>自动分区</button>
+            {selectedElementIds.length ? <>
+              <input aria-label="分区名称" maxLength={32} placeholder="分区名称" value={regionName}
+                onChange={e => setRegionName(e.target.value)}
+                onKeyDown={e => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") addRegion();
+                  if (e.key === "Escape") setRegionOpen(false);
+                }} />
+              <button type="button" className="btn btn-xs" disabled={!regionName.trim()}
+                onClick={addRegion}>新建分区</button>
+            </> : <span className="muted">框选元件可自定义</span>}
+            {regions.length > 0 && <>
+              <select value="" aria-label="移除指定分区" onChange={e => {
+                onSetRegions(regions.filter(r => r.id !== e.target.value));
+                setRegionError("");
+              }}>
+                <option value="" disabled>移除分区…</option>
+                {regions.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+              </select>
+              <button type="button" className="btn btn-xs" onClick={() => {
+                onSetRegions([]); setRegionOpen(false);
+              }}>清除分区</button>
+            </>}
+            {regionError && <span className="region-warning" role="alert">{regionError}</span>}
+          </div>}
+
           {selectedElementIds.length > 0 && (
             <>
               <span className="cad-sep" />
               <span className="muted numeric" style={{ fontSize: 10.5 }}>
                 已选 {selectedElementIds.length}
               </span>
+              <button className="btn btn-xs" type="button" onClick={togglePinned}
+                aria-label={allPinned ? "取消固定位置" : "固定位置"} aria-pressed={allPinned}
+                title={allPinned ? "允许自动布局移动" : "重排和 AI 布局时固定位置，仍可手动拖动"}>
+                {allPinned ? <PinOff size={13}/> : <Pin size={13}/>}
+              </button>
               <button
                 type="button"
                 className="btn btn-xs"

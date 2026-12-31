@@ -20,6 +20,9 @@ pub struct Meta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementLayout {
+    /// Keep this part in place during automatic layout and Agent edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,7 +48,17 @@ pub struct SubcircuitGroup {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SchematicRegion {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CircuitIR {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<SchematicRegion>,
     pub schema_version: String,
     #[serde(default)]
     pub meta: Meta,

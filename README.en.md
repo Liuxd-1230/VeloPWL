@@ -70,7 +70,7 @@ cargo build --release -p velopwl-desktop -p velopwl-server
 - `crates/velopwl-ir` — CircuitIR 0.1.0 data model, JSON Schema snapshot, topology validation, and live IR editing operations.
 - `crates/velopwl-core` — MNA, BE/TR PWL transient solver, POP shooting, Floquet AC sweep, stability analyzer, Monte Carlo engine, Type I/II/III compensator synthesis, FFT, and parallel optimizer.
 - `crates/velopwl-importer` — Plain-text SPICE/SIMPLIS netlist importer + Datasheet-to-PWL fitting.
-- `crates/velopwl-mcp` — MCP stdio server (`JSON-RPC 2.0`) + headless CLI (**28 tools** with automatic live canvas forwarding to `velopwl-server`).
+- `crates/velopwl-mcp` — MCP stdio server (`JSON-RPC 2.0`) + headless CLI (**29 tools** with automatic live canvas forwarding to `velopwl-server`).
 - `crates/velopwl-server` — Axum REST + WebSocket backend (`/api/*`, `/ws/sim`, live canvas bridge `/api/canvas/tool`).
 - `web` — Vite + React 19 + TypeScript + `@xyflow/react` + `uPlot` EDA workbench.
 - `xtask` — Automated verification gates (`m0` through `m9`) and schema generator.
@@ -109,7 +109,7 @@ cargo build --release -p velopwl-desktop -p velopwl-server
 | `m9` | Unified Type I/II/III Compensator + interactive Bode pole-zero RC designer, saturating inductor, switching/$C_{\text{oss}}$ loss, unified Human/AI tools (`design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`) | PASS |
 | `m10` | Zero-startup POP-seeded Load Step & Line Step transient verifier (`run_step_response`) + 4-tab Analysis Dialog | PASS |
 | `m11` | CAD-grade schematic editor (rotate/mirror, marquee multi-select, copy/paste, NetLabel/Power ports, orthogonal wire waypoint drag, collapsible hierarchical Subcircuit macros + local library, 25 unified MCP/Agent tools) | PASS |
-| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution, Sugiyama + track-allocated corridor orthogonal router with bridge arcs, bidirectional SIMetrix/SIMPLIS (`.sxsch`/`.sxcmp`/`.wxsch`) & SPICE/LTspice export, OS env-var API key auto-detection proxy, 28 unified MCP/Agent tools | PASS |
+| `m12` | Spec-to-Circuit Power Design Wizard + Markdown/HTML-PDF Review Reports, CAD alignment/distribution, Sugiyama + track-allocated corridor orthogonal router with bridge arcs, bidirectional SIMetrix/SIMPLIS (`.sxsch`/`.sxcmp`/`.wxsch`) & SPICE/LTspice export, OS env-var API key auto-detection proxy, 29 unified MCP/Agent tools | PASS |
 
 Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
 
@@ -137,7 +137,7 @@ npm --prefix web run build
 Open `http://127.0.0.1:3001` once `velopwl-server` prints `VELOPWL_SERVER_LISTENING`.  
 For frontend hot-reload development: run `npm run dev` inside `web/` (Vite proxies `/api` and `/ws` to `127.0.0.1:3001`).
 
-### 2. MCP Configuration (`mcpServers` — 28 Tools)
+### 2. MCP Configuration (`mcpServers` — 29 Tools)
 
 Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so MCP commands draw and simulate live on the open web canvas):
 
@@ -157,8 +157,8 @@ Add the following to your MCP client configuration (set `VELOPWL_SERVER_URL` so 
 
 > When building from source, replace `command` with `<repo>/target/release/velopwl-mcp.exe` (or copy the auto-detected path directly from `Agent → Model & MCP` in the UI).
 
-**Exposed 28 MCP & Live Agent Tools**:
-- **Live Canvas & Schematic (12)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
+**Exposed 29 MCP & Live Agent Tools**:
+- **Live Canvas & Schematic (13)**: `get_schematic`, `new_schematic`, `set_schematic`, `add_element`, `update_element`, `remove_element`, `transform_element`, `manage_subcircuit`, `set_regions`, `connect_pins`, `add_port`, `set_parameter`, `run_simulation`
 - **Simulation, Design & Export (16)**: `validate_circuit`, `run_pop`, `run_transient`, `run_ac_bode`, `sweep_params`, `analyze_stability`, `run_monte_carlo`, `design_compensator`, `run_fft_spectrum`, `measure_waveform`, `optimize_design`, `run_step_response`, `synthesize_converter`, `generate_design_report`, `export_netlist`, `import_model`
 
 ---

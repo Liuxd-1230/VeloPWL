@@ -89,7 +89,7 @@ npm --prefix web run build
 控制台打印 `VELOPWL_SERVER_LISTENING` 后，浏览器打开 `http://127.0.0.1:3001` 即可。  
 如需前端热更新开发，可在 `web/` 目录下执行 `npm run dev`（Vite 自动代理 `/api` 与 `/ws` 到 `127.0.0.1:3001`）。
 
-### 2. MCP 客户端配置（`mcpServers` · 共 28 个工具）
+### 2. MCP 客户端配置（`mcpServers` · 共 29 个工具）
 
 在 MCP 客户端配置中添加如下项（设置 `VELOPWL_SERVER_URL` 后，MCP 调用可直接驱动已打开的 Web 画布实时绘图与仿真）：
 
@@ -109,8 +109,12 @@ npm --prefix web run build
 
 > 若从源码编译，可将 `command` 替换为你的 `<项目目录>\\target\\release\\velopwl-mcp.exe`（或直接从界面右上角 `Agent → 模型 & MCP` 一键复制本机真实路径）。
 
-**已暴露的 28 个 MCP & 内置 Agent 统一工具**：
-- **实时画布与原理图编辑（12）**：`get_schematic`、`new_schematic`、`set_schematic`、`add_element`、`update_element`、`remove_element`、`transform_element`、`manage_subcircuit`、`connect_pins`、`add_port`、`set_parameter`、`run_simulation`
+[Agent 对话历史、用量与草稿验收](./docs/agent-drafts.md)
+
+[原理图分区与自动走线说明](./docs/schematic-regions.md) 包含 AI 分区参数示例、嵌套规则和相关论文。
+
+**已暴露的 29 个 MCP & 内置 Agent 统一工具**：
+- **实时画布与原理图编辑（13）**：`get_schematic`、`new_schematic`、`set_schematic`、`add_element`、`update_element`、`remove_element`、`transform_element`、`manage_subcircuit`、`set_regions`、`connect_pins`、`add_port`、`set_parameter`、`run_simulation`
 - **仿真、综合、报告与导入导出（16）**：`validate_circuit`、`run_pop`、`run_transient`、`run_ac_bode`、`sweep_params`、`analyze_stability`、`run_monte_carlo`、`design_compensator`、`run_fft_spectrum`、`measure_waveform`、`optimize_design`、`run_step_response`、`synthesize_converter`、`generate_design_report`、`export_netlist`、`import_model`
 
 ---
@@ -120,7 +124,7 @@ npm --prefix web run build
 - `crates/velopwl-ir` — CircuitIR 0.1.0 数据模型、JSON Schema 快照、拓扑校验与实时 IR 编辑操作。
 - `crates/velopwl-core` — MNA、BE/TR 分段线性瞬态求解器、POP 打靶、Floquet AC 扫频、稳定性分析、蒙特卡洛、Type I/II/III 补偿器综合、FFT 与并行优化器。
 - `crates/velopwl-importer` — SPICE / SIMetrix / SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）导入导出与 Datasheet-to-PWL 拟合。
-- `crates/velopwl-mcp` — MCP stdio 服务端（`JSON-RPC 2.0`）与无头 CLI（**28 个工具**，支持自动转发至运行中的 `velopwl-server` 画布）。
+- `crates/velopwl-mcp` — MCP stdio 服务端（`JSON-RPC 2.0`）与无头 CLI（**29 个工具**，支持自动转发至运行中的 `velopwl-server` 画布）。
 - `crates/velopwl-server` — Axum REST + WebSocket 后端、LLM 环境变量代理、GitHub Releases 远程 OTA 升级引擎与画布同步桥。
 - `web` — Vite + React 19 + TypeScript + `@xyflow/react` + `uPlot` 前端工作台。
 - `packaging` — Windows Inno Setup 6 安装包脚本与一键发布打包脚本。
@@ -160,7 +164,7 @@ npm --prefix web run build
 | `m9` | 统一 Type I/II/III 补偿器 + 交互式波特图零极点 RC 设计器、饱和电感、开关/$C_{\text{oss}}$ 损耗与人机统一工具 | PASS |
 | `m10` | 基于 POP 稳态的负载/线电压阶跃验证器（`run_step_response`）与四合一分析弹窗 | PASS |
 | `m11` | CAD 级原理图编辑器（旋转镜像、框选、复制粘贴、无线网络标签、导线拐点拖拽、可折叠子电路宏库、25 个统一工具） | PASS |
-| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（28 个统一工具） | PASS |
+| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（29 个统一工具） | PASS |
 
 可通过 `cargo xtask gate m0` ... `cargo xtask gate m9` 运行任意门禁验证。
 

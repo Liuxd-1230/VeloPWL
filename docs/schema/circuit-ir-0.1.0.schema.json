@@ -1396,6 +1396,10 @@
           "default": false,
           "type": "boolean"
         },
+        "pinned": {
+          "description": "Keep this part in place during automatic layout and Agent edits.",
+          "type": "boolean"
+        },
         "rot": {
           "default": 0,
           "description": "Clockwise rotation in degrees (0, 90, 180, 270)",
@@ -1476,6 +1480,29 @@
       "required": [
         "x",
         "y"
+      ],
+      "type": "object"
+    },
+    "SchematicRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "members": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "members",
+        "name"
       ],
       "type": "object"
     },
@@ -1741,6 +1768,12 @@
       },
       "default": {},
       "type": "object"
+    },
+    "regions": {
+      "items": {
+        "$ref": "#/definitions/SchematicRegion"
+      },
+      "type": "array"
     },
     "schemaVersion": {
       "type": "string"

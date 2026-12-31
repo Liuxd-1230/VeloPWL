@@ -342,6 +342,11 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "set_regions",
+            "description": velopwl_ir::edit::REGIONS_HELP,
+            "inputSchema": velopwl_ir::edit::regions_schema()
+        }),
+        json!({
             "name": "manage_subcircuit",
             "description": "Group multiple elements into a reusable hierarchical Subcircuit macro block, collapse/expand it on the schematic, or ungroup it.",
             "inputSchema": {

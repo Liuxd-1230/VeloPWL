@@ -1646,6 +1646,7 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
                         rot,
                         flip_x,
                         flip_y: false,
+                        pinned: false,
                     },
                 );
             }
@@ -1864,6 +1865,7 @@ pub fn import_sxsch(content: &str, name: &str) -> Result<SxschImportResult, Stri
             probes,
         })],
         layout,
+        regions: Vec::new(),
         wire_offsets: BTreeMap::new(),
         groups: Vec::new(),
     };

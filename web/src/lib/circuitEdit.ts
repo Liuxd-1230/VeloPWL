@@ -666,7 +666,10 @@ export function renameElementId(circuit: CircuitIR, oldId: string, rawNewId: str
   const groups = circuit.groups?.map(g => ({
     ...g, members: g.members.map(id => id === oldId ? newId : id),
   }));
-  return { ...circuit, elements, analyses, layout, groups };
+  const regions = circuit.regions?.map(r => ({
+    ...r, members: r.members.map(id => id === oldId ? newId : id),
+  }));
+  return { ...circuit, elements, analyses, layout, groups, regions };
 }
 
 export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: string): CircuitIR | null {
@@ -984,7 +987,15 @@ export function deleteElementsFromCircuit(circuit: CircuitIR, ids: string[]): Ci
     .filter((g) => !delSet.has(g.id))
     .map((g) => ({ ...g, members: g.members.filter((m) => !delSet.has(m)) }))
     .filter((g) => g.members.length >= 2);
-  return pruneUnusedNets({ ...circuit, elements: remaining, layout, groups });
+  const seenRegions = new Set<string>();
+  const regions = circuit.regions?.map(r => ({...r, members: r.members.filter(id => !delSet.has(id))}))
+    .filter(r => {
+      const key = JSON.stringify([...r.members].sort());
+      if (!r.members.length || seenRegions.has(key)) return false;
+      seenRegions.add(key);
+      return true;
+    });
+  return pruneUnusedNets({ ...circuit, elements: remaining, layout, groups, regions });
 }
 
 export function duplicateElementsInCircuit(
@@ -1072,6 +1083,7 @@ export function duplicateElementsInCircuit(
     const prevL = sourceLayout[oldId];
     nextLayout[newId] = {
       ...(prevL ?? {}),
+      pinned: undefined,
       x: (prevL?.x ?? 260) + delta.x,
       y: (prevL?.y ?? 160) + delta.y,
     };
@@ -1263,6 +1275,7 @@ export function insertLoopBodeKit(circuit: CircuitIR): {
     ...circuit,
     nodes: Array.from(new Set([...circuit.nodes, outNet, fbNet])),
     elements: [...elements, vacEl, bpEl],
+    layout: { ...circuit.layout, [acId]: { flipX: true } },
   });
   return { circuit: next, acId, probeId };
 }

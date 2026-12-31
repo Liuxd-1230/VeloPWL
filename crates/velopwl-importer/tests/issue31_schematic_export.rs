@@ -658,6 +658,7 @@ fn issue31_honors_layout_rotation_pin_geometry() {
             rot: 90,
             flip_x: false,
             flip_y: false,
+            pinned: false,
         },
     );
     ir.layout.insert(
@@ -668,6 +669,7 @@ fn issue31_honors_layout_rotation_pin_geometry() {
             rot: 180,
             flip_x: false,
             flip_y: false,
+            pinned: false,
         },
     );
     let asc = export_ltspice_asc(&ir);
