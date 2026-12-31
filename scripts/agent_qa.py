@@ -65,6 +65,23 @@ class LocalModel(BaseHTTPRequestHandler):
             delta = {"tool_calls":[dict(index=0,id=str(turn),function=dict(name=name,arguments=json.dumps({"value":value})))]}
             if prompt == "lie" or (prompt in ("ripple","interpolate") and turn):
                 delta = {"content":"已达标"}
+        elif prompt in ("v2cot_repair","v2cot_unresolved","v2cot_nested"):
+            step = sum(m["role"] == "tool" for m in messages)
+            circuit = Path("examples/v2cot_buck_12v5v.circuit.json").read_text("utf8")
+            actions = [("new_schematic",dict(template="blank",name="V²-COT")),
+                       ("run_simulation",dict(mode="pop")),
+                       ("run_ptc",dict(code="return {solver_checks:{pop:true},converged:true};")),
+                       ("get_schematic",{})]
+            if prompt=="v2cot_repair":
+                actions.extend([("run_ptc",dict(code="return velopwl.setSchematic("+circuit+");")),
+                                ("run_ptc",dict(code="return velopwl.runPop();"))])
+            if prompt=="v2cot_nested":
+                actions=[("run_ptc",dict(code="velopwl.newSchematic('blank','test');velopwl.runPop();"
+                    +"velopwl.setSchematic("+circuit+");return velopwl.runPop();"))]
+            delta={"content":"检查已结束。"}
+            if step<len(actions):
+                name,args=actions[step]
+                delta={"tool_calls":[dict(index=0,id="s"+str(step),function=dict(name=name,arguments=json.dumps(args)))]}
         elif messages[-1]["role"] == "tool" and prompt != "repeat":
             if prompt == "slow":
                 time.sleep(10)
@@ -250,6 +267,24 @@ def exercise(url, token, config):
             if prompt=="fix":
                 first=next(e for e in events if e["type"]=="tool_execution_end")
                 assert first["execution_ok"] and not first["ok"]
+        print("PASS",prompt,flush=True)
+
+    for prompt in ("v2cot_repair","v2cot_unresolved","v2cot_nested"):
+        body=post("agent/pi/stream",dict(**config,prompt=prompt,circuit=base,request_id=prompt))
+        events=[json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
+        steps=[e for e in events if e["type"]=="tool_execution_end"]
+        if prompt!="v2cot_nested":
+            assert steps[0]["ok"] and steps[0]["converged"] is None,steps
+            assert not steps[1]["ok"] and steps[1]["converged"] is False,steps
+            assert steps[2]["converged"] is None,steps
+        end=events[-1]
+        if prompt=="v2cot_unresolved":
+            assert end["type"]=="error" and "POP" in end["message"] and not end.get("proposal"),end
+        else:
+            assert steps[-1]["converged"] and end["type"]=="agent_end",steps
+            assert end["proposal"]["new_document"] and end["proposal"]["valid"]
+            assert end["proposal"]["circuit"]["parameters"]["Vref"]==4.99
+        assert live()==original
         print("PASS",prompt,flush=True)
 
     def isolated(name):

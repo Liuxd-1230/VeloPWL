@@ -159,7 +159,7 @@ export function lintCircuitSchematic(circuit: CircuitIR, label = circuit.meta?.n
       edge.target,
       edge.data?.wireOffset ?? 0,
       (edge.data?.obstacles as RouteBox[]) ?? boxes,
-      edge.data?.corridorY
+      edge.data?.corridorY, edge.data?.sourceStub
     );
     bends += Math.max(0, geom.pts.length - 2);
     for (let i = 0; i < geom.pts.length - 1; i++) {
@@ -273,7 +273,7 @@ export function collectGraphWireYs(
       edge.target,
       0,
       (edge.data?.obstacles as RouteBox[]) ?? [],
-      edge.data?.corridorY
+      edge.data?.corridorY, edge.data?.sourceStub
     );
     out.set(
       edge.id,

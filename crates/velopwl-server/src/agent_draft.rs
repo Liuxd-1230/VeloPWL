@@ -15,20 +15,37 @@ pub(crate) fn topology(value: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
-// Only inspect solver output, never a model-authored PTC return value.
+// Only trusted solver fields count. Never inspect model-authored PTC result or logs.
+pub(crate) type SolverChecks = std::collections::BTreeMap<String, bool>;
+
+pub(crate) fn solver_checks(value: &Value) -> SolverChecks {
+    let mut checks = SolverChecks::new();
+    if let Some(map) = value["solver_checks"].as_object() {
+        for (kind, status) in map {
+            if let Some(ok) = status.as_bool() {
+                checks.insert(kind.clone(), ok);
+            }
+        }
+    }
+    for source in [value, &value["simulation"]] {
+        for kind in ["pop", "ac", "transient"] {
+            if let Some(ok) = source[kind]["converged"].as_bool() {
+                // A missing POP prevents an AC sweep from even starting.
+                if kind == "ac" && source["pop"]["converged"] == false &&
+                    source["ac"]["diagnostics"].as_array().is_some_and(|d|
+                        d.iter().any(|item| item["code"] == "AC-NO-POP")) {
+                    continue;
+                }
+                checks.insert(kind.into(), ok);
+            }
+        }
+    }
+    checks
+}
+
 pub(crate) fn convergence(value: &Value) -> Option<bool> {
-    [
-        "",
-        "/pop",
-        "/ac",
-        "/transient",
-        "/simulation/pop",
-        "/simulation/ac",
-        "/simulation/transient",
-    ]
-    .iter()
-    .filter_map(|path| value.pointer(path)?.get("converged")?.as_bool())
-    .reduce(|a, b| a && b)
+    let checks = solver_checks(value);
+    checks.values().copied().reduce(|a,b| a && b).or_else(|| value["converged"].as_bool())
 }
 
 pub(crate) struct Draft {
@@ -156,6 +173,18 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2cot_starts_and_locks() {
+        let mut d=draft();
+        let (v,_)=d.call("new_schematic",&json!({"template":"v2cot","name":"V²-COT"})).unwrap();
+        let pop=&v["simulation"]["pop"];
+        assert_eq!(v["simulation"]["ac"]["converged"],true);
+        assert!((190_000.0..210_000.0).contains(&pop["switchingFreqHz"].as_f64().unwrap()));
+        assert_eq!(pop["converged"],true);
+        assert_eq!(pop["triggered"],true);
+        assert!((4.95..5.05).contains(&pop["metrics"]["vout_avg"].as_f64().unwrap()));
+    }
 
     #[test]
     fn new_documents_are_distinct_even_inside_scripts() {

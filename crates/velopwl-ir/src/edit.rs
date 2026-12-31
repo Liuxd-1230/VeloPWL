@@ -6,7 +6,7 @@ use crate::model::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-/// Create a starter schematic (`blank`, `buck_ol`, `boost_ol`).
+/// Create a starter schematic (`blank`, `buck_ol`, `boost_ol`, `v2cot`).
 pub fn new_schematic(template: &str, name: &str) -> CircuitIR {
     let title = if name.trim().is_empty() {
         "new-schematic"
@@ -14,6 +14,12 @@ pub fn new_schematic(template: &str, name: &str) -> CircuitIR {
         name.trim()
     };
     let val = match template {
+        "v2cot" => {
+            let mut data: Value = serde_json::from_str(include_str!("../../../examples/v2cot_buck_12v5v.circuit.json"))
+                .expect("bundled V²-COT template");
+            data["meta"]["name"] = json!(title);
+            data
+        }
         "boost_ol" | "boost" => json!({
             "schemaVersion": "0.1.0",
             "meta": { "name": title, "description": "12V->24V Boost schematic", "tags": ["custom", "boost"] },

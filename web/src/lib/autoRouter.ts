@@ -203,7 +203,8 @@ function preferredRoute(
   targetId: string,
   userOffset: number,
   obstacles: RouteBox[],
-  corridorY?: number
+  corridorY?: number,
+  sourceStub = 16
 ): {
   pts: Point2D[];
   handleX: number;
@@ -217,14 +218,13 @@ function preferredRoute(
   const sDir = sPos === "left" ? -1 : sPos === "right" ? 1 : sPos === "top" ? -1 : 1;
   const tDir = tPos === "left" ? -1 : tPos === "right" ? 1 : tPos === "top" ? -1 : 1;
   const exclude = new Set([sourceId, targetId]);
-  const stub = 16;
 
   // 1. User manually dragged a waypoint offset -> honor explicit userOffset directly
   if (Math.abs(userOffset) >= 0.5) {
     if (corridorY !== undefined) {
       const cy = corridorY + userOffset;
-      const sx1 = sHoriz ? sx + sDir * stub : sx;
-      const tx1 = tHoriz ? tx + tDir * stub : tx;
+      const sx1 = sHoriz ? sx + sDir * sourceStub : sx;
+      const tx1 = tHoriz ? tx + tDir * 16 : tx;
       const pts: Point2D[] = [{ x: sx, y: sy }];
       if (sHoriz) pts.push({ x: sx1, y: sy });
       pts.push({ x: sx1, y: cy }, { x: tx1, y: cy });
@@ -310,8 +310,8 @@ function preferredRoute(
 
   // 2. If a dedicated track-allocated corridorY was assigned (feedback / cross-zone wire), use clean corridor route!
   if (corridorY !== undefined) {
-    let sx1 = sHoriz ? sx + sDir * stub : sx;
-    let tx1 = tHoriz ? tx + tDir * stub : tx;
+    let sx1 = sHoriz ? sx + sDir * sourceStub : sx;
+    let tx1 = tHoriz ? tx + tDir * 16 : tx;
     // Ensure vertical drop from (sx1, sy) -> (sx1, corridorY) doesn't slice through a shunt component underneath a rail junction
     const findClearVerticalX = (x0: number, yA: number, yB: number, endX: number, direction: number): number => {
       const hitsAt = (x: number) =>
@@ -460,8 +460,8 @@ function preferredRoute(
   }
 
   // 5. Fallback smart obstacle-avoiding corridor detour: find nearest clear Y above or below blocking boxes
-  const sx1 = sHoriz ? sx + sDir * stub : sx;
-  const tx1 = tHoriz ? tx + tDir * stub : tx;
+  const sx1 = sHoriz ? sx + sDir * sourceStub : sx;
+  const tx1 = tHoriz ? tx + tDir * 16 : tx;
   const loX = Math.min(sx1, tx1) - 8;
   const hiX = Math.max(sx1, tx1) + 8;
   const relevantBoxes = obstacles.filter(

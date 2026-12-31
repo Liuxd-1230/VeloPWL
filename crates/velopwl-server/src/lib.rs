@@ -335,6 +335,7 @@ async fn examples() -> Result<Json<Value>, ApiErr> {
         "m8_sync_buck_12v3v3_deadtime",
         "m9_buck_type3_compensator",
         "cot_buck_12v3v3",
+        "v2cot_buck_12v5v",
     ];
     let mut arr = Vec::new();
     for (id, bundled) in ids {
@@ -1070,7 +1071,8 @@ pub(crate) fn execute_canvas_tool_sync(state: &AppState, name: &str, args: &Valu
                 .unwrap_or("ai-schematic");
             let ir = velopwl_ir::edit::new_schematic(tpl, title);
             *state.canvas.write().unwrap() = Some(ir.clone());
-            let sim = run_live_simulation(&ir, "all").ok();
+            // A blank divider has no switching period. POP is inapplicable until built.
+            let sim = if tpl == "blank" { None } else { run_live_simulation(&ir, "all").ok() };
             broadcast_canvas(&state, "new_schematic", &ir, sim.clone());
             Ok(json!({
                 "ok": true,
@@ -1134,6 +1136,7 @@ pub(crate) fn execute_canvas_tool_sync(state: &AppState, name: &str, args: &Valu
                 "logs": out.logs,
                 "toolCalls": out.tool_calls,
                 "converged": out.converged,
+                "solver_checks": out.solver_checks,
                 "elapsedMs": out.elapsed_ms,
                 "error": out.error
             }))

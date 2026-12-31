@@ -26,6 +26,7 @@ export interface OrthogonalEdgeData extends Record<string, unknown> {
   netName: string;
   wireOffset?: number;
   corridorY?: number;
+  sourceStub?: number;
   obstacles?: RoutingObstacle[];
   verticalCrossings?: VerticalWireSegment[];
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
@@ -67,7 +68,7 @@ export function OrthogonalEdge({
     target,
     userOffset,
     d?.obstacles ?? [],
-    d?.corridorY
+    d?.corridorY, d?.sourceStub
   );
   const path = polylineToSvgPath(geom.pts, d?.verticalCrossings, d?.netName);
 

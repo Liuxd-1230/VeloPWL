@@ -56,6 +56,7 @@ export interface CircuitEdgeData extends Record<string, unknown> {
   netName: string;
   wireOffset?: number;
   corridorY?: number;
+  sourceStub?: number;
   obstacles?: RouteBox[];
   verticalCrossings?: Array<{ x: number; y1: number; y2: number; net: string }>;
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
@@ -738,6 +739,42 @@ export function buildCircuitGraph(
     });
     const widestGroup = Math.max(1, ...Array.from(shuntNets.values(), group => group.length));
     columnX += Math.max(columnStep, widestGroup === 1 ? 192 : 208 + (widestGroup - 1) * 112);
+  }
+
+  // A synchronous one-shot shares the complementary gate between the low side
+  // and timer reset. Put the reset below its capacitor and the latch beside it.
+  const complementaryDrivers=new Set<string>();
+  for (const latch of ctrlEls.filter(e=>e.kind==="sr_latch" && e.out_bar)) {
+    const driven=powerEls.filter(e=>e.kind==="pwl_switch" && e.control?.signal===latch.out_bar);
+    if (driven.length!==2 || !driven.some(e=>branch(e)==="sw")) continue;
+    const reset=driven.find(e=>branch(e)!=="sw" && isShuntToGround(e,gnd));
+    if (!reset) continue;
+    const timer=outShunts.find(e=>e.kind==="capacitor" && branch(e)===branch(reset));
+    const pos=timer && positions.get(timer.id);
+    if (!pos || !ctrlEls.some(e=>e.kind==="comparator" && e.out===latch.reset && e.inp===branch(reset))) continue;
+    const x=pos.x-VERT_CENTER_X;
+    const moves=[{id:reset.id,x,y:pos.y+112},{id:latch.id,x:x-208,y:controlTop-32}];
+    if (moves.every(m=>Array.from(positions).every(([id,q])=>id===m.id ||
+        Math.abs(q.x-m.x)>=112 || Math.abs(q.y-m.y)>=96))) {
+      complementaryDrivers.add(latch.id);
+      for (const m of moves) positions.set(m.id,{x:m.x,y:m.y});
+    }
+  }
+
+  // Keep the two comparator inputs on separate vertical returns. Align the
+  // timer reference directly with the lower input so it needs no U-turn.
+  for (const latch of ctrlEls.filter(e=>e.kind==="sr_latch")) {
+    const fb=ctrlEls.find(e=>e.kind==="comparator" && e.out===latch.set && e.inn==="vout");
+    const cmp=ctrlEls.find(e=>e.kind==="comparator" && e.out===latch.reset);
+    const ref=cmp && ctrlEls.find(e=>e.kind==="vsource" && e.p===cmp.inn);
+    if (!fb || !cmp || !ref || !outShunts.some(e=>e.kind==="capacitor" && branch(e)===cmp.inp)) continue;
+    const p=positions.get(cmp.id)!, f=positions.get(fb.id)!;
+    if(p.x!==f.x || p.y<f.y+112) continue;
+    const x=p.x+144;
+    if (Array.from(positions).some(([id,q])=>id!==cmp.id && id!==ref.id &&
+        q.x>x-248 && q.x<x+128 && q.y>p.y-96 && q.y<p.y+160)) continue;
+    positions.set(cmp.id,{x,y:p.y});
+    positions.set(ref.id,{x:x-136,y:p.y+64});
   }
 
   // An explicitly placed driver is the origin of its downstream chain.
@@ -1515,7 +1552,8 @@ export function buildCircuitGraph(
         corridorY = undefined;
       } else if (isGateDrive || isCurrSense) {
         const lane = midTracks.alloc(sp.x, dp.x, 16);
-        corridorY = localCorridorBase(effSrcId, effDstId, false) + lane * 16;
+        const track = complementaryDrivers.has(effSrcId) && lane < 2 ? 1-lane : lane;
+        corridorY = localCorridorBase(effSrcId, effDstId, false) + track * 16;
       } else if (isElecFeedback && isBackward && el.kind === "summer" &&
                  effSrcId.startsWith("__junc_") && dp.y > sp.y + 128) {
         // Enter the left pins from above the summer, clear of the parallel branch.
@@ -1560,6 +1598,7 @@ export function buildCircuitGraph(
           netName: sig,
           wireOffset: wireOffsetOf(eid),
           corridorY,
+          sourceStub: isGateDrive && effSrcHandle==="pin:out_bar" ? 32 : undefined,
           onWireOffsetChange,
         },
         markerEnd: { type: MarkerType.ArrowClosed, width: 12, height: 12, color },
@@ -1584,7 +1623,7 @@ export function buildCircuitGraph(
     if (!src || !dst || !edge.data) continue;
     const a = pinWorldPos(src, edge.sourceHandle), b = pinWorldPos(dst, edge.targetHandle);
     const {pts} = computeOrthogonalWaypoints(a.x,a.y,b.x,b.y,a.side as Position,b.side as Position,
-      src.id,dst.id,edge.data.wireOffset ?? 0,obstacles,edge.data.corridorY);
+      src.id,dst.id,edge.data.wireOffset ?? 0,obstacles,edge.data.corridorY,edge.data.sourceStub);
     for (let i=1; i<pts.length; i++) {
       const u = pts[i-1], v = pts[i];
       if (u.x === v.x && u.y !== v.y) {
@@ -1638,7 +1677,8 @@ export function pinWorldPos(
     handle === "pin:out_hi" ||
     handle === "pin:out_bar"
   ) {
-    const dy = handle === "pin:out_hi" || handle === "pin:out_bar" ? -8 : handle === "pin:den" ? 0 : 0;
+    const dy = handle === "pin:out_bar" ? 8 :
+      handle === "pin:out_hi" || (handle === "pin:out" && data.element.kind==="sr_latch" && data.element.out_bar) ? -8 : 0;
     return { x: x + HORIZ_W, y: y + HORIZ_CENTER_OFFSET + dy, side: "right" };
   }
   if (handle === "pin:out_lo") {

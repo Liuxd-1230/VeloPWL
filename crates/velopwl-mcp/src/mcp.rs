@@ -225,11 +225,11 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "new_schematic",
-            "description": "Create a new blank, Buck, or Boost schematic on the live canvas and run initial simulation.",
+            "description": "Create a blank, Buck, Boost or V²-COT (12 V to 5 V) schematic.",
             "inputSchema": {
                 "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
                 "properties": {
-                    "template": {"type": "string", "enum": ["blank", "buck_ol", "boost_ol"], "default": "blank"},
+                    "template": {"type": "string", "enum": ["blank", "buck_ol", "boost_ol", "v2cot"], "default": "blank"},
                     "name": {"type": "string", "description": "Name of the new schematic"}
                 }
             }

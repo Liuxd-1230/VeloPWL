@@ -1,0 +1,215 @@
+{
+  "schemaVersion": "0.1.0",
+  "meta": {
+    "name": "V²-COT Buck 12V→5V",
+    "description": "Direct output ripple feedback, fixed on-time timer, ideal complementary gates. Initial conditions near rated load.",
+    "tags": [
+      "buck",
+      "v2",
+      "cot"
+    ]
+  },
+  "ground": "gnd",
+  "nodes": [
+    "gnd",
+    "vin",
+    "sw",
+    "vout",
+    "vref",
+    "v_ton",
+    "v_th"
+  ],
+  "signals": [
+    "cot_trig",
+    "cot_timeout",
+    "gate",
+    "gate_n"
+  ],
+  "parameters": {
+    "Vin": 12.0,
+    "Vref": 4.99,
+    "L": 4.7e-05,
+    "C": 0.00022,
+    "Rload": 5,
+    "Ichg": 0.001,
+    "Cton": 2.08e-09,
+    "Resr": 0.03
+  },
+  "elements": [
+    {
+      "kind": "vsource",
+      "id": "V1",
+      "p": "vin",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
+    },
+    {
+      "kind": "pwl_switch",
+      "id": "S1",
+      "p": "vin",
+      "n": "sw",
+      "on": {
+        "r": 0.035
+      },
+      "off": {
+        "r": 10000000.0
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate",
+        "vth": 0.5
+      }
+    },
+    {
+      "id": "S2",
+      "kind": "pwl_switch",
+      "p": "sw",
+      "n": "gnd",
+      "on": {
+        "r": 0.025
+      },
+      "off": {
+        "r": 100000000.0
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate_n",
+        "vth": 0.5
+      }
+    },
+    {
+      "kind": "inductor",
+      "id": "L1",
+      "p": "sw",
+      "n": "vout",
+      "l": "$L",
+      "dcr": 0.025,
+      "ic": 1
+    },
+    {
+      "kind": "capacitor",
+      "id": "C1",
+      "p": "vout",
+      "n": "gnd",
+      "c": "$C",
+      "esr": "$Resr",
+      "ic": 5
+    },
+    {
+      "kind": "resistor",
+      "id": "R1",
+      "p": "vout",
+      "n": "gnd",
+      "r": "$Rload"
+    },
+    {
+      "kind": "vsource",
+      "id": "VREF",
+      "p": "vref",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": "$Vref"
+      }
+    },
+    {
+      "kind": "comparator",
+      "id": "CMP_FB",
+      "inp": "vref",
+      "inn": "vout",
+      "out": "cot_trig",
+      "voh": 1.0,
+      "vol": 0.0,
+      "hyst": 0.002
+    },
+    {
+      "kind": "sr_latch",
+      "id": "SR_COT",
+      "set": "cot_trig",
+      "reset": "cot_timeout",
+      "out": "gate",
+      "out_bar": "gate_n",
+      "vth": 0.5,
+      "voh": 1.0,
+      "vol": 0.0
+    },
+    {
+      "kind": "isource",
+      "id": "I_TON",
+      "p": "gnd",
+      "n": "v_ton",
+      "waveform": {
+        "type": "dc",
+        "value": "$Ichg"
+      }
+    },
+    {
+      "kind": "capacitor",
+      "id": "C_TON",
+      "p": "v_ton",
+      "n": "gnd",
+      "c": "$Cton",
+      "ic": 0.0
+    },
+    {
+      "kind": "pwl_switch",
+      "id": "S_TON_RST",
+      "p": "v_ton",
+      "n": "gnd",
+      "on": {
+        "r": 1.0
+      },
+      "off": {
+        "r": 10000000.0
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate_n",
+        "vth": 0.5
+      }
+    },
+    {
+      "kind": "vsource",
+      "id": "V_TON_TH",
+      "p": "v_th",
+      "n": "gnd",
+      "waveform": {
+        "type": "dc",
+        "value": 1.0
+      }
+    },
+    {
+      "kind": "comparator",
+      "id": "CMP_TON",
+      "inp": "v_ton",
+      "inn": "v_th",
+      "out": "cot_timeout",
+      "voh": 1.0,
+      "vol": 0.0,
+      "hyst": 0.002
+    }
+  ],
+  "analyses": [
+    {
+      "id": "tran",
+      "kind": "transient",
+      "tStart": 0,
+      "tEnd": 0.0002,
+      "hInit": 2e-09,
+      "hMin": 1e-12,
+      "hMax": 2e-08,
+      "metricsWindowCycles": 5,
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "v(v_ton)",
+        "s(gate)",
+        "s(cot_timeout)",
+        "v(sw)"
+      ]
+    }
+  ]
+}

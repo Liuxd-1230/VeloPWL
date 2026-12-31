@@ -271,6 +271,34 @@ describe("schematic lint gate", () => {
     assert.ok(renamed.elements.some(e => e.ins?.includes("i(L7)")));
   });
 
+  it("keeps complementary latch outputs on distinct horizontal and vertical tracks",()=>{
+    const c=examples.find(e=>e.id==="v2cot_buck_12v5v")!.circuit;
+    const graph=buildCircuitGraph(c,{},null,null,"select",new Set(),null,true,false,false,null);
+    const routes=graph.edges.filter(e=>e.id.startsWith("sig-")).map(e=>{
+      const a=pinWorldPos(graph.nodes.find(n=>n.id===e.source)!,e.sourceHandle);
+      const b=pinWorldPos(graph.nodes.find(n=>n.id===e.target)!,e.targetHandle);
+      const {pts}=computeOrthogonalWaypoints(a.x,a.y,b.x,b.y,a.side as Position,b.side as Position,
+        e.source,e.target,0,e.data!.obstacles!,e.data!.corridorY,e.data!.sourceStub);
+      return {net:e.data!.netName,pts};
+    });
+    assert.equal(routes.filter(r=>r.net==="gate_n").length,2);
+    for(const r of routes.filter(t=>t.net==="gate_n")){
+      const q=routes.find(t=>t.net==="gate")!;
+      assert.ok(q.pts[0].y<r.pts[0].y);
+    }
+    for(const [idx,q] of routes.entries()) for(const r of routes.slice(idx+1)){
+      if (q.net===r.net) continue;
+      for(const [i,a] of q.pts.slice(1).entries())for(const [j,b] of r.pts.slice(1).entries()){
+        const u=q.pts[i],v=r.pts[j];
+        for(const [axis,other] of [["x","y"],["y","x"]] as const){
+          if(a[axis]!==u[axis] || b[axis]!==v[axis] || a[axis]!==b[axis]) continue;
+          assert.ok(Math.min(Math.max(a[other],u[other]),Math.max(b[other],v[other]))<=
+            Math.max(Math.min(a[other],u[other]),Math.min(b[other],v[other])));
+        }
+      }
+    }
+  });
+
   it("loads all built-in examples", () => {
     assert.ok(examples.length >= 10);
   });
