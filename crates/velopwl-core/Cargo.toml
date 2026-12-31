@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+velopwl-wave = { path = "../velopwl-wave" }
 velopwl-ir = { path = "../velopwl-ir" }
 serde = { workspace = true }
 rayon = "1.10"

@@ -19,6 +19,7 @@ pub struct TransientOptions {
     pub metrics_window_cycles: u32,
     pub probes: Vec<String>,
     pub max_steps: u64,
+    pub lte_rel_tol: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +358,7 @@ pub enum ControlBlock {
         voh: f64,
         vol: f64,
         init_high: bool,
+        min_off_time: f64,
     },
     Deadtime {
         id: String,
@@ -553,7 +555,10 @@ pub struct Netlist {
     pub bode_probes: Vec<BodeProbeMeta>,
 }
 
-pub(crate) fn eval(e: &velopwl_ir::NumExpr, params: &std::collections::BTreeMap<String, f64>) -> Result<f64, String> {
+pub(crate) fn eval(
+    e: &velopwl_ir::NumExpr,
+    params: &std::collections::BTreeMap<String, f64>,
+) -> Result<f64, String> {
     e.eval(params)
 }
 
@@ -608,11 +613,9 @@ impl Netlist {
             .position(|n| n == &ir.ground)
             .ok_or_else(|| format!("ground {} not in nodes", ir.ground))?;
 
-        let mut cap_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> =
-            HashMap::new();
+        let mut cap_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> = HashMap::new();
         let mut ind_parasitics: HashMap<String, (Option<usize>, f64)> = HashMap::new();
-        let mut tx_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> =
-            HashMap::new();
+        let mut tx_parasitics: HashMap<String, (Option<usize>, Option<usize>, f64, f64)> = HashMap::new();
 
         for e in &ir.elements {
             match e {
@@ -1193,108 +1196,55 @@ impl Netlist {
                 Element::And {
                     id,
                     out,
-                    ins: ii,
+                    ins,
                     vth,
                     voh,
                     vol,
-                } => {
-                    let mut refs = Vec::new();
-                    for s in ii {
-                        refs.push(sref(s)?);
-                    }
-                    controls.push(ControlBlock::Logic {
-                        id: id.clone(),
-                        op: LogicOp::And,
-                        out: sout(out)?,
-                        ins: refs,
-                        vth: *vth,
-                        voh: *voh,
-                        vol: *vol,
-                    });
                 }
-                Element::Or {
+                | Element::Or {
                     id,
                     out,
-                    ins: ii,
+                    ins,
                     vth,
                     voh,
                     vol,
-                } => {
-                    let mut refs = Vec::new();
-                    for s in ii {
-                        refs.push(sref(s)?);
-                    }
-                    controls.push(ControlBlock::Logic {
-                        id: id.clone(),
-                        op: LogicOp::Or,
-                        out: sout(out)?,
-                        ins: refs,
-                        vth: *vth,
-                        voh: *voh,
-                        vol: *vol,
-                    });
                 }
-                Element::Nand {
+                | Element::Nand {
                     id,
                     out,
-                    ins: ii,
+                    ins,
                     vth,
                     voh,
                     vol,
-                } => {
-                    let mut refs = Vec::new();
-                    for s in ii {
-                        refs.push(sref(s)?);
-                    }
-                    controls.push(ControlBlock::Logic {
-                        id: id.clone(),
-                        op: LogicOp::Nand,
-                        out: sout(out)?,
-                        ins: refs,
-                        vth: *vth,
-                        voh: *voh,
-                        vol: *vol,
-                    });
                 }
-                Element::Nor {
+                | Element::Nor {
                     id,
                     out,
-                    ins: ii,
+                    ins,
                     vth,
                     voh,
                     vol,
-                } => {
-                    let mut refs = Vec::new();
-                    for s in ii {
-                        refs.push(sref(s)?);
-                    }
-                    controls.push(ControlBlock::Logic {
-                        id: id.clone(),
-                        op: LogicOp::Nor,
-                        out: sout(out)?,
-                        ins: refs,
-                        vth: *vth,
-                        voh: *voh,
-                        vol: *vol,
-                    });
                 }
-                Element::Xor {
+                | Element::Xor {
                     id,
                     out,
-                    ins: ii,
+                    ins,
                     vth,
                     voh,
                     vol,
                 } => {
-                    let mut refs = Vec::new();
-                    for s in ii {
-                        refs.push(sref(s)?);
-                    }
+                    let op = match e {
+                        Element::And { .. } => LogicOp::And,
+                        Element::Or { .. } => LogicOp::Or,
+                        Element::Nand { .. } => LogicOp::Nand,
+                        Element::Nor { .. } => LogicOp::Nor,
+                        _ => LogicOp::Xor,
+                    };
                     controls.push(ControlBlock::Logic {
                         id: id.clone(),
-                        op: LogicOp::Xor,
+                        op,
                         out: sout(out)?,
-                        ins: refs,
+                        ins: ins.iter().map(|s| sref(s)).collect::<Result<_, _>>()?,
                         vth: *vth,
                         voh: *voh,
                         vol: *vol,
@@ -1328,7 +1278,11 @@ impl Netlist {
                     voh,
                     vol,
                     init_high,
+                    min_off_time,
                 } => {
+                    if !min_off_time.is_finite() || *min_off_time < 0.0 {
+                        return Err(format!("{id}: min_off_time must be finite and nonnegative"));
+                    }
                     let ob = match out_bar {
                         Some(s) => Some(sout(s)?),
                         None => None,
@@ -1343,6 +1297,7 @@ impl Netlist {
                         voh: *voh,
                         vol: *vol,
                         init_high: *init_high,
+                        min_off_time: *min_off_time,
                     });
                 }
                 Element::Deadtime {
@@ -1421,12 +1376,7 @@ impl Netlist {
                         ic: *ic,
                     });
                 }
-                Element::BodeProbe {
-                    id,
-                    num,
-                    den,
-                    source,
-                } => {
+                Element::BodeProbe { id, num, den, source } => {
                     bode_probes.push(BodeProbeMeta {
                         id: id.clone(),
                         num: sref(num)?,
@@ -1459,13 +1409,10 @@ impl Netlist {
             metrics_window_cycles: ta.metrics_window_cycles,
             probes: ta.probes.clone(),
             max_steps,
+            lte_rel_tol: None,
         };
 
-        let dev_index: HashMap<&str, usize> = devices
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (d.id(), i))
-            .collect();
+        let dev_index: HashMap<&str, usize> = devices.iter().enumerate().map(|(i, d)| (d.id(), i)).collect();
         let mut probes = Vec::new();
         for p in &ta.probes {
             let s = p.trim();
@@ -1537,9 +1484,7 @@ impl Netlist {
             }
         }
         self.devices.iter().find_map(|d| match d {
-            Device::Vsource { id, .. }
-                if !is_ac(id) && !id.to_ascii_uppercase().contains("REF") =>
-            {
+            Device::Vsource { id, .. } if !is_ac(id) && !id.to_ascii_uppercase().contains("REF") => {
                 Some(id.clone())
             }
             _ => None,
@@ -1558,11 +1503,7 @@ impl Netlist {
     /// otherwise the last non-ground node.
     pub fn output_node_index(&self) -> usize {
         for cand in ["vout", "vo", "out"] {
-            if let Some(i) = self
-                .node_names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(cand))
-            {
+            if let Some(i) = self.node_names.iter().position(|n| n.eq_ignore_ascii_case(cand)) {
                 if i != self.ground {
                     return i;
                 }
@@ -1952,4 +1893,3 @@ pub(crate) fn safe_bound_clamp(v: f64, lo: f64, hi: f64) -> f64 {
         v.clamp(hi, lo)
     }
 }
-

@@ -36,6 +36,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -63,6 +65,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -89,7 +93,7 @@ jobs:
           done
 
   web:
-    name: Frontend typecheck and build
+    name: Frontend test, typecheck and build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -97,6 +101,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -107,6 +115,8 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - run: npm test
 
       - name: Typecheck
         run: npx tsc --noEmit

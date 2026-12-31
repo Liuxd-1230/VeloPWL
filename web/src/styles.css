@@ -1,29 +1,32 @@
 :root {
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --r-outer: 14px;
-  --r-inner: 9px;
-  --topbar-h: 46px;
+  --mono: var(--font-mono);
+  --ok: var(--ch4);
+  --err: var(--ch3);
+  --r-outer: 10px;
+  --r-inner: 6px;
+  --topbar-h: 52px;
   --inspector-w: 310px;
   color-scheme: light dark;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f6f7f9;
+  --bg: #fbfcfd;
   --dot: #d6dde6;
   --panel: #ffffff;
   --surface-2: #f1f5f9;
   --border: #dde4ee;
   --ink: #0f172a;
-  --muted: #64748b;
-  --wire: #475569;
-  --ch1: #d97706;
-  --ch2: #0284c7;
-  --ch3: #db2777;
-  --ch4: #059669;
+  --muted: #52647b;
+  --wire: #167b79;
+  --ch1: #a44908;
+  --ch2: #007269;
+  --ch3: #b91c61;
+  --ch4: #047857;
   --grid: rgba(15, 23, 42, 0.08);
-  --accent: #0284c7;
+  --accent: #007268;
   --scrollbar-thumb: #b6c2d2;
   --scrollbar-track: #edf2f7;
 }
@@ -36,14 +39,14 @@
   --surface-2: #181e28;
   --border: #252e3d;
   --ink: #e2e8f0;
-  --muted: #8b98a9;
+  --muted: #a2b0c4;
   --wire: #94a3b8;
   --ch1: #facc15;
-  --ch2: #22d3ee;
+  --ch2: #40d6c4;
   --ch3: #f472b6;
   --ch4: #34d399;
   --grid: rgba(226, 232, 240, 0.07);
-  --accent: #22d3ee;
+  --accent: #40d6c4;
   --scrollbar-thumb: #364154;
   --scrollbar-track: #12161d;
 }
@@ -117,7 +120,28 @@ body {
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   z-index: 20;
-  overflow: visible;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.topbar .run-pill,
+.topbar .btn,
+.topbar .icon-btn,
+.topbar .btn-group {
+  flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    gap: 4px;
+    padding: 0 6px;
+  }
+}
+
+@media (max-width: 375px) {
+  .topbar .brand {
+    font-size: 12px;
+  }
 }
 
 .topbar .spacer {
@@ -135,14 +159,6 @@ body {
   letter-spacing: 0.04em;
   font-size: 13px;
   white-space: nowrap;
-}
-
-.brand-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
 }
 
 .select-example {
@@ -490,7 +506,14 @@ body {
   border: 1px solid color-mix(in srgb, var(--ch3) 65%, var(--border));
 }
 
+.edge-action-bar input { min-width: 48px; height: 30px; }
+.edge-action-bar button { min-height: 30px; flex: none; }
+.edge-action-bar .icon-btn { width: 30px; font-size: 18px; }
 .edge-action-bar {
+  width: max-content;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
+  white-space: nowrap;
   position: absolute;
   top: 10px;
   left: 50%;
@@ -499,9 +522,9 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 11px;
+  padding: 4px 6px 4px 10px;
+  border-radius: 9px;
+  font-size: 12px;
   background: var(--panel);
   border: 1px solid var(--accent);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
@@ -1736,6 +1759,12 @@ dialog.modal-dialog::backdrop {
 }
 
 .toast-err {
+  width: max-content;
+  max-width: calc(100% - 28px);
+  max-height: calc(100% - 28px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
   position: absolute;
   bottom: 14px;
   left: 50%;
@@ -1794,8 +1823,6 @@ dialog.modal-dialog::backdrop {
 /* M6+: Textbook vertical-GND shunt, horizontal fixed-centerline nodes, junction dots, logic gates, stability tab & Agent */
 .junc-node {
   position: relative;
-  width: 10px;
-  height: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1803,6 +1830,7 @@ dialog.modal-dialog::backdrop {
 }
 
 .junc-dot {
+  pointer-events: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -1820,8 +1848,10 @@ dialog.modal-dialog::backdrop {
 }
 
 .junc-handle {
-  width: 4px !important;
-  height: 4px !important;
+  /* XYFlow draws to the outer edge of each handle. All four edges
+     must coincide at the dot center. Keep the pointer area independent. */
+  width: 0 !important;
+  height: 0 !important;
   min-width: 0 !important;
   min-height: 0 !important;
   border: 0 !important;
@@ -1833,33 +1863,39 @@ dialog.modal-dialog::backdrop {
 
 .snode-vert {
   position: relative;
-  width: 44px;
-  height: 74px;
+  width: 48px;
+  height: 80px;
   color: var(--ink);
   border-radius: 6px;
-  border: 1.5px solid transparent;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
+  transition: outline-color 0.14s ease, background 0.14s ease;
+}
+
+.snode-vert .shandle {
+  border-color: transparent !important;
+  background-clip: padding-box !important;
 }
 
 .snode-vert:hover {
   background: color-mix(in srgb, var(--panel) 50%, transparent);
-  border-color: color-mix(in srgb, var(--border) 75%, transparent);
+  outline-color: color-mix(in srgb, var(--border) 75%, transparent);
 }
 
 .snode-vert.is-selected {
   background: color-mix(in srgb, var(--accent) 9%, transparent);
-  border-color: var(--accent);
+  outline-color: var(--accent);
 }
 
 .snode-vert.is-probeable:hover {
-  border-color: var(--ch4);
+  outline-color: var(--ch4);
   cursor: crosshair;
 }
 
 .snode-vert-meta {
   position: absolute;
-  left: 46px;
-  top: 12px;
+  left: 52px;
+  top: 16px;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -1884,33 +1920,34 @@ dialog.modal-dialog::backdrop {
   display: flex;
   flex-direction: column;
   align-items: center;
-  min-width: 78px;
-  padding: 4px 6px;
+  min-width: 96px;
+  padding: 4px 8px;
   border-radius: 8px;
   background: transparent;
-  border: 1.5px solid transparent;
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
   color: var(--ink);
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: outline-color 0.14s ease, background 0.14s ease;
 }
 
 .snode-horiz:hover {
   background: color-mix(in srgb, var(--panel) 55%, transparent);
-  border-color: color-mix(in srgb, var(--border) 80%, transparent);
+  outline-color: color-mix(in srgb, var(--border) 80%, transparent);
 }
 
 .snode-horiz.is-selected {
   background: color-mix(in srgb, var(--accent) 9%, transparent);
-  border-color: var(--accent);
+  outline-color: var(--accent);
 }
 
 .snode-horiz.is-probeable:hover {
-  border-color: var(--ch4);
+  outline-color: var(--ch4);
   cursor: crosshair;
 }
 
 .snode-horiz .snode-label-top {
-  height: 18px;
-  line-height: 18px;
+  height: 16px;
+  line-height: 16px;
   margin-bottom: 2px;
 }
 
@@ -1968,6 +2005,16 @@ dialog.modal-dialog::backdrop {
 /* Topbar overflow menu */
 .more-menu-wrap {
   position: relative;
+}
+
+.doc-menu-wrap .doc-popover,
+.more-menu-wrap .more-menu {
+  max-width: calc(100vw - 12px);
+  max-height: calc(100dvh - 62px);
+  overflow: auto;
+  position: fixed;
+  right: auto;
+  z-index: 80;
 }
 
 .more-menu {
@@ -2451,6 +2498,7 @@ dialog.modal-dialog::backdrop {
   white-space: nowrap;
 }
 
+.doc-dot.dirty { background: var(--ch1); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ch1) 16%, transparent); }
 .doc-dot {
   width: 6px;
   height: 6px;
@@ -2556,7 +2604,7 @@ dialog.modal-dialog::backdrop {
 }
 
 .doc-row-del {
-  opacity: 0.45;
+  opacity: 1;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -2568,10 +2616,6 @@ dialog.modal-dialog::backdrop {
   justify-content: center;
   cursor: pointer;
   transition: opacity 0.12s, color 0.12s, background 0.12s;
-}
-
-.doc-row:hover .doc-row-del {
-  opacity: 1;
 }
 
 .doc-row-del:hover {
@@ -3237,8 +3281,9 @@ dialog.modal-dialog::backdrop {
 
 .wire-waypoint-handle {
   position: absolute;
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
+  touch-action: none;
   border-radius: 50%;
   border: 2px solid var(--bg);
   background: var(--accent);
@@ -3256,8 +3301,15 @@ dialog.modal-dialog::backdrop {
   cursor: ns-resize;
 }
 
+.wire-waypoint-handle::before {
+  content: "";
+  position: absolute;
+  inset: -10px;
+  border-radius: 50%;
+}
+
 .wire-waypoint-handle:hover {
-  transform: translate(-50%, -50%) scale(1.25);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
 /* Wireless NetLabel / Global Power Port */
@@ -3450,9 +3502,8 @@ dialog.modal-dialog::backdrop {
 /* ── Workbench Guide Co-Pilot Toast ── */
 .toast-guide {
   position: absolute;
-  top: 52px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: 12px;
+  right: 12px;
   z-index: 26;
   display: inline-flex;
   align-items: center;
@@ -3465,7 +3516,7 @@ dialog.modal-dialog::backdrop {
   color: var(--ink);
   font-size: 12px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-  max-width: min(560px, 85%);
+  max-width: min(480px, calc(100% - 80px));
 }
 
 /* ── Top-Left Remote Update Pill & Duplicate Name Guard ── */
@@ -3508,3 +3559,190 @@ dialog.modal-dialog::backdrop {
   color: var(--ink);
   font-size: 12px;
 }
+
+/* Workbench interaction and density */
+:root {
+  --spring: linear(0, .19 9%, .61 22%, .92 35%, 1.035 47%, 1.044 57%, .998 82%, 1);
+  --press: 100ms ease-out;
+  --focus: color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.workbench { font-variant-numeric: tabular-nums; }
+.brand { font: 700 17px var(--font-sans); letter-spacing: -.4px; }
+.topbar { gap: 9px; padding-inline: 14px; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.topbar .icon-btn { width: 33px; height: 33px; flex-shrink: 0; }
+.topbar .icon-btn svg { width: 17px; height: 17px; }
+.doc-pill, .seg, .run-pill, .status-strip button { border-radius: 7px; }
+.doc-pill { height: 34px; max-width: clamp(135px, 20vw, 320px); }
+.seg { padding: 3px; border-radius: 8px; gap: 1px; }
+.seg button { border-radius: 5px; min-height: 27px; padding-inline: 9px; font-size: 12px; }
+.seg button.active { color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px #18283519; }
+button, summary { touch-action: manipulation; }
+button:not(:disabled), summary { cursor: pointer; }
+button:focus-visible, input:focus-visible, summary:focus-visible, select:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+:is(.btn,.icon-btn,.seg button,.palette-item,.doc-pill) {
+  transition: scale 175ms ease-out, background-color var(--press), border-color var(--press), color var(--press);
+}
+:is(.btn,.icon-btn,.seg button,.palette-item,.doc-pill):active:not(:disabled) { scale: .975; transition-duration: 60ms; }
+.btn.primary.run-pill { min-width: 78px; min-height: 34px; background: #007e73; color: white; border-color: #007e73; font-size: 13px; gap: 7px; }
+.btn.primary.run-pill:hover:not(:disabled) { background: #00685f; color: white; }
+.btn[aria-busy=true] { cursor: progress; }
+.palette { width: 182px; }
+.palette-head { font-size: 13px; padding: 12px 14px; color: var(--ink); font-weight: 650; }
+.part-search { display: flex; gap: 7px; align-items: center; margin: 8px; padding-inline: 8px; border: 1px solid var(--border); border-radius: 6px; color: var(--muted); }
+.part-search:focus-within { border-color: var(--accent); }
+.part-search input { width: 100%; min-width: 0; height: 31px; border: none; background: transparent; outline: none; color: var(--ink); font: inherit; }
+.palette-body { padding: 0 8px 10px; }
+.palette-group { padding: 7px 8px; background: var(--surface-2); border-radius: 5px; font-size: 12px; color: var(--ink); margin: 3px 0; }
+.palette-grid { display: flex; flex-direction: column; gap: 1px; }
+.palette-grid .palette-item { width: 100%; min-height: 33px; display: flex; justify-content: flex-start; gap: 8px; padding: 3px 7px; font-size: 12px; border: none; background: transparent; cursor: grab; }
+.palette-grid .palette-item:hover { background: var(--surface-2); color: var(--accent); }
+.palette-item svg { margin-left: auto; opacity: 0; }
+.palette-item:is(:hover,:focus-visible) svg { opacity: 1; }
+.part-mark { font: 600 11px var(--font-mono); min-width: 26px; color: var(--accent); }
+.parameter-editor summary { padding: 8px; font-size: 12px; font-weight: 600; }
+.parameter-editor[open] { padding: 0 6px 8px; background: var(--surface-2); border-radius: 8px; }
+.parameter-editor input { width: 47%; margin: 3px; }
+.parameter-editor button { margin: 3px; }
+.parameter-editor [role=alert] { color: var(--ch3); padding: 5px; }
+.param-list { gap: 0; }
+.param-card, .metric-card { border: none; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
+.param-card { padding: 7px 8px; }
+.param-card.is-modified { box-shadow: inset 3px 0 var(--ch1); }
+.param-slider { height: 20px; margin: 2px 0; }
+.param-input-group input { height: 28px; text-align: right; border-radius: 5px; }
+.metric-card .m-label, .param-foot { font-size: 11px; }
+.cad-toolbar { max-width: calc(100% - 24px); max-height: 38%; overflow: auto; padding: 4px; box-shadow: 0 2px 6px #1828350d; border-radius: 10px; }
+.cad-toolbar .btn { min-height: 28px; border-color: transparent; }
+.cad-toolbar .btn:hover { border-color: var(--border); }
+.react-flow__handle::after { content: ""; position: absolute; inset: -6px; border-radius: 50%; }
+/* The symbol spans 52px inside a wider node. Make the entire exposed
+   lead draggable, including the SVG endpoint, without moving wire anchors. */
+.junc-node .junc-handle::after { inset: -9px; }
+.snode-horiz .shandle { z-index: 2; }
+.snode-horiz .shandle:is(:hover, .connectingfrom, .connectingto) {
+  opacity: 1;
+  background: var(--accent) !important;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+/* The rotated SVG is centered at y = 4 + 16 + 2 + 60/2. */
+.vertical-leads .shandle.react-flow__handle-top { top: calc(52px - 26px); }
+.vertical-leads .shandle.react-flow__handle-bottom {
+  top: calc(52px + 26px);
+  bottom: auto;
+  transform: translate(-50%, -50%);
+}
+.snode-horiz:is(.with-leads, .paired-inputs) { width: 96px; }
+:is(.with-leads, .paired-inputs) .shandle:is(.react-flow__handle-left, .react-flow__handle-right)::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 22px;
+  height: 1.8px;
+  transform: translateY(-50%);
+  background: var(--ink);
+  pointer-events: none;
+}
+:is(.with-leads, .paired-inputs) .react-flow__handle-left::before { left: 100%; }
+:is(.with-leads, .paired-inputs) .react-flow__handle-right::before { right: 100%; }
+:is(.with-leads, .paired-inputs) .react-flow__handle-left::after { inset: -10px -26px -10px -10px; border-radius: 6px; }
+:is(.with-leads, .paired-inputs) .react-flow__handle-right::after { inset: -10px -10px -10px -26px; border-radius: 6px; }
+:is(.with-leads, .paired-inputs) .pin-col { transform: translateY(-9px); }
+.paired-inputs .shandle.react-flow__handle-left::after { inset-block: -5px; }
+.paired-inputs .pin-col-left { position: absolute; right: 100%; gap: 0; line-height: 16px; transform: none; }
+.paired-inputs .pin-col-left span:first-child { transform: translateY(-7px); }
+.paired-inputs .pin-col-left span:last-child { transform: translateY(7px); }
+.dock-body { padding: 6px 10px; }
+.dock-pane { background: var(--panel); border-radius: 6px; }
+.dock-head .btn { min-height: 29px; font-size: 12px; }
+.trace-chip { border-radius: 5px; }
+.trace-toggle, .trace-del, .trace-pane-btn { min-height: 24px; min-width: 24px; justify-content: center; }
+.uplot-host { position: relative; }
+.axis-lock { position:absolute; top: 3px; right: 6px; z-index: 4; min-height: 25px; opacity: 0; }
+.uplot-host:is(:hover,:focus-within) .axis-lock, .axis-lock[aria-pressed=true] { opacity: 1; }
+.axis-lock[aria-pressed=true] { color: var(--accent); }
+@keyframes panel-in { from { opacity: 0; translate: 0 7px; scale: .988; } to { opacity: 1; translate: 0; scale: 1; } }
+dialog[open].modal-dialog, .palette, .inspector-body, .sweep-results { animation: panel-in 180ms ease-out; }
+.doc-pill > svg:last-child { flex: none; transition: rotate 140ms ease-out; }
+.doc-pill[aria-expanded=true] > svg:last-child { rotate: 180deg; }
+.doc-row .doc-row-del { width: 30px; height: 30px; flex: none; }
+.doc-row .doc-row-main { min-height: 32px; }
+.toast-err button, .toast-guide button { flex: none; min-width: 30px; min-height: 30px; }
+.inspector-body input[aria-invalid=true] { border-color: var(--err); }
+@media (pointer: coarse) {
+  .cad-toolbar .btn, .topbar .icon-btn, .palette .palette-item, .doc-row .doc-row-main,
+  .doc-row .doc-row-del, .more-menu button { min-height: 40px; min-width: 40px; }
+}
+@media(max-width:1150px) {
+  :root { --inspector-w: 255px; }
+  .topbar { gap: 4px; padding-inline: 6px; }
+  .topbar .icon-btn { width: 29px; }
+  .topbar .brand span, .status-strip { display:none; }
+  .topbar .seg button { padding-inline: 6px; }
+  .doc-pill { max-width: 150px; }
+}
+@media(max-width:920px) {
+  .topbar { overflow-x: auto; scrollbar-width: thin; }
+  .topbar > * { flex-shrink: 0; }
+  .topbar .spacer { display:none; }
+  .palette { width: 155px; }
+  .dock-head > * { flex-shrink: 0; }
+}
+@media(prefers-reduced-motion:reduce) {
+  button:active { scale: none !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+.analysis-progress, .mc-histogram figcaption { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-block:8px; }
+.mc-histogram { margin:8px 0; font-variant-numeric:tabular-nums; }
+.mc-histogram > div { display:flex; align-items:end; height:115px; padding-top:20px; gap:3px; border-bottom:1px solid var(--border); }
+.mc-histogram > div span { flex:1; text-align:center; color:var(--ink); background:color-mix(in srgb,var(--accent) 42%,transparent); border-radius:3px 3px 0 0; line-height:18px; }
+
+@media (max-width: 920px) {
+  .topbar .doc-pill { max-width: 120px; }
+  .topbar .btn.primary.run-pill { min-width: 65px; }
+}
+
+/* Keep every analysis command reachable on smaller workbenches. */
+.analysis-tools { position: relative; flex: none; min-width: 0; }
+.dock-head { height: 42px; scroll-padding-inline: 40px; }
+.dock-head > :not(.spacer), .ac-controls > * { flex-shrink: 0; white-space: nowrap; }
+.analysis-tools:has(.next) .dock-head { padding-right: 44px; }
+.analysis-tools:has(.previous) .dock-head { padding-left: 40px; }
+.tool-scroll {
+  position: absolute; z-index: 3; top: 1px; width: 34px; height: calc(100% - 3px);
+  display: grid; place-items: center; color: var(--accent); background: var(--panel);
+  border: 0; cursor: pointer;
+}
+.tool-scroll.previous { left: 0; box-shadow: 4px 0 9px #0002; }
+.tool-scroll.next { right: 0; box-shadow: -4px 0 9px #0002; }
+.tool-scroll:hover { background: var(--surface-2); }
+.topbar .seg button, .dock-head .seg button, .dock-head .btn, .cad-toolbar .btn { min-height: 30px; }
+.topbar .icon-btn { min-width: 32px; min-height: 32px; }
+.dock-head select, .ac-controls input { min-height: 28px; color: var(--ink); }
+:is(button,select,input,summary,[tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.doc-popover, .more-menu { transform-origin: top; animation: menu-enter 145ms ease-out; }
+@keyframes menu-enter { from { opacity: 0; transform: translateY(-4px); } }
+@media (max-width: 920px) {
+  .topbar { gap: 3px; }
+  .topbar .seg button { padding-inline: 5px; }
+  .topbar .doc-pill { min-width: 86px; }
+  .metrics-strip { width: 164px; min-width: 154px; }
+}
+@media (prefers-reduced-motion: reduce) { .react-flow__edge.animated path { stroke-dasharray: none; } }
+
+.ws-toggle { flex: none; white-space: nowrap; }
+.inspector-head .seg { min-width: 0; }
+.inspector-head .seg button { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.view-seg button { min-height: 30px; }
+.mc-failures { margin: 10px 0; padding: 10px; background: var(--surface-2); border-radius: 6px; }
+.mc-failures summary { cursor: pointer; font-weight: 600; }
+.mc-failures ol { max-height: 150px; overflow: auto; font-variant-numeric: tabular-nums; line-height: 1.8; }
+@media (max-width: 920px) {
+  .inspector-head { padding-inline: 6px; gap: 3px; }
+  .inspector-head .seg button { padding-inline: 5px; font-size: 11px; }
+}
+
+.pane-bar .pane-id { flex-shrink: 0; white-space: nowrap; }
+.pane-bar .pane-traces { min-width: 0; }
+.toast-guide { border-radius: 9px; padding: 4px 6px 4px 12px; box-shadow: 0 4px 15px #0002; animation: panel-in 160ms ease-out; }
+.toast-guide .icon-btn { width: 30px; height: 30px; font-size: 17px; }

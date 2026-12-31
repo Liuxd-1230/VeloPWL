@@ -27,14 +27,7 @@ impl Default for AcOptions {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct AcPoint {
-    pub freq_hz: f64,
-    pub mag_db: f64,
-    pub phase_deg: f64,
-    pub re: f64,
-    pub im: f64,
-}
+pub use velopwl_wave::compensator::AcPoint;
 
 #[derive(Clone, Debug)]
 pub struct AcResult {
@@ -400,11 +393,7 @@ fn output_observation_for(
     target_node: Option<&str>,
 ) -> Option<OutputObservation> {
     let out_node = target_node
-        .and_then(|name| {
-            net.node_names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-        })
+        .and_then(|name| net.node_names.iter().position(|n| n.eq_ignore_ascii_case(name)))
         .unwrap_or_else(|| net.output_node_index());
 
     // Direct capacitor between out_node and ground?
@@ -468,12 +457,6 @@ fn output_observation_for(
     Some(OutputObservation::LinearRow(row))
 }
 
-fn interp_log_f(f0: f64, f1: f64, y0: f64, y1: f64, y: f64) -> f64 {
-    let t = (y - y0) / (y1 - y0);
-    let lf = f0.ln() + t * (f1.ln() - f0.ln());
-    lf.exp()
-}
-
 fn sweep_from_gamma(
     net: &Netlist,
     pop: &PopResult,
@@ -481,17 +464,36 @@ fn sweep_from_gamma(
     opt: &AcOptions,
     target_node: Option<&str>,
 ) -> AcResult {
-    let mut diagnostics = Vec::new();
-    let ns = state_dim(net);
     let Some(obs) = output_observation_for(net, pop, target_node) else {
         return ac_fail("AC-NO-OUTPUT", "no output observation available");
     };
     let Some(period) = pop.period.or_else(|| net.switching_period()) else {
         return ac_fail("AC-NO-PERIOD", "no switching period available");
     };
+    sweep_linear_response(&pop.monodromy_phi, &gamma, period, opt, obs, 0.0)
+}
+
+/// Both sampled and cycle-averaged outputs use C(zI - Phi)^-1 Gamma + D.
+fn sweep_linear_response(
+    phi: &[Vec<f64>],
+    gamma: &[f64],
+    period: f64,
+    opt: &AcOptions,
+    obs: OutputObservation,
+    feedthrough: f64,
+) -> AcResult {
+    let ns = gamma.len();
+    if phi.len() != ns || phi.iter().any(|r| r.len() != ns) {
+        return ac_fail("AC-STATE-DIM", "state and monodromy dimensions differ");
+    }
+    let mut diagnostics = Vec::new();
+    let cancellation = crate::cancellation::Token::current();
     let npts = ((opt.f_stop / opt.f_start).log10() * opt.points_per_decade as f64).round() as usize + 1;
     let mut pts: Vec<AcPoint> = Vec::with_capacity(npts);
     for k in 0..npts {
+        if cancellation.as_ref().is_some_and(|t| t.cancelled()) {
+            return ac_fail("NUM-CANCELLED", "AC sweep cancelled");
+        }
         let f = opt.f_start * 10.0_f64.powf(k as f64 / opt.points_per_decade as f64);
         let w = 2.0 * std::f64::consts::PI * f;
         let th = w * period;
@@ -499,7 +501,7 @@ fn sweep_from_gamma(
         let mut a = vec![vec![C64::default(); ns]; ns];
         for i in 0..ns {
             for j in 0..ns {
-                a[i][j] = C64::new(-pop.monodromy_phi[i][j], 0.0);
+                a[i][j] = C64::new(-phi[i][j], 0.0);
             }
             a[i][i] = a[i][i].add(z);
         }
@@ -511,7 +513,7 @@ fn sweep_from_gamma(
         let g = match &obs {
             OutputObservation::DirectStateSlot(out_idx) => xh[*out_idx],
             OutputObservation::LinearRow(row) => {
-                let mut acc = C64::default();
+                let mut acc = C64::new(feedthrough, 0.0);
                 for j in 0..ns {
                     acc = acc.add(C64::new(row[j] * xh[j].re, row[j] * xh[j].im));
                 }
@@ -638,10 +640,7 @@ fn finalize_points(
     if !pts.is_empty() {
         // Choose a high-SNR phase anchor near |G| <= 12 dB (avoids low-freq 1/(1-L) wrap glitches
         // when |T| > 50 dB at 10 Hz) and unwrap smoothly both forward and backward from the anchor.
-        let anchor = pts
-            .iter()
-            .position(|p| p.mag_db <= 12.0)
-            .unwrap_or(0);
+        let anchor = pts.iter().position(|p| p.mag_db <= 12.0).unwrap_or(0);
         let mut a0 = pts[anchor].im.atan2(pts[anchor].re).to_degrees();
         if a0 > 90.0 {
             a0 -= 360.0;
@@ -721,36 +720,21 @@ fn finalize_points(
     let resonant_peak_hz = pts
         .iter()
         .filter(|p| p.freq_hz <= nyq_limit)
-        .max_by(|a, b| a.mag_db.partial_cmp(&b.mag_db).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| {
+            a.mag_db
+                .partial_cmp(&b.mag_db)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .or_else(|| {
-            pts.iter()
-                .max_by(|a, b| a.mag_db.partial_cmp(&b.mag_db).unwrap_or(std::cmp::Ordering::Equal))
+            pts.iter().max_by(|a, b| {
+                a.mag_db
+                    .partial_cmp(&b.mag_db)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         })
         .map(|p| p.freq_hz);
 
-    let mut fc = None;
-    let mut pm: Option<f64> = None;
-    let mut crossings = 0usize;
-    for i in 0..pts.len().saturating_sub(1) {
-        let (p0, p1) = (&pts[i], &pts[i + 1]);
-        if p0.freq_hz > nyq_limit {
-            break;
-        }
-        if p0.mag_db >= 0.0 && p1.mag_db < 0.0 {
-            let f = interp_log_f(p0.freq_hz, p1.freq_hz, p0.mag_db, p1.mag_db, 0.0);
-            if f > nyq_limit {
-                continue;
-            }
-            crossings += 1;
-            let t = -p0.mag_db / (p1.mag_db - p0.mag_db);
-            let ph = p0.phase_deg + t * (p1.phase_deg - p0.phase_deg);
-            let cand_pm = 180.0 + ph;
-            if pm.map_or(true, |cur| cand_pm < cur) {
-                fc = Some(f);
-                pm = Some(cand_pm);
-            }
-        }
-    }
+    let (fc, pm, gm, crossings) = velopwl_wave::compensator::margins(&pts, nyq_limit);
     if crossings >= 2 {
         diagnostics.push(Diagnostic::warning(
             "AC-MULTI-CROSSING",
@@ -758,25 +742,6 @@ fn finalize_points(
         ));
     }
 
-    let mut gm: Option<f64> = None;
-    for i in 0..pts.len().saturating_sub(1) {
-        let (p0, p1) = (&pts[i], &pts[i + 1]);
-        if p0.freq_hz > nyq_limit {
-            break;
-        }
-        if p0.phase_deg >= -180.0 && p1.phase_deg < -180.0 {
-            let t = (-180.0 - p0.phase_deg) / (p1.phase_deg - p0.phase_deg);
-            let f = interp_log_f(p0.freq_hz, p1.freq_hz, p0.phase_deg, p1.phase_deg, -180.0);
-            if f > nyq_limit {
-                continue;
-            }
-            let m = p0.mag_db + t * (p1.mag_db - p0.mag_db);
-            let cand_gm = -m;
-            if gm.map_or(true, |cur| cand_gm < cur) {
-                gm = Some(cand_gm);
-            }
-        }
-    }
     let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
     let converged = !has_errors && pts.len() == expected_len;
     AcResult {
@@ -904,19 +869,13 @@ fn sweep_compensator_loop_gain(
             let dist = (t_cl.abs().ln()).abs(); // closest to |T| = 1 (0 dB crossover)
             if dist < best_dist {
                 // Interpolate Gvd at gp.freq_hz
-                if let Some(gvd_pt) = gvd
-                    .points
-                    .iter()
-                    .min_by(|a, b| {
-                        (a.freq_hz - gp.freq_hz)
-                            .abs()
-                            .partial_cmp(&(b.freq_hz - gp.freq_hz).abs())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                {
-                    let hc = eval_comp_block_c64(
-                        comp.0, comp.1, comp.2, comp.3, comp.4, comp.5, gp.freq_hz,
-                    );
+                if let Some(gvd_pt) = gvd.points.iter().min_by(|a, b| {
+                    (a.freq_hz - gp.freq_hz)
+                        .abs()
+                        .partial_cmp(&(b.freq_hz - gp.freq_hz).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }) {
+                    let hc = eval_comp_block_c64(comp.0, comp.1, comp.2, comp.3, comp.4, comp.5, gp.freq_hz);
                     let t_ideal = hc.mul(C64::new(gvd_pt.re, gvd_pt.im));
                     if t_ideal.abs() > 1e-6 {
                         let ratio = t_cl.div(t_ideal);
@@ -1084,11 +1043,7 @@ fn sweep_triggered_vsource_to_node(
     }
 
     let out_node = output_node
-        .and_then(|name| {
-            net.node_names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-        })
+        .and_then(|name| net.node_names.iter().position(|n| n.eq_ignore_ascii_case(name)))
         .unwrap_or_else(|| net.output_node_index());
     let use_custom_probe = out_node != net.output_node_index();
     let mut eval_net = net.clone();
@@ -1124,7 +1079,10 @@ fn sweep_triggered_vsource_to_node(
         let (rp, ep, dtp) = run_transient_until_trigger(&eval_net, sp, max_dt, true, trig);
         let (rm, em, dtm) = run_transient_until_trigger(&eval_net, sm, max_dt, true, trig);
         if !rp.converged || !rm.converged || dtp.is_none() || dtm.is_none() {
-            return fail("AC-TRIG-PHI-FAIL", "failed to evaluate triggered monodromy".into());
+            return fail(
+                "AC-TRIG-PHI-FAIL",
+                "failed to evaluate triggered monodromy".into(),
+            );
         }
         let vp = vec_from_state(&eval_net, &ep);
         let vm = vec_from_state(&eval_net, &em);
@@ -1167,51 +1125,29 @@ fn sweep_triggered_vsource_to_node(
     }
     let vp = vec_from_state(&np, &ep);
     let vm = vec_from_state(&nm, &em);
-    let gamma: Vec<f64> = vp
-        .iter()
-        .zip(&vm)
-        .map(|(a, b)| (a - b) / (2.0 * delta))
-        .collect();
+    let gamma: Vec<f64> = vp.iter().zip(&vm).map(|(a, b)| (a - b) / (2.0 * delta)).collect();
     let Some(ap) = cycle_avg_node_voltage(&np, &rp, probe_idx) else {
-        return fail("AC-TRIG-OBS-FAIL", "failed to integrate Gamma_v cycle average".into());
+        return fail(
+            "AC-TRIG-OBS-FAIL",
+            "failed to integrate Gamma_v cycle average".into(),
+        );
     };
     let Some(am) = cycle_avg_node_voltage(&nm, &rm, probe_idx) else {
-        return fail("AC-TRIG-OBS-FAIL", "failed to integrate Gamma_v cycle average".into());
+        return fail(
+            "AC-TRIG-OBS-FAIL",
+            "failed to integrate Gamma_v cycle average".into(),
+        );
     };
     let d_avg = (ap - am) / (2.0 * delta);
 
-    let mut diagnostics = Vec::new();
-    let npts = ((opt.f_stop / opt.f_start).log10() * opt.points_per_decade as f64).round() as usize + 1;
-    let mut pts: Vec<AcPoint> = Vec::with_capacity(npts);
-    for k in 0..npts {
-        let f = opt.f_start * 10.0_f64.powf(k as f64 / opt.points_per_decade as f64);
-        let th = 2.0 * std::f64::consts::PI * f * period;
-        let z = C64::new(th.cos(), th.sin());
-        let mut a = vec![vec![C64::default(); ns]; ns];
-        for i in 0..ns {
-            for j in 0..ns {
-                a[i][j] = C64::new(-phi[i][j], 0.0);
-            }
-            a[i][i] = a[i][i].add(z);
-        }
-        let b: Vec<C64> = gamma.iter().map(|g| C64::new(*g, 0.0)).collect();
-        let Some(xh) = csolve(a, b) else {
-            diagnostics.push(Diagnostic::error("AC-SINGULAR", format!("singular at f={f}")));
-            continue;
-        };
-        let mut g = C64::new(d_avg, 0.0);
-        for j in 0..ns {
-            g = g.add(C64::new(c_avg[j] * xh[j].re, c_avg[j] * xh[j].im));
-        }
-        pts.push(AcPoint {
-            freq_hz: f,
-            mag_db: 20.0 * g.abs().max(1e-300).log10(),
-            phase_deg: 0.0,
-            re: g.re,
-            im: g.im,
-        });
-    }
-    finalize_points(pts, diagnostics, npts, Some(period))
+    sweep_linear_response(
+        &phi,
+        &gamma,
+        period,
+        opt,
+        OutputObservation::LinearRow(c_avg),
+        d_avg,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1437,7 +1373,10 @@ pub fn sweep_bode_probe_loop_gain(
     let Some(src_id) = src_id else {
         return ac_fail(
             "AC-NO-SOURCE",
-            format!("bode_probe '{}' requires an ac_source injection element", probe.id),
+            format!(
+                "bode_probe '{}' requires an ac_source injection element",
+                probe.id
+            ),
         );
     };
     let is_current = net
@@ -1454,10 +1393,16 @@ pub fn sweep_bode_probe_loop_gain(
         AcStimulus::Vsource(&src_id)
     };
     let Some(t_num) = probe_target_from_signal_ref(net, probe.num) else {
-        return ac_fail("AC-BAD-PROBE", format!("cannot resolve numerator '{}'", probe.num_name));
+        return ac_fail(
+            "AC-BAD-PROBE",
+            format!("cannot resolve numerator '{}'", probe.num_name),
+        );
     };
     let Some(t_den) = probe_target_from_signal_ref(net, probe.den) else {
-        return ac_fail("AC-BAD-PROBE", format!("cannot resolve denominator '{}'", probe.den_name));
+        return ac_fail(
+            "AC-BAD-PROBE",
+            format!("cannot resolve denominator '{}'", probe.den_name),
+        );
     };
     let model = match eval_cycle_avg_model(net, pop, stim, &[t_num, t_den], 1e-4) {
         Ok(m) => m,
@@ -1514,11 +1459,7 @@ pub fn sweep_audio_susceptibility(
         return ac_fail("AC-NO-VIN", "no input voltage source found for Gvg sweep");
     };
     let out_node = output_node
-        .and_then(|name| {
-            net.node_names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-        })
+        .and_then(|name| net.node_names.iter().position(|n| n.eq_ignore_ascii_case(name)))
         .unwrap_or_else(|| net.output_node_index());
     let model = match eval_cycle_avg_model(
         net,
@@ -1565,28 +1506,27 @@ pub fn sweep_output_impedance(
         return ac_fail("AC-NO-POP", "POP is not converged");
     }
     let out_node = output_node
-        .and_then(|name| {
-            net.node_names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-        })
+        .and_then(|name| net.node_names.iter().position(|n| n.eq_ignore_ascii_case(name)))
         .unwrap_or_else(|| net.output_node_index());
 
     // Look for a matching existing current source (explicit current AcSource or named Isource)
-    let existing_isrc = source_id.filter(|s| !s.is_empty()).and_then(|sid| {
-        net.devices.iter().find_map(|d| match d {
-            Device::Isource { id, a, b, .. } if id == sid => Some((id.clone(), *a, *b)),
-            _ => None,
+    let existing_isrc = source_id
+        .filter(|s| !s.is_empty())
+        .and_then(|sid| {
+            net.devices.iter().find_map(|d| match d {
+                Device::Isource { id, a, b, .. } if id == sid => Some((id.clone(), *a, *b)),
+                _ => None,
+            })
         })
-    }).or_else(|| {
-        net.ac_sources.iter().find_map(|s| {
-            if s.is_current && (s.p == out_node || s.n == out_node) {
-                Some((s.id.clone(), s.p, s.n))
-            } else {
-                None
-            }
-        })
-    });
+        .or_else(|| {
+            net.ac_sources.iter().find_map(|s| {
+                if s.is_current && (s.p == out_node || s.n == out_node) {
+                    Some((s.id.clone(), s.p, s.n))
+                } else {
+                    None
+                }
+            })
+        });
 
     let mut z_net = net.clone();
     let (inj_id, sign) = if let Some((id, a, b)) = existing_isrc {

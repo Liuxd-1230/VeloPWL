@@ -635,9 +635,15 @@ export function createElementInCircuit(
 export function renameElementId(circuit: CircuitIR, oldId: string, rawNewId: string): CircuitIR | null {
   const newId = rawNewId.trim();
   if (!newId || newId === oldId) return null;
-  if (circuit.elements.some((e) => e.id === newId)) return null;
+  if (!circuit.elements.some(e => e.id === oldId) || newId.startsWith("__junc_") ||
+      circuit.groups?.some(g => g.id === newId) || circuit.elements.some(e => e.id === newId)) return null;
   const elements = circuit.elements.map((e) => {
     const next: CircuitElement = e.id === oldId ? { ...e, id: newId } : { ...e };
+    const renameSense = (v: string) => v === `i(${oldId})` ? `i(${newId})` : v;
+    if (Array.isArray(next.ins)) next.ins = next.ins.map(renameSense);
+    for (const k of ["in", "inp", "inn", "vref", "vfb", "set", "reset", "num", "den"]) {
+      if (typeof next[k] === "string") next[k] = renameSense(next[k]);
+    }
     if (next.kind === "bode_probe" && next.source === oldId) {
       next.source = newId;
     }
@@ -652,12 +658,21 @@ export function renameElementId(circuit: CircuitIR, oldId: string, rawNewId: str
     }
     return a;
   });
-  return { ...circuit, elements, analyses };
+  const layout = { ...circuit.layout };
+  if (Object.hasOwn(layout, oldId)) {
+    layout[newId] = layout[oldId];
+    delete layout[oldId];
+  }
+  const groups = circuit.groups?.map(g => ({
+    ...g, members: g.members.map(id => id === oldId ? newId : id),
+  }));
+  return { ...circuit, elements, analyses, layout, groups };
 }
 
 export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: string): CircuitIR | null {
   const newNet = rawNewNet.trim();
-  if (!newNet || newNet === oldNet || oldNet === circuit.ground) return null;
+  if (!newNet || newNet === oldNet || oldNet === circuit.ground || /^i\(/i.test(oldNet) ||
+      [circuit.ground, ...circuit.nodes, ...circuit.signals ?? []].includes(newNet)) return null;
   const elements = circuit.elements.map((el) => {
     const next = { ...el };
     for (const k of ["p", "n", "anode", "cathode", "cp", "cn", "p1", "n1", "p2", "n2", "out", "out_bar", "out_hi", "out_lo", "in", "inp", "inn", "vref", "vfb", "set", "reset", "net", "num", "den"]) {
@@ -686,8 +701,7 @@ export function renameNetLabel(circuit: CircuitIR, oldNet: string, rawNewNet: st
 }
 
 export function deleteElementFromCircuit(circuit: CircuitIR, elId: string): CircuitIR {
-  const remaining = circuit.elements.filter((e) => e.id !== elId);
-  return pruneUnusedNets({ ...circuit, elements: remaining });
+  return deleteElementsFromCircuit(circuit, [elId]);
 }
 
 export function updateElementPin(
@@ -697,7 +711,8 @@ export function updateElementPin(
   newValue: string
 ): CircuitIR {
   const trimmed = newValue.trim();
-  if (!trimmed) return circuit;
+  const target = circuit.elements.find(el => el.id === elId);
+  if (!trimmed || !target || getPinValue(target, field) === trimmed) return circuit;
   const elements = circuit.elements.map((el) => {
     if (el.id !== elId) return el;
     if (field === "control.signal") {
@@ -737,6 +752,25 @@ function isFreeTempNet(name: string): boolean {
   return /_(p|n|cp|cn|in|in1|in2|a|b|s|r|q|qb|y|out|free)(_\d+)?$/i.test(name);
 }
 
+export const isSignalOutput = (pin: string) => ["out", "out_hi", "out_lo", "out_bar"].includes(pin);
+
+export function outputConflict(circuit: CircuitIR, id: string, pin: string, name: string) {
+  if (!isSignalOutput(pin)) return null;
+  if (circuit.nodes.includes(name) || name === circuit.ground)
+    return `${id} 的输出「${name}」与电气节点重名。请使用独立信号名，或将输出连到控制模块的输入端。`;
+  if (circuit.elements.some(e => Object.keys(e).some(k =>
+    isSignalOutput(k) && (e.id !== id || k !== pin) && e[k] === name)))
+    return `信号「${name}」已有输出端驱动，请换一个名称。`;
+  return null;
+}
+
+export function outputDiagnostics(circuit: CircuitIR) {
+  return circuit.elements.flatMap(el => Object.keys(el).filter(isSignalOutput).flatMap(pin => {
+    const message = el[pin] && outputConflict(circuit, el.id, pin, el[pin]);
+    return message ? [{severity: "error", code: "OUT-CONFLICT", message, elements: [el.id]}] : [];
+  }));
+}
+
 export function connectElementPins(
   circuit: CircuitIR,
   srcId: string,
@@ -745,14 +779,19 @@ export function connectElementPins(
   dstPinRaw: string | null | undefined
 ): CircuitIR | null {
   if (srcId === dstId) return null;
+  // XYFlow renders overlapping source/target handles for a physical pin.
+  srcPinRaw = srcPinRaw?.replace(/-tgt$/, "");
+  dstPinRaw = dstPinRaw?.replace(/-tgt$/, "");
   // Support connecting directly to a junction node `__junc_<net>_<idx>`
   const juncNetOf = (id: string) => {
-    const m = id.match(/^__junc_(.+?)_\d+$/);
+    const m = id.match(/^__junc_(.+)_(?:\d+|tap|tx)$/);
     return m ? m[1] : null;
   };
   const srcJuncNet = juncNetOf(srcId);
   const dstJuncNet = juncNetOf(dstId);
   if (srcJuncNet && dstJuncNet) return null;
+  if (srcJuncNet && isSignalOutput(dstPinRaw?.replace(/^pin:/, "") ?? "")) return null;
+  if (dstJuncNet && isSignalOutput(srcPinRaw?.replace(/^pin:/, "") ?? "")) return null;
   if (srcJuncNet) {
     const dst = circuit.elements.find((e) => e.id === dstId);
     if (!dst) return null;
@@ -776,9 +815,32 @@ export function connectElementPins(
   const srcNet = getPinValue(src, srcPin);
   const dstNet = getPinValue(dst, dstPin);
 
-  if ((srcPin === "out" || srcPin === "out_bar") && srcNet && dst.kind === "pwl_switch") {
-    return updateElementPin(circuit, dstId, "control.signal", srcNet);
+  // A signal output drives a receiver, regardless of drag direction.
+  // Never rename the driver (and strand its other loads) or a power node.
+  const srcOut = isSignalOutput(srcPin);
+  const dstOut = isSignalOutput(dstPin);
+  if (srcOut || dstOut) {
+    if (srcOut && dstOut) return null;
+    const [driver, output, receiver, input] = srcOut
+      ? [src, srcPin, dst, dstPin] as const : [dst, dstPin, src, srcPin] as const;
+    const port = getDevicePorts(receiver, circuit.ground).find(p => p.id === input);
+    if (port?.role !== "signal") return null;
+    const name = getPinValue(driver, output);
+    if (!name) return null;
+    const signal = outputConflict(circuit, driver.id, output, name)
+      ? nextUniqueNet(circuit, `${driver.id.toLowerCase()}_${output}`) : name;
+    const next = signal === name ? circuit : updateElementPin(circuit, driver.id, output, signal);
+    return getPinValue(receiver, input) === signal ? circuit : updateElementPin(next, receiver.id, input, signal);
   }
+  if (srcNet && srcNet === dstNet) return circuit;
+  const srcSignal = getDevicePorts(src, circuit.ground).find(p => p.id === srcPin)?.role === "signal";
+  const dstSignal = getDevicePorts(dst, circuit.ground).find(p => p.id === dstPin)?.role === "signal";
+  if (srcSignal && dstSignal) return null;
+  if (srcSignal && !dstSignal && dstNet) return updateElementPin(circuit, srcId, srcPin, dstNet);
+  if (dstSignal && !srcSignal && srcNet) return updateElementPin(circuit, dstId, dstPin, srcNet);
+  if (srcNet && dstPin === "control.signal") return updateElementPin(circuit, dstId, dstPin, srcNet);
+  if (dstNet && srcPin === "control.signal") return updateElementPin(circuit, srcId, srcPin, dstNet);
+  if (!srcNet || !dstNet) return null;
 
   let sharedNet = srcNet || dstNet;
   if (srcNet && dstNet) {
@@ -802,33 +864,22 @@ export function connectElementPins(
 export function disconnectEdgeInCircuit(
   circuit: CircuitIR,
   targetId: string,
-  netName: string
+  netName: string,
+  pin?: string
 ): CircuitIR {
   const dst = circuit.elements.find((e) => e.id === targetId);
   if (!dst) return circuit;
   const fresh = nextUniqueNet(circuit, `${targetId.toLowerCase()}_free`);
 
-  if (Array.isArray(dst.ins)) {
-    const idx = dst.ins.indexOf(netName);
-    if (idx >= 0) {
-      const ins = [...dst.ins];
-      ins[idx] = fresh;
-      return pruneUnusedNets({
-        ...circuit,
-        elements: circuit.elements.map((e) => (e.id === targetId ? { ...e, ins } : e)),
-      });
-    }
+  if (pin) {
+    if (getPinValue(dst, pin) !== netName) return circuit;
+    return updateElementPin(circuit, targetId, pin, fresh);
   }
-
-  if (dst.kind === "pwl_switch" && dst.control?.type === "signal" && dst.control.signal === netName) {
-    return pruneUnusedNets({
-      ...circuit,
-      elements: circuit.elements.map((e) =>
-        e.id === targetId
-          ? { ...e, control: { type: "clock", freq: 200000, duty: 0.5, phaseDeg: 0 } }
-          : e
-      ),
-    });
+  if (Array.isArray(dst.ins) && dst.ins.includes(netName)) {
+    return updateElementPin(circuit, targetId, `ins:${dst.ins.indexOf(netName)}`, fresh);
+  }
+  if (dst.control?.type === "signal" && dst.control.signal === netName) {
+    return updateElementPin(circuit, targetId, "control.signal", fresh);
   }
 
   for (const field of ["p", "n", "anode", "cathode", "in", "inp", "inn", "vref", "vfb", "cp", "cn", "p1", "n1", "p2", "n2", "set", "reset"]) {
@@ -969,9 +1020,16 @@ export function duplicateElementsInCircuit(
     if (e.control?.type === "signal" && e.control.signal) extNets.add(e.control.signal);
   }
 
+  // A duplicated driver needs its own net even when the original has external loads.
+  // Receivers copied with it follow the new driver. Other loads stay on the original.
+  for (const element of sourceElements) {
+    for (const field of Object.keys(element).filter(isSignalOutput)) {
+      if (element[field] && element[field] !== gnd) extNets.delete(element[field]);
+    }
+  }
   const netMap = new Map<string, string>();
   const mapNet = (n: string): string => {
-    if (n === gnd || extNets.has(n)) return n;
+    if (n === gnd || extNets.has(n) || /^i\(.+\)$/.test(n)) return n;
     if (netMap.has(n)) return netMap.get(n)!;
     let idx = 2;
     while (usedNets.has(`${n}_${idx}`)) idx++;
@@ -984,6 +1042,16 @@ export function duplicateElementsInCircuit(
   const nextLayout = { ...(circuit.layout ?? {}) };
   const added: CircuitElement[] = [];
   const newIds: string[] = [];
+  // Keep a copied group intact and stagger repeated pastes from the same clipboard.
+  const occupied = [...Object.values(nextLayout), ...Object.values(sourceLayout)];
+  const delta = { ...offsetPx };
+  while (sourceElements.some(e => occupied.some(p =>
+    p.x != null && p.y != null &&
+    Math.abs((sourceLayout[e.id]?.x ?? 260) + delta.x - p.x) < 144 &&
+    Math.abs((sourceLayout[e.id]?.y ?? 160) + delta.y - p.y) < 96
+  ))) {
+    delta.x += 160;
+  }
 
   for (const raw of sourceElements) {
     const clone: CircuitElement = structuredClone(raw);
@@ -1004,8 +1072,8 @@ export function duplicateElementsInCircuit(
     const prevL = sourceLayout[oldId];
     nextLayout[newId] = {
       ...(prevL ?? {}),
-      x: (prevL?.x ?? 260) + offsetPx.x,
-      y: (prevL?.y ?? 160) + offsetPx.y,
+      x: (prevL?.x ?? 260) + delta.x,
+      y: (prevL?.y ?? 160) + delta.y,
     };
     added.push(clone);
     newIds.push(newId);

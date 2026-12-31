@@ -1,3 +1,4 @@
+mod source_share;
 mod m1;
 mod m2;
 mod m3a;
@@ -138,8 +139,10 @@ fn main() {
         ["gate", "m8"] => m8::gate_m8(),
         ["gate", "m9"] => m9::gate_m9(),
         ["schema"] => gen_schema(),
+        ["rust-share"] => source_share::report(&root(), false),
+        ["rust-share", "--check"] => source_share::report(&root(), true),
         _ => Err(
-            "usage: cargo xtask gate m0 | gate m1 | gate m2 | gate m3a | gate m3b | gate m4 | gate m5 | gate m7 | gate m8 | gate m9 | schema"
+            "usage: cargo xtask gate m0 | gate m1 | gate m2 | gate m3a | gate m3b | gate m4 | gate m5 | gate m7 | gate m8 | gate m9 | schema | rust-share [--check]"
                 .to_string(),
         ),
     };

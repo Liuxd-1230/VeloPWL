@@ -1,11 +1,12 @@
 {
   "schemaVersion": "0.1.0",
   "meta": {
-    "name": "m1-buck-12v5v-dcm",
+    "name": "Buck 12V→5V DCM",
     "tags": [
       "M1",
       "acceptance"
-    ]
+    ],
+    "description": "12V to 5V DCM Buck converter"
   },
   "parameters": {
     "Vin": 12,
@@ -99,5 +100,31 @@
       ],
       "metricsWindowCycles": 4
     }
-  ]
+  ],
+  "layout": {
+    "V1": {
+      "x": 72,
+      "y": 96
+    },
+    "S1": {
+      "x": 192,
+      "y": 56
+    },
+    "D1": {
+      "x": 360,
+      "y": 96
+    },
+    "L1": {
+      "x": 512,
+      "y": 56
+    },
+    "C1": {
+      "x": 648,
+      "y": 96
+    },
+    "R1": {
+      "x": 840,
+      "y": 96
+    }
+  }
 }

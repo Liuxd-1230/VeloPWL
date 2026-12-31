@@ -11,325 +11,11 @@ use std::f64::consts::PI;
 use std::time::Instant;
 use velopwl_ir::{CircuitIR, Element, NumExpr};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CompensatorSpec {
-    pub comp_type: String,
-    pub f_ugf_hz: f64,
-    pub f_z1_hz: Option<f64>,
-    pub f_p1_hz: Option<f64>,
-    pub f_z2_hz: Option<f64>,
-    pub f_p2_hz: Option<f64>,
-    pub r1_ohm: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RcNetworkBom {
-    pub comp_type: String,
-    pub r1_ohm: f64,
-    pub r2_ohm: Option<f64>,
-    pub r3_ohm: Option<f64>,
-    pub c1_f: f64,
-    pub c2_f: Option<f64>,
-    pub c3_f: Option<f64>,
-    pub dc_integrator_ugf_hz: f64,
-    pub midband_gain_db: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CompDesignResult {
-    pub spec: CompensatorSpec,
-    pub bom: RcNetworkBom,
-    pub predicted_fc_hz: Option<f64>,
-    pub predicted_phase_margin_deg: Option<f64>,
-    pub predicted_gain_margin_db: Option<f64>,
-    pub phase_boost_deg: f64,
-    pub notes: Vec<String>,
-}
-
-fn norm_comp_type(s: &str) -> &'static str {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "type1" | "1" | "i" | "type_1" | "type-1" => "type1",
-        "type2" | "2" | "ii" | "type_2" | "type-2" => "type2",
-        _ => "type3",
-    }
-}
-
-/// Evaluate exact continuous-time compensator transfer function Hc(j*2*pi*f) -> (re, im, mag_db, phase_deg).
-pub fn eval_compensator_freq(spec: &CompensatorSpec, freq_hz: f64) -> (f64, f64, f64, f64) {
-    let f = freq_hz.max(1e-6);
-    // Integrator: f_ugf / (j * f) = -j * (f_ugf / f)
-    let mut re = 0.0_f64;
-    let mut im = -spec.f_ugf_hz / f;
-
-    let mul_lead_lag = |re: f64, im: f64, fz: f64, fp: f64| -> (f64, f64) {
-        // (1 + j*f/fz) / (1 + j*f/fp)
-        let nr = 1.0;
-        let ni = f / fz.max(1e-6);
-        let dr = 1.0;
-        let di = f / fp.max(1e-6);
-        let d2 = dr * dr + di * di;
-        let rr = (nr * dr + ni * di) / d2;
-        let ri = (ni * dr - nr * di) / d2;
-        (re * rr - im * ri, re * ri + im * rr)
-    };
-
-    let ct = norm_comp_type(&spec.comp_type);
-    if ct == "type2" || ct == "type3" {
-        if let (Some(fz1), Some(fp1)) = (spec.f_z1_hz, spec.f_p1_hz) {
-            if fz1 > 0.0 && fp1 > 0.0 {
-                let (nr, ni) = mul_lead_lag(re, im, fz1, fp1);
-                re = nr;
-                im = ni;
-            }
-        }
-    }
-    if ct == "type3" {
-        if let (Some(fz2), Some(fp2)) = (spec.f_z2_hz, spec.f_p2_hz) {
-            if fz2 > 0.0 && fp2 > 0.0 {
-                let (nr, ni) = mul_lead_lag(re, im, fz2, fp2);
-                re = nr;
-                im = ni;
-            }
-        }
-    }
-
-    let mag = (re * re + im * im).sqrt().max(1e-30);
-    let mag_db = 20.0 * mag.log10();
-    let mut phase_deg = -90.0;
-    if ct == "type2" || ct == "type3" {
-        if let (Some(fz1), Some(fp1)) = (spec.f_z1_hz, spec.f_p1_hz) {
-            if fz1 > 0.0 && fp1 > 0.0 {
-                phase_deg += (f / fz1).atan().to_degrees() - (f / fp1).atan().to_degrees();
-            }
-        }
-    }
-    if ct == "type3" {
-        if let (Some(fz2), Some(fp2)) = (spec.f_z2_hz, spec.f_p2_hz) {
-            if fz2 > 0.0 && fp2 > 0.0 {
-                phase_deg += (f / fz2).atan().to_degrees() - (f / fp2).atan().to_degrees();
-            }
-        }
-    }
-    (re, im, mag_db, phase_deg)
-}
-
-/// Exact op-amp RC network BOM for Type I / II / III compensator given R1.
-pub fn synthesize_rc_bom(spec: &CompensatorSpec) -> RcNetworkBom {
-    let ct = norm_comp_type(&spec.comp_type).to_string();
-    let r1 = spec.r1_ohm.max(100.0);
-    let f_ugf = spec.f_ugf_hz.max(1.0);
-    let c_tot = 1.0 / (2.0 * PI * f_ugf * r1);
-
-    if ct == "type1" {
-        return RcNetworkBom {
-            comp_type: ct,
-            r1_ohm: r1,
-            r2_ohm: None,
-            r3_ohm: None,
-            c1_f: c_tot,
-            c2_f: None,
-            c3_f: None,
-            dc_integrator_ugf_hz: f_ugf,
-            midband_gain_db: 0.0,
-        };
-    }
-
-    let fz1 = spec.f_z1_hz.unwrap_or(f_ugf * 0.5).max(1.0);
-    let fp1 = spec.f_p1_hz.unwrap_or(fz1 * 10.0).max(fz1 * 1.05);
-    let c2 = c_tot * (fz1 / fp1);
-    let c1 = (c_tot - c2).max(1e-15);
-    let r2 = 1.0 / (2.0 * PI * fz1 * c1);
-    let midband_gain_db = 20.0 * (r2 / r1).max(1e-12).log10();
-
-    if ct == "type2" {
-        return RcNetworkBom {
-            comp_type: ct,
-            r1_ohm: r1,
-            r2_ohm: Some(r2),
-            r3_ohm: None,
-            c1_f: c1,
-            c2_f: Some(c2),
-            c3_f: None,
-            dc_integrator_ugf_hz: f_ugf,
-            midband_gain_db,
-        };
-    }
-
-    let fz2 = spec.f_z2_hz.unwrap_or(fz1).max(1.0);
-    let fp2 = spec.f_p2_hz.unwrap_or(fp1).max(fz2 * 1.05);
-    let ratio = (fp2 / fz2 - 1.0).max(0.05);
-    let r3 = r1 / ratio;
-    let c3 = 1.0 / (2.0 * PI * fp2 * r3);
-
-    RcNetworkBom {
-        comp_type: ct,
-        r1_ohm: r1,
-        r2_ohm: Some(r2),
-        r3_ohm: Some(r3),
-        c1_f: c1,
-        c2_f: Some(c2),
-        c3_f: Some(c3),
-        dc_integrator_ugf_hz: f_ugf,
-        midband_gain_db,
-    }
-}
-
-fn interp_bode(pts: &[AcPoint], freq_hz: f64) -> Option<(f64, f64)> {
-    if pts.is_empty() {
-        return None;
-    }
-    if freq_hz <= pts[0].freq_hz {
-        return Some((pts[0].mag_db, pts[0].phase_deg));
-    }
-    let last = pts.last().unwrap();
-    if freq_hz >= last.freq_hz {
-        return Some((last.mag_db, last.phase_deg));
-    }
-    let lf = freq_hz.ln();
-    for w in pts.windows(2) {
-        if freq_hz >= w[0].freq_hz && freq_hz <= w[1].freq_hz {
-            let l0 = w[0].freq_hz.ln();
-            let l1 = w[1].freq_hz.ln();
-            let t = if (l1 - l0).abs() > 1e-12 {
-                (lf - l0) / (l1 - l0)
-            } else {
-                0.0
-            };
-            let mag = w[0].mag_db + t * (w[1].mag_db - w[0].mag_db);
-            let ph = w[0].phase_deg + t * (w[1].phase_deg - w[0].phase_deg);
-            return Some((mag, ph));
-        }
-    }
-    None
-}
-
-/// Evaluate predicted open-loop margins when cascading `spec` with `plant_pts`.
-pub fn predict_loop_margins(
-    spec: &CompensatorSpec,
-    plant_pts: &[AcPoint],
-) -> (Option<f64>, Option<f64>, Option<f64>) {
-    if plant_pts.len() < 2 {
-        return (None, None, None);
-    }
-    let mut freqs = Vec::with_capacity(plant_pts.len());
-    let mut mags = Vec::with_capacity(plant_pts.len());
-    let mut phases = Vec::with_capacity(plant_pts.len());
-    for p in plant_pts {
-        let (_, _, cmag, cph) = eval_compensator_freq(spec, p.freq_hz);
-        freqs.push(p.freq_hz);
-        mags.push(p.mag_db + cmag);
-        phases.push(p.phase_deg + cph);
-    }
-    let mut fc = None;
-    let mut pm: Option<f64> = None;
-    for i in 0..freqs.len() - 1 {
-        if mags[i] >= 0.0 && mags[i + 1] < 0.0 {
-            let t = -mags[i] / (mags[i + 1] - mags[i]);
-            let f = (freqs[i].ln() + t * (freqs[i + 1].ln() - freqs[i].ln())).exp();
-            let ph = phases[i] + t * (phases[i + 1] - phases[i]);
-            let cand_pm = 180.0 + ph;
-            if pm.map_or(true, |cur| cand_pm < cur) {
-                fc = Some(f);
-                pm = Some(cand_pm);
-            }
-        }
-    }
-    let mut gm: Option<f64> = None;
-    for i in 0..freqs.len() - 1 {
-        if phases[i] >= -180.0 && phases[i + 1] < -180.0 {
-            let t = (-180.0 - phases[i]) / (phases[i + 1] - phases[i]);
-            let m = mags[i] + t * (mags[i + 1] - mags[i]);
-            let cand_gm = -m;
-            if gm.map_or(true, |cur| cand_gm < cur) {
-                gm = Some(cand_gm);
-            }
-        }
-    }
-    (fc, pm, gm)
-}
-
-/// Venable K-factor automated Type I/II/III compensator synthesis from plant Bode curve.
-pub fn design_k_factor(
-    comp_type: &str,
-    plant_pts: &[AcPoint],
-    target_fc_hz: f64,
-    target_pm_deg: f64,
-    r1_ohm: f64,
-) -> CompDesignResult {
-    let ct = norm_comp_type(comp_type);
-    let fc = target_fc_hz.max(10.0);
-    let pm_target = target_pm_deg.clamp(20.0, 85.0);
-    let (plant_mag_db, plant_phase_deg) = interp_bode(plant_pts, fc).unwrap_or((0.0, -140.0));
-    let mut notes = Vec::new();
-
-    // Required phase boost: PM_target = 180 + plant_phase - 90 + boost => boost = PM_target - 90 - plant_phase
-    let raw_boost = pm_target - 90.0 - plant_phase_deg;
-
-    let (fz1, fp1, fz2, fp2, actual_boost) = match ct {
-        "type1" => {
-            if raw_boost > 5.0 {
-                notes.push(format!(
-                    "Type I 无法提供相位提升（需 {:.1}°），建议改用 Type II 或 Type III",
-                    raw_boost
-                ));
-            }
-            (None, None, None, None, 0.0)
-        }
-        "type2" => {
-            let boost = raw_boost.clamp(5.0, 82.0);
-            if raw_boost > 82.0 {
-                notes.push(format!(
-                    "目标相位提升 {:.1}° 超出 Type II 极限 (~82°)，已钳位，建议改用 Type III",
-                    raw_boost
-                ));
-            }
-            let k = ((45.0 + boost * 0.5).to_radians()).tan().max(1.1);
-            (Some(fc / k), Some(fc * k), None, None, boost)
-        }
-        _ => {
-            let boost = raw_boost.clamp(10.0, 155.0);
-            let sqrt_k = ((45.0 + boost * 0.25).to_radians()).tan().max(1.1);
-            let fz = fc / sqrt_k;
-            let fp = fc * sqrt_k;
-            (Some(fz), Some(fp), Some(fz), Some(fp), boost)
-        }
-    };
-
-    // Scale f_ugf so |Hc(fc)| * |Gp(fc)| = 1 (0 dB crossover at fc)
-    let unit_spec = CompensatorSpec {
-        comp_type: ct.to_string(),
-        f_ugf_hz: 1.0,
-        f_z1_hz: fz1,
-        f_p1_hz: fp1,
-        f_z2_hz: fz2,
-        f_p2_hz: fp2,
-        r1_ohm: r1_ohm.max(100.0),
-    };
-    let (_, _, unit_mag_db, _) = eval_compensator_freq(&unit_spec, fc);
-    let needed_mag_db = -plant_mag_db;
-    let f_ugf = 10.0_f64.powf((needed_mag_db - unit_mag_db) / 20.0).clamp(1.0, 1e8);
-
-    let spec = CompensatorSpec {
-        comp_type: ct.to_string(),
-        f_ugf_hz: f_ugf,
-        f_z1_hz: fz1,
-        f_p1_hz: fp1,
-        f_z2_hz: fz2,
-        f_p2_hz: fp2,
-        r1_ohm: r1_ohm.max(100.0),
-    };
-    let bom = synthesize_rc_bom(&spec);
-    let (p_fc, p_pm, p_gm) = predict_loop_margins(&spec, plant_pts);
-    CompDesignResult {
-        spec,
-        bom,
-        predicted_fc_hz: p_fc,
-        predicted_phase_margin_deg: p_pm,
-        predicted_gain_margin_db: p_gm,
-        phase_boost_deg: actual_boost,
-        notes,
-    }
-}
+use velopwl_wave::compensator::norm_comp_type;
+pub use velopwl_wave::compensator::{
+    design_k_factor, eval_compensator_freq, predict_loop_margins, synthesize_rc_bom, CompDesignResult,
+    CompensatorSpec, RcNetworkBom,
+};
 
 /// Extract plant Bode points (G_vd or uncompensated plant) from a circuit IR for compensator design.
 pub fn extract_plant_bode(ir: &CircuitIR, f_start: f64, f_stop: f64) -> Result<(Vec<AcPoint>, f64), String> {
@@ -456,14 +142,17 @@ pub fn design_compensator_closed_loop(
     r1_ohm: f64,
 ) -> CompDesignResult {
     let ct = norm_comp_type(comp_type);
-    let (plant_pts, fsw) = extract_plant_bode(ir, 10.0, 500_000.0)
-        .unwrap_or_else(|_| (Vec::new(), 100_000.0));
+    let (plant_pts, fsw) =
+        extract_plant_bode(ir, 10.0, 500_000.0).unwrap_or_else(|_| (Vec::new(), 100_000.0));
     let fc_tgt = target_fc_hz.clamp(20.0, (fsw * 0.35).max(200.0));
     let pm_tgt = target_pm_deg.clamp(20.0, 82.0);
     let mut best = design_k_factor(ct, &plant_pts, fc_tgt, pm_tgt, r1_ohm);
 
     // If the circuit contains a Compensator + VREF, refine against true closed-loop Floquet AC
-    let has_comp = ir.elements.iter().any(|e| matches!(e, Element::Compensator { .. }));
+    let has_comp = ir
+        .elements
+        .iter()
+        .any(|e| matches!(e, Element::Compensator { .. }));
     let vref_id = ir.elements.iter().find_map(|e| match e {
         Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => Some(id.clone()),
         _ => None,
@@ -756,7 +445,11 @@ pub fn compute_fft(t: &[f64], y: &[f64], requested_n: usize) -> Option<FftAnalys
             });
         }
     }
-    peaks.sort_by(|a, b| b.mag_abs.partial_cmp(&a.mag_abs).unwrap_or(std::cmp::Ordering::Equal));
+    peaks.sort_by(|a, b| {
+        b.mag_abs
+            .partial_cmp(&a.mag_abs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     peaks.truncate(8);
 
     Some(FftAnalysisResult {
@@ -848,7 +541,11 @@ pub fn measure_series(
     let (dt_s, freq_hz, dv) = match (cursor_a, cursor_b) {
         (Some((ta, va)), Some((tb, vb))) => {
             let dt = tb - ta;
-            let f = if dt.abs() > 1e-15 { Some(1.0 / dt.abs()) } else { None };
+            let f = if dt.abs() > 1e-15 {
+                Some(1.0 / dt.abs())
+            } else {
+                None
+            };
             (Some(dt), f, Some(vb - va))
         }
         _ => (None, None, None),
@@ -1092,7 +789,11 @@ pub fn optimize_design(base_ir: &CircuitIR, req: &OptimizeRequest) -> Result<Opt
         return Err("optimize_design requires at least one parameter in params".into());
     }
     let t0 = Instant::now();
-    let x0: Vec<f64> = req.params.iter().map(|p| read_initial_param(base_ir, p)).collect();
+    let x0: Vec<f64> = req
+        .params
+        .iter()
+        .map(|p| read_initial_param(base_ir, p))
+        .collect();
     let before = evaluate_candidate(base_ir, req)
         .ok_or_else(|| "baseline circuit failed to converge in POP".to_string())?;
     let mut best_x = x0;
@@ -1116,12 +817,7 @@ pub fn optimize_design(base_ir: &CircuitIR, req: &OptimizeRequest) -> Result<Opt
         }
     };
 
-    let mut best_u: Vec<f64> = req
-        .params
-        .iter()
-        .zip(&best_x)
-        .map(|(p, &v)| to_u(p, v))
-        .collect();
+    let mut best_u: Vec<f64> = req.params.iter().zip(&best_x).map(|(p, &v)| to_u(p, v)).collect();
     let mut step = 0.28_f64;
     let max_iters = req.max_iterations.clamp(1, 20);
 
@@ -1144,12 +840,7 @@ pub fn optimize_design(base_ir: &CircuitIR, req: &OptimizeRequest) -> Result<Opt
         let results: Vec<(Vec<f64>, Vec<f64>, Option<OptMetricsSnapshot>)> = cands_u
             .into_par_iter()
             .map(|u| {
-                let xv: Vec<f64> = req
-                    .params
-                    .iter()
-                    .zip(&u)
-                    .map(|(p, &uv)| from_u(p, uv))
-                    .collect();
+                let xv: Vec<f64> = req.params.iter().zip(&u).map(|(p, &uv)| from_u(p, uv)).collect();
                 let cand_ir = apply_param_vec(base_ir, &req.params, &xv);
                 let snap = evaluate_candidate(&cand_ir, req);
                 (u, xv, snap)
@@ -1265,49 +956,50 @@ pub fn extract_pop_waveform_series(
         .or_else(|| net.switching_period())
         .ok_or_else(|| "circuit has no switching period".to_string())?;
     let n_cyc = cycles.clamp(1, 20);
-    let (samples, probe_names, probe_series) = if (n_cyc == 1 || pop.triggered) && !pop.one_cycle_samples.is_empty() {
-        if n_cyc == 1 {
-            (
-                pop.one_cycle_samples,
-                pop.one_cycle_probe_names,
-                pop.one_cycle_probe_series,
-            )
-        } else {
-            // Tile exact 1-cycle triggered POP waveform cleanly for multi-cycle FFT
-            let base = &pop.one_cycle_samples;
-            let t0 = base.first().map(|s| s.t).unwrap_or(0.0);
-            let mut ts = Vec::with_capacity(base.len() * n_cyc);
-            let mut ps: Vec<Vec<f64>> = pop
-                .one_cycle_probe_series
-                .iter()
-                .map(|v| Vec::with_capacity(v.len() * n_cyc))
-                .collect();
-            for c in 0..n_cyc {
-                let start = if c == 0 { 0 } else { 1 };
-                let off = (c as f64) * period;
-                for i in start..base.len() {
-                    let mut s = base[i];
-                    s.t = (s.t - t0) + off;
-                    ts.push(s);
-                    for (pi, series) in pop.one_cycle_probe_series.iter().enumerate() {
-                        if let Some(&val) = series.get(i) {
-                            ps[pi].push(val);
+    let (samples, probe_names, probe_series) =
+        if (n_cyc == 1 || pop.triggered) && !pop.one_cycle_samples.is_empty() {
+            if n_cyc == 1 {
+                (
+                    pop.one_cycle_samples,
+                    pop.one_cycle_probe_names,
+                    pop.one_cycle_probe_series,
+                )
+            } else {
+                // Tile exact 1-cycle triggered POP waveform cleanly for multi-cycle FFT
+                let base = &pop.one_cycle_samples;
+                let t0 = base.first().map(|s| s.t).unwrap_or(0.0);
+                let mut ts = Vec::with_capacity(base.len() * n_cyc);
+                let mut ps: Vec<Vec<f64>> = pop
+                    .one_cycle_probe_series
+                    .iter()
+                    .map(|v| Vec::with_capacity(v.len() * n_cyc))
+                    .collect();
+                for c in 0..n_cyc {
+                    let start = if c == 0 { 0 } else { 1 };
+                    let off = (c as f64) * period;
+                    for i in start..base.len() {
+                        let mut s = base[i];
+                        s.t = (s.t - t0) + off;
+                        ts.push(s);
+                        for (pi, series) in pop.one_cycle_probe_series.iter().enumerate() {
+                            if let Some(&val) = series.get(i) {
+                                ps[pi].push(val);
+                            }
                         }
                     }
                 }
+                (ts, pop.one_cycle_probe_names, ps)
             }
-            (ts, pop.one_cycle_probe_names, ps)
-        }
-    } else {
-        let st = crate::pop::state_from_vec(&net, &pop.steady_state_vec, net.options.t_start);
-        let (tr, _) = crate::transient::run_transient_from(
-            &net,
-            st,
-            net.options.t_start + period * (n_cyc as f64),
-            true,
-        );
-        (tr.samples, tr.probe_names, tr.probe_series)
-    };
+        } else {
+            let st = crate::pop::state_from_vec(&net, &pop.steady_state_vec, net.options.t_start);
+            let (tr, _) = crate::transient::run_transient_from(
+                &net,
+                st,
+                net.options.t_start + period * (n_cyc as f64),
+                true,
+            );
+            (tr.samples, tr.probe_names, tr.probe_series)
+        };
     let t: Vec<f64> = samples.iter().map(|s| s.t).collect();
     let key = signal.trim().to_ascii_lowercase();
     let y: Vec<f64> = match key.as_str() {

@@ -7,14 +7,40 @@
 ///
 /// Accepts values such as `47e-6`, `1.5e+3`, `10kohm`, `100uF`, `47uH`, `5V`.
 pub fn parse_spice_number(tok: &str) -> Option<f64> {
-    let raw = tok
-        .trim()
-        .trim_matches(|c| c == '{' || c == '}' || c == '\'' || c == '"');
+    let raw = strip_matched_wrappers(tok.trim())?;
     if raw.is_empty() {
         return None;
     }
     let (value, rest) = split_number(raw)?;
     scale_spice_suffix(value, rest)
+}
+
+/// Strip one matching pair of `{}` or quotes. Unmatched braces are rejected.
+fn strip_matched_wrappers(tok: &str) -> Option<&str> {
+    let mut raw = tok.trim();
+    if raw.is_empty() {
+        return Some(raw);
+    }
+    let starts_brace = raw.starts_with('{');
+    let ends_brace = raw.ends_with('}');
+    if starts_brace ^ ends_brace {
+        return None;
+    }
+    if starts_brace && ends_brace && raw.len() >= 2 {
+        raw = raw[1..raw.len() - 1].trim();
+        if raw.contains('{') || raw.contains('}') {
+            return None;
+        }
+    }
+    if (raw.starts_with('\'') && raw.ends_with('\'')) || (raw.starts_with('"') && raw.ends_with('"')) {
+        if raw.len() < 2 {
+            return None;
+        }
+        raw = raw[1..raw.len() - 1].trim();
+    } else if raw.starts_with('\'') || raw.starts_with('"') || raw.ends_with('\'') || raw.ends_with('"') {
+        return None;
+    }
+    Some(raw)
 }
 
 fn split_number(s: &str) -> Option<(f64, &str)> {
@@ -143,5 +169,8 @@ mod tests {
         assert!(parse_spice_number("abc").is_none());
         assert!(parse_spice_number("PULSE(0").is_none());
         assert!(parse_spice_number("12xyz").is_none());
+        assert!(parse_spice_number("{2").is_none());
+        assert!(parse_spice_number("2}").is_none());
+        assert_close("{12}", 12.0);
     }
 }

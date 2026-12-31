@@ -1083,6 +1083,12 @@
               ],
               "type": "string"
             },
+            "min_off_time": {
+              "default": 0.0,
+              "description": "Optional minimum reset hold time, in seconds. Zero preserves ideal SR behavior.",
+              "format": "double",
+              "type": "number"
+            },
             "out": {
               "type": "string"
             },
@@ -1300,6 +1306,80 @@
             "id",
             "kind",
             "net"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Small-signal AC injection source (0 V ideal short for \"voltage\" or 0 A open for \"current\" during large-signal Transient/POP; perturbed during AC/Bode sweep). Matches SIMPLIS `AC_SOURCE` for Middlebrook series loop injection, Gvg, and Zout.",
+          "properties": {
+            "ac_mag": {
+              "default": 1.0,
+              "format": "double",
+              "type": "number"
+            },
+            "ac_phase_deg": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "ac_source"
+              ],
+              "type": "string"
+            },
+            "n": {
+              "type": "string"
+            },
+            "p": {
+              "type": "string"
+            },
+            "source_type": {
+              "default": "voltage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "n",
+            "p"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Dual-terminal differential Bode plot probe (matches SIMPLIS `BODE_PROBE2`). Measures exact loop gain T(jw) = -V(num) / V(den) across a series `AcSource` with zero circuit loading.",
+          "properties": {
+            "den": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "bode_probe"
+              ],
+              "type": "string"
+            },
+            "num": {
+              "type": "string"
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "den",
+            "id",
+            "kind",
+            "num"
           ],
           "type": "object"
         }

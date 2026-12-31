@@ -2,17 +2,21 @@
 
 [简体中文](./README.md) | **English**
 
-AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live interactive EDA workbench written in Rust and React/TypeScript.
+VeloPWL is a piecewise-linear power electronics simulator. Edit circuits, inspect steady-state and transient waveforms, and check compensator designs in a React workbench backed by Rust and WebAssembly.
 
-> **License Notice (Non-Commercial Only)**: VeloPWL is licensed under the **VeloPWL Non-Commercial Software License (v1.0)** — see [LICENSE](./LICENSE). Free for personal, academic, and non-commercial research use. **Commercial use is strictly prohibited** without explicit written authorization.
+> **Source-available (non-commercial use only)**: VeloPWL is licensed under the **VeloPWL Non-Commercial Software License (v1.0)** — see [LICENSE](./LICENSE). Free for personal, academic, and non-commercial research use. **Commercial use is strictly prohibited** without explicit written authorization.
+
+![VeloPWL · Buck 12 V → 5 V](docs/workbench.png)
+
+SIMPLIS and SIMetrix are trademarks of their respective owners. Format references imply neither endorsement nor full compatibility.
 
 ---
 
 ## Key Capabilities
 
 ### 1. High-Speed PWL Power-Electronics Solver (`velopwl-core`)
-- **Event-Driven PWL Transient Engine**: Modified Nodal Analysis (MNA) with Backward Euler / Trapezoidal integration, exact switching & diode-crossing event bracketing, and multi-diode LCP active-set resolution.
-- **Periodic Operating Point (POP)**: Damped Newton shooting directly to steady state in milliseconds, supporting configurable multi-cycle display (default 5 switching periods) and exact Floquet monodromy matrix extraction.
+- **Event-Driven PWL Transient Engine**: Modified Nodal Analysis (MNA) with Backward Euler / Trapezoidal integration,  switching & diode-crossing event bracketing, and multi-diode LCP active-set resolution.
+- **Periodic Operating Point (POP)**: Damped Newton shooting to estimate steady state, supporting configurable multi-cycle display (default 5 switching periods) and  Floquet monodromy matrix extraction.
 - **Direct Switching-Circuit AC Sweep**: Sampled-data / Floquet small-signal linearization for open-loop control-to-output $G_{vd}(s)$, closed-loop reference-to-output $G_{vr}(s)$, and closed-loop open-loop gain $T(s)$ with high-SNR bidirectional phase unwrapping.
 - **Quantitative Stability & Dynamic Health Analyzer**: Floquet eigenvalue spectrum $|\lambda|_{\max}$, dominant damping ratio $\zeta$, period-doubling / subharmonic oscillation detection ($\lambda \to -1$), per-cycle multi-toggle chattering diagnostics, and RHPZ detection.
 - **Physical Device Fidelity**:
@@ -21,16 +25,33 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
   - 4-port coupled **Transformer** (`n_ratio`, `lm`, `lk`, `dcr`), branch current sense `i(dev)`, complementary **Deadtime** driver (`t_dead`), and 7 digital logic gates (`and`, `or`, `nand`, `nor`, `xor`, `not`, `sr_latch`).
 - **Unified Type I / II / III Compensator Module (`Element::Compensator`)**:
   - Single schematic block (`vref+`, `vfb−` → `out`) implementing A-stable 1/2/3-stage cascade state-space dynamics with anti-windup saturation.
-  - Built-in **Venable K-Factor** auto-synthesis and exact inverting Op-Amp RC network BOM calculation (`R1`, `R2`, `R3`, `C1`, `C2`, `C3`).
+  - Built-in **Venable K-Factor** auto-synthesis and  inverting Op-Amp RC network BOM calculation (`R1`, `R2`, `R3`, `C1`, `C2`, `C3`).
 - **Parallel Analysis Engines (`rayon`)**:
   - Parameter sweeps (`sweep_params`), **Monte Carlo** tolerance & worst-case yield analysis (`run_monte_carlo`), Hann-windowed **Radix-2 FFT** (DC, $f_1$, THD%, $f_1/2$ subharmonic spur), waveform A/B measurement, and multi-parameter **design optimization** (`optimize_design`).
+
+#### Linux / macOS
+
+Install Rust, Node.js 20+ and npm. On macOS install Xcode Command Line Tools. On Ubuntu install the GTK and WebKitGTK development packages shown below.
+
+```sh
+# Ubuntu only
+sudo apt-get install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+# Linux / macOS
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
+cargo build --release -p velopwl-desktop -p velopwl-server
+./target/release/VeloPWL
+# Browser
+./target/release/velopwl-server --host 127.0.0.1 --port 3001 --static-dir web/dist
+```
 
 ### 2. Modern Web EDA Workbench (`web/` + `velopwl-server`)
 - **CAD-Grade Free-Drawing Schematic Editor**:
   - Rotate (`R` 90°), Horizontal/Vertical Mirror (`X`/`Y`), 16px Snap-to-Grid, Marquee Box-Select (`Shift+drag` or Box-Select toggle), Alignment & Equal Distribution (`left`, `top`, `center-x/y`, `dist-x/y`), Batch Move, Copy/Paste (`Ctrl+C`/`Ctrl+V`, `Ctrl+D`), and Batch Delete (`Delete`).
   - **Wireless Net Labels & Global Power Ports (`Element::NetLabel`)**: Place `Flag`, `VCC`, `GND`, `IN`, `OUT` ports to connect distant nodes cleanly without cross-canvas wires.
   - **Smart Obstacle-Avoiding, Track-Allocated Orthogonal Routing (`autoRouter.ts` + `OrthogonalEdge`)**: Sugiyama barycenter control-stage ordering, dedicated non-overlapping Central & Lower routing corridors (`16px` track spacing), automatic SVG bridge jump arcs at perpendicular different-net crossings, one-click **`智能重排`**, plus manual draggable midpoint handles (`wireOffsets`).
-  - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation 100% flat and lossless.
+  - **Hierarchical Subcircuit Macro Packaging**: Group 2+ selected elements into a collapsible IC macro block with auto-derived boundary ports (double-click to expand/collapse, ungroup, or save into the local **Subcircuit Library** for cross-schematic reuse) while keeping simulation on a flattened netlist.
   - **Bidirectional SIMetrix/SIMPLIS (`.sxsch` / `.sxcmp` / `.wxsch`) & SPICE/LTspice Export**: Import real SIMetrix/SIMPLIS schematics & `.sxcmp` component modules (supporting both `Netnames` and geometric wire Union-Find reconstruction + automatic parallel-cap ESR regularization), and export to `.sxsch`, `.sxcmp`, `.wxsch`, SPICE `.cir`, or LTspice `.asc` (`export_netlist`).
   - Crisp vertical-GND shunt symbols, T-junction solder dots, 28+ power/port/control/logic symbols, Undo/Redo, SVG vector export, and local project library.
 - **Spec-to-Circuit Power Design Wizard & Engineering Review Reports**:
@@ -39,8 +60,8 @@ AI-native, high-speed piecewise-linear (PWL) power-electronics simulator & live 
 - **Multi-Pane Oscilloscope, Bode & Stability Dock**:
   - Split/merge synchronized `uPlot` panes, voltage/current/signal probe tool (`P`), waveform math calculator (`ƒx`), A/B dual cursors, FFT spectrum view, and CSV export.
   - **Interactive Bode Pole-Zero Designer & Live Op-Amp RC Preview**: Secondary menu in the Bode tab supporting Type I/II/III switching, clicking directly on the Bode plot to place `f_ugf / fz1 / fp1 / fz2 / fp2`, live green dashed overlay of predicted compensated loop gain $T_{\text{new}}(s)$, live SVG Op-Amp RC circuit & component value preview, and one-click Apply to the schematic's single `COMP` module.
-  - **Zero-Startup Dynamic Step Verifier**: POP-seeded Load Step & Line Step transient test with automated undershoot, overshoot, settling time, recovery excursion, and peak inductor current metrics.
-- **Live AI Agent (Env API Key Auto-Detection) & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent backed by a secure server proxy (`/api/llm/chat`) that automatically detects OS environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `VELOPWL_LLM_API_KEY`, etc.) and supports `$ENV_VAR` references without leaking secrets to the browser. Both the built-in Agent and external MCP clients share **100% tool parity (28 tools)**.
+  - **POP-Seeded Dynamic Step Verifier**: POP-seeded Load Step & Line Step transient test with automated undershoot, overshoot, settling time, recovery excursion, and peak inductor current metrics.
+- **Live AI Agent (Env API Key Auto-Detection) & MCP Canvas Bridge**: Built-in OpenAI-compatible Tool-Calling Agent backed by a secure server proxy (`/api/llm/chat`) that automatically detects OS environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `VELOPWL_LLM_API_KEY`, etc.) and supports `$ENV_VAR` references without leaking secrets to the browser. Both the built-in Agent and external MCP clients share **a common tool registry**.
 
 ---
 
@@ -100,14 +121,16 @@ Run any verification gate via `cargo xtask gate m0` ... `cargo xtask gate m9`.
 
 Download **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`** from [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases):
 - Installs cleanly per-user into `%LOCALAPPDATA%\VeloPWL` (no admin/UAC required) with Start Menu & optional Desktop shortcuts and uninstaller.
-- **Built-in Remote OTA Auto-Update**: VeloPWL checks GitHub Releases automatically (`GET /api/update/check`) and lets you upgrade in one click (`POST /api/update/apply`) with **SHA-256 verification**, atomic file swap + rollback protection, and automatic server restart.
+- In-app updates require a pinned Ed25519 key and a valid signature binding the platform, version and ZIP digest. Use manual installation for builds without a key or a verified signature.
 - Build a release installer locally: `pwsh -File packaging/build-release.ps1` (produces `.exe` installer, portable `.zip`, `manifest.json`, and `SHA256SUMS.txt` under `dist-release/`).
 
 ### 1. Build & Launch from Source (One-Command Single Process)
 
 ```powershell
 cargo build --release -p velopwl-server -p velopwl-mcp
-cd web; npm install; npm run build; cd ..
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
 .\target\release\velopwl-server.exe --host 127.0.0.1 --port 3001 --static-dir web\dist
 ```
 

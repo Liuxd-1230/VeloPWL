@@ -7,8 +7,9 @@ import { ModalDialog } from "./ModalDialog";
 interface ImportDialogProps {
   open: boolean;
   onClose: () => void;
-  onLoadCircuit: (circuit: CircuitIR) => void;
+  onLoadCircuit: (circuit: CircuitIR) => boolean;
   onAppendElements: (elements: CircuitElement[]) => void;
+  onImportFailed?: () => void;
 }
 
 const SAMPLE_SPICE_BUCK = `* VeloPWL Plain-Text SPICE Buck Example (12V -> 5V)
@@ -36,6 +37,7 @@ export function ImportDialog({
   onClose,
   onLoadCircuit,
   onAppendElements,
+  onImportFailed,
 }: ImportDialogProps) {
   const [mode, setMode] = useState<"spice" | "datasheet">("spice");
   const [spiceText, setSpiceText] = useState<string>(SAMPLE_SPICE_BUCK);
@@ -81,6 +83,7 @@ export function ImportDialog({
           text: spiceText,
         });
         setRes(out);
+        if (!out.ok) onImportFailed?.();
       } else {
         const spec =
           dsKind === "mosfet"
@@ -114,9 +117,11 @@ export function ImportDialog({
               };
         const out = await apiImport({ mode: "datasheet", spec });
         setRes(out);
+        if (!out.ok) onImportFailed?.();
       }
     } catch (e: any) {
       setErr(String(e?.message ?? e));
+      onImportFailed?.();
     } finally {
       setBusy(false);
     }
@@ -334,7 +339,7 @@ export function ImportDialog({
                 type="button"
                 className="btn primary"
                 onClick={() => {
-                  onLoadCircuit(res.circuit!);
+                  if (!onLoadCircuit(res.circuit!)) return;
                   onClose();
                 }}
               >

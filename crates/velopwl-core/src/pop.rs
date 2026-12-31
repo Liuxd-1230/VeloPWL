@@ -4,8 +4,7 @@ use crate::metrics::{Metrics, Sample};
 use crate::mna::MnaSystem;
 use crate::netlist::{ControlBlock, Device, Netlist};
 use crate::transient::{
-    detect_primary_trigger, initial_state, run_transient_from, run_transient_until_trigger,
-    PopTrigger, State,
+    detect_primary_trigger, initial_state, run_transient_from, run_transient_until_trigger, PopTrigger, State,
 };
 use std::time::Instant;
 use velopwl_ir::Diagnostic;
@@ -205,7 +204,11 @@ pub fn state_from_vec_like(net: &Netlist, x_vec: &[f64], template: &State, t0: f
         integrator_y: vec![0.0; net.controls.len()],
         comp_high: template.comp_high.clone(),
         dt_in_high: template.dt_in_high.clone(),
-        dt_edge_time: vec![f64::NEG_INFINITY; net.controls.len()],
+        dt_edge_time: template
+            .dt_edge_time
+            .iter()
+            .map(|edge| t0 + (edge - template.t))
+            .collect(),
         comp_x: vec![[0.0; 3]; net.controls.len()],
     };
     set_cap_voltages(net, &mut st.x, x_vec);
@@ -227,7 +230,12 @@ pub fn state_from_vec_like(net: &Netlist, x_vec: &[f64], template: &State, t0: f
     }
     // Sync algebraic node voltages (vout, vref, vin behind ESR/Vsource) so step-0 comparator
     // evaluations see true physical potentials instead of 0.0 V.
-    if let Some(xc) = crate::transient::solve_linear(net, &st, net.options.h_min, crate::netlist::IntegrationMethod::BackwardEuler) {
+    if let Some(xc) = crate::transient::solve_linear(
+        net,
+        &st,
+        net.options.h_min,
+        crate::netlist::IntegrationMethod::BackwardEuler,
+    ) {
         for i in 0..net.n_v {
             if st.x[i] == 0.0 {
                 st.x[i] = xc[i];
@@ -303,16 +311,34 @@ fn monodromy(net: &Netlist, x: &[f64], t0: f64) -> Option<Vec<Vec<f64>>> {
     Some(phi)
 }
 
-fn solve_dense(a: &Vec<Vec<f64>>, b: &Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    let mut m = MnaSystem::new(n);
-    for i in 0..n {
-        for j in 0..n {
-            m.add(i, j, a[i][j]);
+/// Solve (Phi - I) dx = -residual and backtrack. The trigger map returns
+/// its measured period alongside the residual, the fixed-time map returns ().
+fn newton_step<T>(
+    x: &[f64],
+    f: &[f64],
+    phi: &[Vec<f64>],
+    trials: i32,
+    evaluate: impl Fn(&[f64]) -> Option<(Vec<f64>, T)>,
+) -> Option<(Vec<f64>, f64, T)> {
+    let mut system = MnaSystem::new(x.len());
+    for (i, row) in phi.iter().enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            system.add(i, j, value - if i == j { 1.0 } else { 0.0 });
         }
-        m.z[i] = b[i];
+        system.z[i] = -f[i];
     }
-    m.solve()
+    let delta = system.solve()?;
+    let norm = inf_norm(f);
+    for k in 0..trials {
+        let alpha = 0.5_f64.powi(k);
+        let candidate: Vec<_> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
+        if let Some((residual, extra)) = evaluate(&candidate) {
+            if inf_norm(&residual) < norm {
+                return Some((candidate, alpha, extra));
+            }
+        }
+    }
+    None
 }
 
 pub fn solve_pop(net: &Netlist) -> PopResult {
@@ -386,7 +412,10 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
     };
 
     if net.comparator_indices().is_empty() {
-        return empty_fail("POP-NO-CLOCK", "no PwlSwitch clock period or trigger comparator".into());
+        return empty_fail(
+            "POP-NO-CLOCK",
+            "no PwlSwitch clock period or trigger comparator".into(),
+        );
     }
 
     // Fast warm-up transient to settle onto the self-oscillating limit cycle and detect trigger
@@ -400,13 +429,18 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
         net.options.t_end.clamp(80e-6, 250e-6),
         net.options.t_end.clamp(400e-6, 1.5e-3),
     ] {
-        let est_steps = ((t_warm / warm_net.options.h_max).ceil() as u64).saturating_mul(6).saturating_add(50_000);
+        let est_steps = ((t_warm / warm_net.options.h_max).ceil() as u64)
+            .saturating_mul(6)
+            .saturating_add(50_000);
         warm_net.options.max_steps = warm_net.options.max_steps.max(est_steps);
         let (wres, wend) = run_transient_from(&warm_net, initial_state(&warm_net), t_warm, false);
         let comp_edges = wres.events.iter().filter(|e| e.kind == "comp" && e.to_on).count();
         last_warm_diag = format!(
             "t_warm={t_warm:.2e} converged={} steps={} events={} comp_rising={}",
-            wres.converged, wres.stats.steps, wres.events.len(), comp_edges
+            wres.converged,
+            wres.stats.steps,
+            wres.events.len(),
+            comp_edges
         );
         if std::env::var("POP_TRACE").is_ok() {
             eprintln!("TRIG_WARM: {last_warm_diag}");
@@ -414,7 +448,10 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
         if wres.converged {
             if let Some((bi, t_est)) = detect_primary_trigger(&warm_net, &wres.events) {
                 if std::env::var("POP_TRACE").is_ok() {
-                    eprintln!("TRIG_DETECT: comp_idx={bi} t_est={t_est:.3e} f_est={:.1}Hz", 1.0 / t_est);
+                    eprintln!(
+                        "TRIG_DETECT: comp_idx={bi} t_est={t_est:.3e} f_est={:.1}Hz",
+                        1.0 / t_est
+                    );
                 }
                 detected = Some((bi, t_est, wend));
                 break;
@@ -435,10 +472,13 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
         min_dt: 0.0,
     };
     let cap_end = warm_end.t + (3.5 * t_est).max(1e-6);
-    let (_, mut template_st, cap_dt) =
-        run_transient_until_trigger(net, warm_end, cap_end, false, cap_trig);
+    let (_, mut template_st, cap_dt) = run_transient_until_trigger(net, warm_end, cap_end, false, cap_trig);
     if std::env::var("POP_TRACE").is_ok() {
-        eprintln!("TRIG_CAP: cap_dt={:?} x0={:?}", cap_dt, vec_from_state(net, &template_st));
+        eprintln!(
+            "TRIG_CAP: cap_dt={:?} x0={:?}",
+            cap_dt,
+            vec_from_state(net, &template_st)
+        );
     }
     if cap_dt.is_none() {
         return empty_fail(
@@ -503,37 +543,15 @@ fn solve_triggered_pop(net: &Netlist, opt: &PopOptions, start: Instant) -> PopRe
             continue;
         };
         phi = p;
-        let mut jmat = vec![vec![0.0; ns]; ns];
-        for i in 0..ns {
-            for j in 0..ns {
-                jmat[i][j] = phi[i][j] - if i == j { 1.0 } else { 0.0 };
-            }
-        }
-        let rhs: Vec<f64> = f.iter().map(|v| -v).collect();
-        let Some(delta) = solve_dense(&jmat, &rhs) else {
-            x = p_x;
-            template_st = st_next;
-            warmup_used += 1;
-            iterations += 1;
-            continue;
-        };
-
-        let mut accepted = false;
-        for alpha in [1.0_f64, 0.5, 0.25, 0.125, 0.0625] {
-            let xt: Vec<f64> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
-            if let Some((pt, dt_t, _)) = poincare_map_triggered(net, &xt, &template_st, trig, max_dt) {
-                let fnew: Vec<f64> = pt.iter().zip(&xt).map(|(a, b)| a - b).collect();
-                let nnew = inf_norm(&fnew);
-                if nnew.is_finite() && nnew < nrm {
-                    x = xt;
-                    t_period = dt_t;
-                    accepted = true;
-                    break;
-                }
-            }
-        }
+        let step = newton_step(&x, &f, &phi, 5, |xt| {
+            let (pt, period, _) = poincare_map_triggered(net, xt, &template_st, trig, max_dt)?;
+            Some((pt.iter().zip(xt).map(|(a, b)| a - b).collect(), period))
+        });
         iterations += 1;
-        if !accepted {
+        if let Some((next, _, period)) = step {
+            x = next;
+            t_period = period;
+        } else {
             x = p_x;
             template_st = st_next;
             warmup_used += 1;
@@ -604,6 +622,22 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
     let mut x = vec![0.0; ns];
     let mut diagnostics = Vec::new();
     let mut warmup_used = 0u32;
+    // A cold, zeroed compensator can leave Newton trapped on the saturated
+    // branch. Advance the physical ICs continuously before sampling the map.
+    // Bound this extra work for high-frequency designs and skip it for open loops.
+    if opt.warmup_cycles > 0
+        && net
+            .controls
+            .iter()
+            .any(|c| matches!(c, ControlBlock::Compensator { .. }))
+    {
+        let cycles = (1.28e-3 / period).round().clamp(8.0, 256.0) as u32;
+        let (tr, end) = run_transient_from(net, initial_state(net), t0 + f64::from(cycles) * period, false);
+        if tr.converged {
+            x = vec_from_state(net, &end);
+            warmup_used = cycles;
+        }
+    }
     for _ in 0..opt.warmup_cycles {
         if let Some(y) = poincare_map(net, &x, t0) {
             x = y;
@@ -640,38 +674,13 @@ pub fn solve_pop_with(net: &Netlist, opt: &PopOptions) -> PopResult {
         let Some(p) = monodromy(net, &x, t0) else {
             break;
         };
-        phi = p.clone();
-        let mut jmat = vec![vec![0.0; ns]; ns];
-        for i in 0..ns {
-            for j in 0..ns {
-                jmat[i][j] = phi[i][j] - if i == j { 1.0 } else { 0.0 };
-            }
-        }
-        let rhs: Vec<f64> = f.iter().map(|v| -v).collect();
-        let Some(delta) = solve_dense(&jmat, &rhs) else {
-            // singular Jacobian: free-run a few cycles and retry Newton
-            for _ in 0..3 {
-                if let Some(y) = poincare_map(net, &x, t0) {
-                    x = y;
-                    warmup_used += 1;
-                }
-            }
-            iterations += 1;
-            continue;
-        };
-        let mut accepted = false;
-        let mut accepted_alpha = 0.0_f64;
-        for alpha in [1.0_f64, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125] {
-            let xt: Vec<f64> = x.iter().zip(&delta).map(|(a, d)| a + alpha * d).collect();
-            if let Some(fnew) = residual(net, &xt, t0) {
-                let nnew = inf_norm(&fnew);
-                if nnew.is_finite() && nnew < nrm {
-                    x = xt;
-                    accepted = true;
-                    accepted_alpha = alpha;
-                    break;
-                }
-            }
+        phi = p;
+        let step = newton_step(&x, &f, &phi, 8, |xt| Some((residual(net, xt, t0)?, ())));
+        let accepted = step.is_some();
+        let mut accepted_alpha = 0.0;
+        if let Some((next, alpha, ())) = step {
+            x = next;
+            accepted_alpha = alpha;
         }
         iterations += 1;
         if std::env::var("POP_TRACE").is_ok() {
@@ -750,9 +759,7 @@ mod tests {
         assert!(inf_norm(&[f64::INFINITY]).is_infinite());
         assert!(inf_norm(&[f64::NEG_INFINITY, 0.0]).is_infinite());
         // The old f64::max fold treated an all-NaN residual as 0.0 (false convergence).
-        let dropped = [f64::NAN, f64::NAN]
-            .iter()
-            .fold(0.0_f64, |a, b| a.max(b.abs()));
+        let dropped = [f64::NAN, f64::NAN].iter().fold(0.0_f64, |a, b| a.max(b.abs()));
         assert_eq!(dropped, 0.0);
         assert!(!inf_norm(&[f64::NAN, f64::NAN]).is_finite());
     }

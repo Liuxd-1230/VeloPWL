@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { CheckCircle2, Download, FileText, Printer, Sparkles, Wand2, AlertTriangle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, Download, FileText, Printer, Wand2, AlertTriangle } from "lucide-react";
 import { apiDesignReport, apiDesignSynthesize, type AnyObj } from "../api";
 import { captureSchematicSvgString } from "../lib/exportSvg";
 import { formatSI } from "../lib/format";
@@ -13,7 +13,7 @@ interface DesignWizardDialogProps {
   initialTab?: DesignDialogTab;
   circuit: CircuitIR | null;
   overrides: Record<string, number>;
-  onLoadCircuit: (cir: CircuitIR) => void;
+  onLoadCircuit: (cir: CircuitIR) => boolean;
   onClose: () => void;
 }
 
@@ -46,6 +46,7 @@ export function DesignWizardDialog({
   const [maxRipplePct, setMaxRipplePct] = useState(1.0);
   const [targetPmDeg, setTargetPmDeg] = useState(55);
   const [loadStepPct, setLoadStepPct] = useState(50);
+  const [preferredSeries, setPreferredSeries] = useState("");
   const [runMc, setRunMc] = useState(true);
 
   const [busySynth, setBusySynth] = useState(false);
@@ -74,28 +75,48 @@ export function DesignWizardDialog({
     }
   }, [open, initialTab]);
 
+  const reportRequest = useRef<AbortController | null>(null);
+  const synthRequest = useRef<AbortController | null>(null);
   const runReportFor = async (targetCir: CircuitIR | null, ov: Record<string, number>) => {
     if (!targetCir) return;
+    reportRequest.current?.abort();
+    const request = new AbortController();
+    reportRequest.current = request;
+    setRepRes(null);
     setBusyRep(true);
     setRepErr(null);
     try {
       const svg = captureSchematicSvgString();
-      const doc = await apiDesignReport(targetCir, ov, svg);
-      setRepRes(doc);
+      const doc = await apiDesignReport(targetCir, ov, svg, request.signal);
+      if (!request.signal.aborted) setRepRes(doc);
     } catch (e: any) {
-      setRepErr(String(e?.message ?? e));
+      if (!request.signal.aborted) setRepErr(String(e?.message ?? e));
     } finally {
-      setBusyRep(false);
+      if (reportRequest.current === request) setBusyRep(false);
     }
   };
 
   useEffect(() => {
-    if (open && tab === "report" && circuit && !repRes && !busyRep) {
-      void runReportFor(circuit, overrides);
-    }
-  }, [open, tab, circuit]);
+    setRepRes(null);
+    if (!open || tab !== "report" || !circuit) return;
+    // Capture only after the new schematic has committed its layout.
+    const timer = window.setTimeout(() => void runReportFor(circuit, overrides), 180);
+    return () => {
+      window.clearTimeout(timer);
+      reportRequest.current?.abort();
+    };
+  }, [open, tab, circuit, overrides]);
+
+  useEffect(() => {
+    setSynthRes(null);
+    setSynthErr(null);
+    return () => synthRequest.current?.abort();
+  }, [vin, vout, iout, fswKhz, maxRipplePct, targetPmDeg, loadStepPct, topology, preferredSeries, runMc]);
 
   const handleSynthesize = async () => {
+    const request = new AbortController();
+    synthRequest.current = request;
+    setSynthRes(null);
     setBusySynth(true);
     setSynthErr(null);
     try {
@@ -108,12 +129,13 @@ export function DesignWizardDialog({
         maxRipplePct: Number(maxRipplePct),
         targetPmDeg: Number(targetPmDeg),
         loadStepPct: Number(loadStepPct),
+        preferredSeries,
         runMonteCarlo: runMc,
         mcSamples: 20,
-      });
-      setSynthRes(res);
+      }, request.signal);
+      if (!request.signal.aborted) setSynthRes(res);
     } catch (e: any) {
-      setSynthErr(String(e?.message ?? e));
+      if (!request.signal.aborted) setSynthErr(String(e?.message ?? e));
     } finally {
       setBusySynth(false);
     }
@@ -121,9 +143,20 @@ export function DesignWizardDialog({
 
   const handleOpenPrintHtml = () => {
     if (!repRes) return;
-    const blob = new Blob([repRes.html], { type: "text/html;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    window.open(url, "_blank", "noopener,noreferrer");
+    // The desktop shell only opens external HTTP(S) links. Print inside
+    // this WebView while keeping scripts in imported SVG disabled.
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-same-origin allow-modals");
+    frame.style.cssText = "position:fixed;width:1px;height:1px;left:-10px;border:0";
+    frame.onload = () => {
+      const viewer = frame.contentWindow;
+      if (!viewer) { frame.remove(); return; }
+      viewer.addEventListener("afterprint", () => frame.remove(), { once: true });
+      viewer.print();
+      window.setTimeout(() => frame.remove(), 120000);
+    };
+    frame.srcdoc = repRes.html;
+    document.body.append(frame);
   };
 
   return (
@@ -131,7 +164,7 @@ export function DesignWizardDialog({
       open={open}
       onClose={onClose}
       title="电源设计向导 & 工程评审报告"
-      subtitle="从电性能规格一键生成已补偿闭环电源并全链路签核（POP + Bode + 负载阶跃 + 蒙特卡洛），或导出可打印评审报告"
+      subtitle="按规格生成闭环电路，检查稳态、稳定性与负载阶跃。"
       wide
     >
       <div className="seg" style={{ marginBottom: 12 }}>
@@ -140,14 +173,13 @@ export function DesignWizardDialog({
           className={tab === "wizard" ? "active" : ""}
           onClick={() => setTab("wizard")}
         >
-          <Wand2 size={13} /> 一键电源设计向导
+          <Wand2 size={13} /> 电源设计
         </button>
         <button
           type="button"
           className={tab === "report" ? "active" : ""}
           onClick={() => {
             setTab("report");
-            if (circuit) void runReportFor(circuit, overrides);
           }}
         >
           <FileText size={13} /> 工程评审报告导出
@@ -166,8 +198,8 @@ export function DesignWizardDialog({
               >
                 <option value="auto">自动选择 (按升降压)</option>
                 <option value="buck">Buck 降压 (Type III)</option>
-                <option value="boost">Boost 升压 (Type II)</option>
-                <option value="flyback">Flyback 隔离反激 (Type II)</option>
+                <option value="boost">Boost 升压 (Type III)</option>
+                <option value="flyback">Flyback 隔离反激 (Type III)</option>
               </select>
             </label>
             <label className="field">
@@ -231,6 +263,12 @@ export function DesignWizardDialog({
               />
             </label>
             <label className="field">
+              <span>电感与电容标称系列</span>
+              <select className="input" value={preferredSeries} onChange={e => {setPreferredSeries(e.target.value); setSynthRes(null);}}>
+                <option value="">工程值</option><option>E24</option><option>E96</option>
+              </select>
+            </label>
+            <label className="field">
               <span>签核负载阶跃 (% Iout)</span>
               <input
                 type="number"
@@ -257,7 +295,7 @@ export function DesignWizardDialog({
               disabled={busySynth}
               onClick={() => void handleSynthesize()}
             >
-              <Sparkles size={13} /> {busySynth ? "全链路综合与签核中…" : "一键生成并全链路签核"}
+              <Wand2 size={13} /> {busySynth ? "正在计算并校验…" : "生成电路并校验"}
             </button>
           </div>
 
@@ -283,8 +321,7 @@ export function DesignWizardDialog({
                     type="button"
                     className="btn primary"
                     onClick={() => {
-                      onLoadCircuit(synthRes.circuit);
-                      onClose();
+                      if (onLoadCircuit(synthRes.circuit)) onClose();
                     }}
                   >
                     载入到原理图画布
@@ -293,9 +330,7 @@ export function DesignWizardDialog({
                     type="button"
                     className="btn"
                     onClick={() => {
-                      onLoadCircuit(synthRes.circuit);
-                      setTab("report");
-                      void runReportFor(synthRes.circuit, {});
+                      if (onLoadCircuit(synthRes.circuit)) setTab("report");
                     }}
                   >
                     <FileText size={13} /> 生成评审报告
@@ -403,7 +438,7 @@ export function DesignWizardDialog({
                 disabled={!repRes}
                 onClick={handleOpenPrintHtml}
               >
-                <Printer size={12} /> 打开 / 打印 PDF
+                <Printer size={12} /> 打印 / 保存 PDF
               </button>
               <button
                 type="button"

@@ -1,13 +1,17 @@
 {
   "name": "velopwl-web",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "scripts": {
+    "wave": "node build-wave.mjs",
+    "prebuild": "npm run wave",
+    "predev": "npm run wave",
+    "pretest": "npm run wave",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "tsx --test src/lib/format.test.ts src/lib/fft.test.ts"
+    "test": "tsx --test src/lib/format.test.ts src/lib/fft.test.ts src/lib/ws.test.ts src/lib/paramValidate.test.ts src/lib/schematicLint.test.ts"
   },
   "dependencies": {
     "@xyflow/react": "^12.0.0",
@@ -22,7 +26,6 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
-    "tailwindcss": "^3.4.0",
     "tsx": "^4.23.18",
     "typescript": "^5.6.0",
     "vite": "^6.0.0"

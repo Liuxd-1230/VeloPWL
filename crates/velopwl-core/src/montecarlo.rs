@@ -190,9 +190,7 @@ fn infer_reference_source(ir: &CircuitIR) -> String {
     ir.elements
         .iter()
         .find_map(|e| match e {
-            velopwl_ir::Element::Vsource { id, .. }
-                if id.to_ascii_uppercase().contains("REF") =>
-            {
+            velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
                 Some(id.clone())
             }
             _ => None,
@@ -255,10 +253,13 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
 
     let need_ac = req.include_stability || req.specs.min_phase_margin_deg.is_some();
 
+    let token = crate::cancellation::Token::current();
     let samples: Vec<MonteCarloSample> = draws
         .par_iter()
         .enumerate()
+        .filter(|_| !token.as_ref().is_some_and(|t| t.cancelled()))
         .map(|(index, drawn)| {
+            let _scope = token.as_ref().map(|t| t.enter());
             let mut cir = ir.clone();
             for (k, &v) in drawn {
                 cir.parameters.insert(k.clone(), v);
@@ -344,7 +345,7 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
 
             let mut fails = Vec::new();
             if !pop.converged {
-                fails.push("POP did not converge".to_string());
+                fails.push(format!("POP 未收敛，残差 {:.3e}", pop.residual_norm));
             } else {
                 if let Some(vmin) = req.specs.vout_min {
                     if pop.metrics.vout_avg < vmin {
@@ -409,11 +410,20 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
         })
         .collect();
 
+    if token.as_ref().is_some_and(|t| t.cancelled()) {
+        return Err("Monte Carlo cancelled".into());
+    }
     let converged_count = samples.iter().filter(|s| s.converged).count();
     let pass_count = samples.iter().filter(|s| s.passed).count();
     let yield_pct = (pass_count as f64) * 100.0 / (n_samples as f64);
 
-    let vout_stats = summarize(samples.iter().filter(|s| s.converged).map(|s| s.vout_avg).collect());
+    let vout_stats = summarize(
+        samples
+            .iter()
+            .filter(|s| s.converged)
+            .map(|s| s.vout_avg)
+            .collect(),
+    );
     let ripple_stats = summarize(
         samples
             .iter()
@@ -428,12 +438,7 @@ pub fn run_monte_carlo(ir: &CircuitIR, req: &MonteCarloRequest) -> Result<MonteC
             .map(|s| s.efficiency_pct)
             .collect(),
     );
-    let phase_margin_stats = summarize(
-        samples
-            .iter()
-            .filter_map(|s| s.worst_phase_margin_deg)
-            .collect(),
-    );
+    let phase_margin_stats = summarize(samples.iter().filter_map(|s| s.worst_phase_margin_deg).collect());
 
     let mean_vout = vout_stats.as_ref().map(|s| s.mean).unwrap_or(0.0);
     let worst_vout_sample = samples
@@ -505,7 +510,10 @@ mod tests {
             },
         };
         let res = run_monte_carlo(&ir, &req).unwrap();
-        assert_eq!(res.pass_count, 0, "renamed VSET must still evaluate ~23.6deg PM and fail 50deg spec");
+        assert_eq!(
+            res.pass_count, 0,
+            "renamed VSET must still evaluate ~23.6deg PM and fail 50deg spec"
+        );
         assert!(res.samples.iter().all(|s| s.worst_phase_margin_deg.is_some()));
 
         // Even if caller supplies a nonexistent source_id so AC fails, missing PM MUST fail (never pass!)
@@ -514,7 +522,10 @@ mod tests {
             ..req
         };
         let res_bad = run_monte_carlo(&ir, &req_bad_src).unwrap();
-        assert_eq!(res_bad.pass_count, 0, "missing PM must NEVER pass minPhaseMarginDeg");
+        assert_eq!(
+            res_bad.pass_count, 0,
+            "missing PM must NEVER pass minPhaseMarginDeg"
+        );
         assert!(res_bad.samples[0]
             .fail_reasons
             .iter()
@@ -550,7 +561,11 @@ mod tests {
             },
         };
         let res = run_monte_carlo(&ir, &req).unwrap();
-        assert_eq!(res.pass_count, 2, "0% tolerance must keep Vin=-12 intact: {:?}", res.samples);
+        assert_eq!(
+            res.pass_count, 2,
+            "0% tolerance must keep Vin=-12 intact: {:?}",
+            res.samples
+        );
         assert!((res.samples[0].params["Vin"] - (-12.0)).abs() < 1e-12);
         assert!(res.samples[0].vout_avg > 4.75);
     }

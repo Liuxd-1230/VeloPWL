@@ -284,3 +284,20 @@ fn m11_net_label_transform_and_subcircuit_workflow() {
         .expect("ungroup subcircuit");
     assert!(ir.groups.is_empty());
 }
+
+#[test]
+fn allow_voltage_sensing_but_reject_conflicting_signal_drivers() {
+    let mut v = base_valid();
+    v["signals"] = json!(["sense"]);
+    v["elements"].as_array_mut().unwrap().push(
+        json!({"kind":"gain","id":"A1","in":"sw","out":"sense","k":1.0}),
+    );
+    let check = |value: &Value| validate(&serde_json::from_value::<CircuitIR>(value.clone()).unwrap());
+    assert!(check(&v).is_empty());
+    v["elements"].as_array_mut().unwrap().push(
+        json!({"kind":"gain","id":"A2","in":"vout","out":"sense","k":1.0}),
+    );
+    assert!(check(&v).iter().any(|d| d.message.contains("multiple drivers")));
+    v["elements"].as_array_mut().unwrap().last_mut().unwrap()["out"] = json!("vin");
+    assert!(check(&v).iter().any(|d| d.message.contains("electrical node")));
+}

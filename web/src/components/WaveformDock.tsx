@@ -1,10 +1,13 @@
-import { useMemo, useState } from "react";
+import { waveReady } from "../lib/wave";
+import { useLayoutEffect, useRef, useMemo, useState } from "react";
 import {
   Activity,
   BarChart3,
   Calculator,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Download,
   ExternalLink,
@@ -38,6 +41,7 @@ import {
   recoverPlantPoints,
   type CompDesignState,
 } from "../lib/compensator";
+import { acPhaseHeaderSummary } from "../lib/acPhaseSummary";
 import { computeFftSpectrum } from "../lib/fft";
 import { formatFreq, formatSI, formatTime, parseSIInput } from "../lib/format";
 import { evalMathExpression, inferExprUnit } from "../lib/mathExpr";
@@ -394,7 +398,7 @@ export function WaveformDock({
           error: arr ? null : `等待采样 ${tr.expr}`,
         };
       }
-      const ev = evalMathExpression(tr.expr, seriesMap, len);
+      const ev = evalMathExpression(tr.expr, seriesMap, activeWave!.t);
       return { trace: tr, color, values: ev.values, error: ev.error };
     });
   }, [traces, seriesMap, activeWave]);
@@ -455,7 +459,7 @@ export function WaveformDock({
         {
           scale: "y1",
           side: 3,
-          size: 66,
+          size: 82,
           values: (_u, splits) => adaptiveAxisLabels(splits, primaryUnit, 2),
         },
       ];
@@ -509,8 +513,14 @@ export function WaveformDock({
     return [xs, cur];
   }, [ac, compDesignerOpen, predictedLoop]);
 
-  const isZoutMode = (ac?.mode ?? acOpts.mode) === "zout";
+  const acModeNow = ac?.mode ?? acOpts.mode;
+  const isZoutMode = acModeNow === "zout";
+  const isGvgMode = acModeNow === "gvg";
   const magUnit = isZoutMode ? "dBΩ" : "dB";
+  const peakPoint = ac?.points?.length
+    ? ac.points.reduce((best, p) => (p.magDb > best.magDb ? p : best), ac.points[0])
+    : null;
+  const dbToLin = (db: number) => Math.pow(10, db / 20);
 
   const bodeMagSeries = useMemo<ChartSeriesSpec[]>(
     () =>
@@ -671,7 +681,7 @@ export function WaveformDock({
       const activeList = resolvedTraces.filter(
         (r) => r.trace.enabled && r.values && r.values.length === activeWave.t.length
       );
-      const header = ["t_s", ...activeList.map((r) => `"${r.trace.label}"`)].join(",");
+      const header = ["t_s", ...activeList.map((r) => `"${r.trace.label.replaceAll('"', '""')} [${unitOfTrace(r.trace) || "1"}]"`)].join(",");
       const rows = activeWave.t.map((t, i) =>
         [t, ...activeList.map((r) => r.values![i])].join(",")
       );
@@ -689,6 +699,30 @@ export function WaveformDock({
   }
 
   const effectiveOpen = fullPage || open;
+
+  const tools = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState({ left: false, right: false });
+  useLayoutEffect(() => {
+    const bar = tools.current;
+    if (!bar) return;
+    const sync = () => {
+      const left = bar.scrollLeft > 1;
+      const right = bar.scrollWidth - bar.clientWidth - bar.scrollLeft > 1;
+      setOverflow(prev => prev.left === left && prev.right === right ? prev : {left, right});
+    };
+    bar.scrollLeft = 0;
+    const resize = new ResizeObserver(sync);
+    resize.observe(bar);
+    for (const item of bar.children) resize.observe(item);
+    bar.addEventListener("scroll", sync);
+    sync();
+    return () => { resize.disconnect(); bar.removeEventListener("scroll", sync); };
+  }, [tab, effectiveOpen, fullPage, scopeSource]);
+  const scrollTools = (direction: number) => {
+    const bar = tools.current;
+    if (bar) bar.scrollBy({left: direction * bar.clientWidth * 0.75,
+      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"});
+  };
 
   return (
     <section
@@ -720,7 +754,9 @@ export function WaveformDock({
       )}
 
       {/* Row 1: Mode switcher + Trace controls / AC controls */}
-      <div className="dock-head">
+      <div className="analysis-tools">
+        {overflow.left && <button type="button" className="tool-scroll previous" aria-label="向左查看分析工具" onClick={() => scrollTools(-1)}><ChevronLeft size={16}/></button>}
+      <div className="dock-head" ref={tools}>
         <div className="seg" role="tablist" aria-label="波形分析视图">
           <button
             type="button"
@@ -789,7 +825,7 @@ export function WaveformDock({
                 type="button"
                 className="btn btn-xs"
                 onClick={onSplitAllPanes}
-                title="每条曲线独立一个 Plot 子图（同步时间轴）"
+                title="每条曲线独立一个子图（同步时间轴）"
               >
                 <Rows2 size={12} /> 分图
               </button>
@@ -797,7 +833,7 @@ export function WaveformDock({
                 type="button"
                 className="btn btn-xs"
                 onClick={onMergeAllPanes}
-                title="将所有曲线合并到同一个 Plot 中叠图"
+                title="将所有曲线合并到同一子图"
               >
                 <Layers size={12} /> 合图
               </button>
@@ -805,9 +841,9 @@ export function WaveformDock({
                 type="button"
                 className="btn btn-xs"
                 onClick={onAddPane}
-                title="新增一个空白 Plot 窗格（点击曲线上的 P1/P2 可分配）"
+                title="新增一个空白 子图（点击曲线上的 P1/P2 可分配）"
               >
-                <Plus size={12} /> Plot
+                <Plus size={12} /> 子图
               </button>
               <button
                 type="button"
@@ -880,7 +916,7 @@ export function WaveformDock({
               <option value="gvd">Gvd (占空比→输出)</option>
               {hasControlLoop && <option value="gvr">Gvr (参考→输出)</option>}
               {hasControlLoop && <option value="loop_gain">T(s) 环路增益</option>}
-              <option value="gvg">Gvg (音频抑制比)</option>
+              <option value="gvg">Gvg (输入到输出)</option>
               <option value="zout">Zout (输出阻抗 Ω)</option>
             </select>
 
@@ -941,7 +977,7 @@ export function WaveformDock({
             )}
 
             <label className="inline-field">
-              <span>fStart</span>
+              <span>起始 Hz</span>
               <input
                 type="number"
                 className="input-xs numeric"
@@ -953,7 +989,7 @@ export function WaveformDock({
               />
             </label>
             <label className="inline-field">
-              <span>fStop</span>
+              <span>截止 Hz</span>
               <input
                 type="number"
                 className="input-xs numeric"
@@ -965,7 +1001,7 @@ export function WaveformDock({
               />
             </label>
             <label className="inline-field">
-              <span>PPD</span>
+              <span title="每十倍频程采样点数">点/十倍频</span>
               <input
                 type="number"
                 className="input-xs numeric"
@@ -1107,6 +1143,9 @@ export function WaveformDock({
         )}
       </div>
 
+        {overflow.right && <button type="button" className="tool-scroll next" aria-label="向右查看更多分析工具" onClick={() => scrollTools(1)}><ChevronRight size={16}/></button>}
+      </div>
+
       {/* Sub-bar: Traces + Transient settings + Math Calculator */}
       {effectiveOpen && tab === "scope" && (
         <div className="dock-subbar">
@@ -1129,7 +1168,7 @@ export function WaveformDock({
                   type="button"
                   className="trace-pane-btn"
                   onClick={() => onCycleTracePane(trace.id)}
-                  title="点击切换该曲线所在的 Plot 窗格（实现自由分图/合图）"
+                  title="点击切换该曲线所在的 子图（实现自由分图/合图）"
                 >
                   P{trace.pane + 1}
                 </button>
@@ -1176,6 +1215,14 @@ export function WaveformDock({
                   onChange={(e) => setHMaxText(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && commitTransientControls()}
                 />
+              </label>
+              <label className="inline-field">
+                <span title="用后向欧拉与梯形法的差异估计局部误差">误差控制</span>
+                <select className="input-xs" value={transientCfg.lteRelTol ?? 0}
+                  onChange={e => commitTransientControls({ lteRelTol: Number(e.target.value) || undefined })}>
+                  <option value={0}>关闭</option><option value={0.01}>1%</option>
+                  <option value={0.001}>0.1%</option><option value={0.0001}>0.01%</option>
+                </select>
               </label>
               <label className="inline-field">
                 <span>窗口</span>
@@ -1324,6 +1371,8 @@ export function WaveformDock({
             {[
               { label: "开关功率", expr: "v(sw) * i(S1)" },
               { label: "输入输出压差", expr: "v(vin) - v(vout)" },
+              { label: "电流变化率", expr: "d/dt(i(L1))" },
+              { label: "电荷", expr: "idt(i(L1))" },
               { label: "电感电流平方", expr: "i(L1) ^ 2" },
             ].map((q) => (
               <button
@@ -1439,7 +1488,7 @@ export function WaveformDock({
                       className="pane-bar"
                       title="点击波形图后支持键盘操控：←/→ 平移 · +/- 缩放 · 0 复位"
                     >
-                      <span className="pane-id">Plot {pane.paneIdx + 1}</span>
+                      <span className="pane-id">子图 {pane.paneIdx + 1}</span>
                       <span className="pane-traces numeric">
                         {pane.items.length > 0
                           ? pane.items.map((r) => r.trace.label).join(" · ")
@@ -1464,7 +1513,7 @@ export function WaveformDock({
               </div>
               )}
 
-              {showMetricsSidebar && (
+              {showMetricsSidebar && (scopeSource === "transient" ? transient : pop) && (
                 <aside className="metrics-strip">
                   <div className="metric-card">
                     <span className="m-label">模式 / Vout 均值</span>
@@ -1605,10 +1654,7 @@ export function WaveformDock({
                   <div className="pane-bar">
                     <span className="pane-id">相频 ∠G(jω) (°)</span>
                     <span className="pane-traces numeric">
-                      {ac?.fcHz ? `fc=${formatFreq(ac.fcHz)}` : ""}
-                      {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
-                        ? ` · PM=${ac.phaseMarginDeg.toFixed(1)}°`
-                        : ""}
+                      {acPhaseHeaderSummary(acModeNow, ac)}
                       {compDesignerOpen ? " · 实线=当前 / 虚线=补偿预测" : ""}
                     </span>
                   </div>
@@ -1624,7 +1670,7 @@ export function WaveformDock({
                 </div>
               </div>
 
-              {compDesignerOpen ? (
+              {compDesignerOpen && waveReady() ? (
                 <CompensatorDesigner
                   circuit={circuit}
                   overrides={overrides}
@@ -1639,7 +1685,7 @@ export function WaveformDock({
                   onClose={() => onCompDesignerOpenChange(false)}
                 />
               ) : (
-                showMetricsSidebar && (
+                showMetricsSidebar && ac && (
                 <aside className="metrics-strip">
                   <div className="metric-card">
                     <span className="m-label">传递函数</span>
@@ -1649,7 +1695,7 @@ export function WaveformDock({
                         : ac?.mode === "gvr"
                           ? "Gvr (闭环)"
                           : ac?.mode === "gvg"
-                            ? "Gvg (音频抑制比)"
+                            ? "Gvg (输入到输出)"
                             : ac?.mode === "zout"
                               ? "Zout (输出阻抗)"
                               : ac?.mode === "gvd"
@@ -1658,35 +1704,73 @@ export function WaveformDock({
                     </strong>
                   </div>
                   <div className="metric-card">
-                    <span className="m-label">{isZoutMode ? "低频阻抗 Zdc" : "DC 增益"}</span>
+                    <span className="m-label">
+                      {isZoutMode ? "低频输出阻抗" : isGvgMode ? "低频输入增益" : "DC 增益"}
+                    </span>
                     <strong className="m-val numeric">
-                      {ac ? `${ac.dcGainDb.toFixed(2)} ${magUnit}` : "—"}
-                    </strong>
-                  </div>
-                  <div className="metric-card">
-                    <span className="m-label">谐振峰 f0</span>
-                    <strong className="m-val numeric">
-                      {ac?.resonantPeakHz ? formatFreq(ac.resonantPeakHz) : "—"}
-                    </strong>
-                  </div>
-                  <div className="metric-card">
-                    <span className="m-label">穿越频率 fc</span>
-                    <strong className="m-val numeric">
-                      {ac?.fcHz ? formatFreq(ac.fcHz) : "—"}
-                    </strong>
-                  </div>
-                  <div className="metric-card">
-                    <span className="m-label">相位 / 增益裕度</span>
-                    <strong className="m-val numeric">
-                      {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
-                        ? `${ac.phaseMarginDeg.toFixed(1)}°`
-                        : "—"}{" "}
-                      /{" "}
-                      {ac?.gainMarginDb !== null && ac?.gainMarginDb !== undefined
-                        ? `${ac.gainMarginDb.toFixed(1)} dB`
+                      {ac
+                        ? isZoutMode
+                          ? `${dbToLin(ac.dcGainDb).toFixed(3)} Ω (${ac.dcGainDb.toFixed(2)} dBΩ)`
+                          : `${ac.dcGainDb.toFixed(2)} ${magUnit}`
                         : "—"}
                     </strong>
                   </div>
+                  <div className="metric-card">
+                    <span className="m-label">{isZoutMode ? "峰值阻抗频率" : "谐振峰 f0"}</span>
+                    <strong className="m-val numeric">
+                      {isZoutMode
+                        ? peakPoint
+                          ? formatFreq(peakPoint.freqHz)
+                          : "—"
+                        : ac?.resonantPeakHz
+                          ? formatFreq(ac.resonantPeakHz)
+                          : "—"}
+                    </strong>
+                  </div>
+                  {isZoutMode ? (
+                    <div className="metric-card">
+                      <span className="m-label">峰值输出阻抗 Zout,max</span>
+                      <strong className="m-val numeric">
+                        {peakPoint
+                          ? `${dbToLin(peakPoint.magDb).toFixed(3)} Ω @ ${formatFreq(peakPoint.freqHz)}`
+                          : ac
+                            ? `${dbToLin(ac.maxMagDb).toFixed(3)} Ω`
+                            : "—"}
+                      </strong>
+                    </div>
+                  ) : isGvgMode ? (
+                    <div className="metric-card">
+                      <span className="m-label">峰值输入增益</span>
+                      <strong className="m-val numeric">
+                        {peakPoint
+                          ? `${peakPoint.magDb.toFixed(2)} dB @ ${formatFreq(peakPoint.freqHz)}`
+                          : ac
+                            ? `${ac.maxMagDb.toFixed(2)} dB`
+                            : "—"}
+                      </strong>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="metric-card">
+                        <span className="m-label">穿越频率 fc</span>
+                        <strong className="m-val numeric">
+                          {ac?.fcHz ? formatFreq(ac.fcHz) : "—"}
+                        </strong>
+                      </div>
+                      <div className="metric-card">
+                        <span className="m-label">相位 / 增益裕度</span>
+                        <strong className="m-val numeric">
+                          {ac?.phaseMarginDeg !== null && ac?.phaseMarginDeg !== undefined
+                            ? `${ac.phaseMarginDeg.toFixed(1)}°`
+                            : "—"}{" "}
+                          /{" "}
+                          {ac?.gainMarginDb !== null && ac?.gainMarginDb !== undefined
+                            ? `${ac.gainMarginDb.toFixed(1)} dB`
+                            : "—"}
+                        </strong>
+                      </div>
+                    </>
+                  )}
                 </aside>
               ))}
             </>

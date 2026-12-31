@@ -25,9 +25,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tower_http::services::{ServeDir, ServeFile};
 use velopwl_core::ac::{
-    sweep_audio_susceptibility, sweep_bode_probe_loop_gain, sweep_control_to_node,
-    sweep_control_to_output, sweep_loop_gain_to_node, sweep_output_impedance,
-    sweep_vsource_to_node, AcOptions, AcResult,
+    sweep_audio_susceptibility, sweep_bode_probe_loop_gain, sweep_control_to_node, sweep_control_to_output,
+    sweep_loop_gain_to_node, sweep_output_impedance, sweep_vsource_to_node, AcOptions, AcResult,
 };
 use velopwl_core::netlist::Netlist;
 use velopwl_core::pop::{solve_pop_with, state_labels, PopOptions, PopResult};
@@ -78,7 +77,21 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ApiErr> + Send + 'static,
 {
-    match tokio::time::timeout(SIM_TIMEOUT, tokio::task::spawn_blocking(f)).await {
+    // Dropping the HTTP future (client disconnect or timeout) must also stop
+    // CPU-bound work. Dropping a Tokio blocking-task handle alone detaches it.
+    struct CancelOnDrop(velopwl_core::cancellation::Token);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let guard = CancelOnDrop(Default::default());
+    let token = guard.0.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let _scope = token.enter();
+        f()
+    });
+    match tokio::time::timeout(SIM_TIMEOUT, task).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => Err(bad(format!("simulation task failed: {e}"))),
         Err(_) => Err((
@@ -302,7 +315,12 @@ fn examples_dir() -> PathBuf {
 }
 async fn examples() -> Result<Json<Value>, ApiErr> {
     let dir = examples_dir();
-    let ids = [
+    macro_rules! bundled_examples {
+        ($($id:literal),+ $(,)?) => {
+            [$(($id, include_str!(concat!("../../../examples/", $id, ".circuit.json")))),+]
+        };
+    }
+    let ids = bundled_examples![
         "m1_buck_12v5v_ccm",
         "m1_buck_12v5v_dcm",
         "m3b_buck_closed_loop",
@@ -312,15 +330,16 @@ async fn examples() -> Result<Json<Value>, ApiErr> {
         "m7_buck_pcmc_slope",
         "m8_sync_buck_12v3v3_deadtime",
         "m9_buck_type3_compensator",
+        "cot_buck_12v3v3",
     ];
     let mut arr = Vec::new();
-    for id in ids {
+    for (id, bundled) in ids {
         let path = dir.join(format!("{id}.circuit.json"));
-        if !path.exists() {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| bad(format!("cannot read {}: {e}", path.display())))?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bundled.to_owned(),
+            Err(e) => return Err(bad(format!("cannot read {}: {e}", path.display()))),
+        };
         let cir: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
         arr.push(json!({"id": id, "name": cir.get("meta").and_then(|m| m.get("name")).cloned().unwrap_or(Value::Null), "circuit": cir}));
     }
@@ -441,7 +460,14 @@ fn api_transient_sync(body: Value) -> Result<Value, ApiErr> {
     if !d.is_empty() {
         return Ok(json!({"converged": false, "diagnostics": diag_json(&d)}));
     }
-    let net = make_net(&ir).map_err(bad)?;
+    let mut net = make_net(&ir).map_err(bad)?;
+    if let Some(tol) = body.get("lteRelTol").filter(|v| !v.is_null()) {
+        net.options.lte_rel_tol = Some(
+            tol.as_f64()
+                .filter(|v| (1e-6..=0.05).contains(v))
+                .ok_or_else(|| bad("lteRelTol must be between 1e-6 and 0.05"))?,
+        );
+    }
     let maxp = body.get("maxPoints").and_then(|x| x.as_u64()).unwrap_or(4000) as usize;
     let window_cycles = body.get("windowCycles").and_then(|x| x.as_u64()).unwrap_or(0);
     let r = run_transient(&net);
@@ -527,11 +553,7 @@ fn api_ac_sync(body: Value) -> Result<Value, ApiErr> {
             opt.points_per_decade = x as u32;
         }
     }
-    if !(opt.f_start.is_finite()
-        && opt.f_stop.is_finite()
-        && opt.f_start > 0.0
-        && opt.f_stop > opt.f_start)
-    {
+    if !(opt.f_start.is_finite() && opt.f_stop.is_finite() && opt.f_start > 0.0 && opt.f_stop > opt.f_start) {
         return Err(bad(format!(
             "invalid AC frequency range: fStart={}, fStop={} (require 0 < fStart < fStop)",
             opt.f_start, opt.f_stop
@@ -559,9 +581,7 @@ fn api_ac_sync(body: Value) -> Result<Value, ApiErr> {
             .map(|a| a.id.clone())
             .or_else(|| {
                 ir.elements.iter().find_map(|e| match e {
-                    velopwl_ir::Element::Vsource { id, .. }
-                        if id.to_ascii_uppercase().contains("REF") =>
-                    {
+                    velopwl_ir::Element::Vsource { id, .. } if id.to_ascii_uppercase().contains("REF") => {
                         Some(id.clone())
                     }
                     _ => None,
@@ -651,8 +671,11 @@ fn api_sweep_sync(body: Value) -> Result<Value, ApiErr> {
         .and_then(|x| x.as_array())
         .ok_or_else(|| bad("missing values"))?
         .iter()
-        .filter_map(|x| x.as_f64())
-        .collect();
+        .map(|x| x.as_f64().ok_or_else(|| bad("sweep values must be numbers")))
+        .collect::<Result<_, _>>()?;
+    if vals.len() > 2000 || !ir.parameters.contains_key(&param) {
+        return Err(bad("unknown sweep parameter or more than 2000 points"));
+    }
     if vals.is_empty() {
         return Err(bad("values must be non-empty"));
     }
@@ -662,9 +685,14 @@ fn api_sweep_sync(body: Value) -> Result<Value, ApiErr> {
         .unwrap_or("pop")
         .to_string();
     let t0 = Instant::now();
+    let token = velopwl_core::cancellation::Token::current();
     let results: Vec<Value> = vals
         .par_iter()
         .map(|&val| {
+            let _scope = token.as_ref().map(|t| t.enter());
+            if token.as_ref().is_some_and(|t| t.cancelled()) {
+                return Value::Null;
+            }
             let mut ir2 = ir.clone();
             ir2.parameters.insert(param.clone(), val);
             let net = match make_net(&ir2) {
@@ -788,10 +816,8 @@ async fn api_montecarlo(body: ExtractJson<Value>) -> Result<Json<Value>, ApiErr>
     let ir = circuit_from_body(&body).map_err(bad)?;
     let req: velopwl_core::montecarlo::MonteCarloRequest = serde_json::from_value(body.0.clone())
         .map_err(|e| bad(format!("invalid montecarlo request: {e}")))?;
-    let res = tokio::task::spawn_blocking(move || velopwl_core::montecarlo::run_monte_carlo(&ir, &req))
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .map_err(bad)?;
+    let res =
+        run_blocking_sim(move || velopwl_core::montecarlo::run_monte_carlo(&ir, &req).map_err(bad)).await?;
     Ok(Json(serde_json::to_value(&res).unwrap_or(Value::Null)))
 }
 
@@ -969,7 +995,11 @@ async fn api_canvas_tool(
         .ok_or_else(|| bad("missing tool name"))?
         .to_string();
     let args = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    let res = execute_canvas_tool(state, name, args).await.map_err(bad)?;
+    let res = if matches!(name.as_str(), "run_step_response" | "optimize_design") {
+        run_blocking_sim(move || execute_canvas_tool_sync(&state, &name, &args).map_err(bad)).await?
+    } else {
+        execute_canvas_tool(state, name, args).await.map_err(bad)?
+    };
     Ok(Json(res))
 }
 
@@ -1729,29 +1759,25 @@ async fn no_cache_html(req: axum::http::Request<axum::body::Body>, next: Next) -
 }
 
 async fn api_design_synthesize(ExtractJson(body): ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let res = run_blocking_sim(move || {
         let spec: velopwl_core::design::DesignSpec =
-            serde_json::from_value(body).map_err(|e| format!("invalid design spec: {e}"))?;
-        let report = velopwl_core::design::synthesize_converter(&spec)?;
+            serde_json::from_value(body).map_err(|e| bad(format!("invalid design spec: {e}")))?;
+        let report = velopwl_core::design::synthesize_converter(&spec).map_err(bad)?;
         Ok(serde_json::to_value(&report).unwrap_or(Value::Null))
     })
-    .await
-    .map_err(|e| bad(e.to_string()))?
-    .map_err(bad)?;
+    .await?;
     Ok(Json(res))
 }
 
 async fn api_design_report(ExtractJson(body): ExtractJson<Value>) -> Result<Json<Value>, ApiErr> {
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let mut ir = circuit_from_body(&body)?;
+    let res = run_blocking_sim(move || {
+        let mut ir = circuit_from_body(&body).map_err(bad)?;
         apply_overrides(&mut ir, body.get("overrides"));
         let svg = body.get("schematicSvg").and_then(|x| x.as_str());
-        let doc = velopwl_core::design::generate_design_report(&ir, svg)?;
+        let doc = velopwl_core::design::generate_design_report(&ir, svg).map_err(bad)?;
         Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
     })
-    .await
-    .map_err(|e| bad(e.to_string()))?
-    .map_err(bad)?;
+    .await?;
     Ok(Json(res))
 }
 
@@ -1811,10 +1837,14 @@ async fn serve_index_html(State(state): State<AppState>) -> Response {
         return (StatusCode::NOT_FOUND, "static UI is not bundled").into_response();
     };
     let path = dir.join("index.html");
-    let Ok(mut html) = std::fs::read_to_string(&path) else {
+    let Ok(html) = std::fs::read_to_string(&path) else {
         return (StatusCode::NOT_FOUND, "index.html not found").into_response();
     };
-    let meta = format!("<meta name=\"velopwl-token\" content=\"{}\" />", state.api_token);
+    index_response(html, &state.api_token)
+}
+
+fn index_response(mut html: String, token: &str) -> Response {
+    let meta = format!("<meta name=\"velopwl-token\" content=\"{}\" />", token);
     if let Some(idx) = html.find("</head>") {
         html.insert_str(idx, &meta);
     } else {
@@ -1835,11 +1865,17 @@ async fn serve_index_html(State(state): State<AppState>) -> Response {
     )
         .into_response();
     resp.headers_mut()
-        .insert(header::SET_COOKIE, auth::session_cookie_header(&state.api_token));
+        .insert(header::SET_COOKIE, auth::session_cookie_header(token));
     resp
 }
 
 pub fn build_router(static_dir: Option<PathBuf>) -> Router {
+    build_router_with_assets(static_dir, &[])
+}
+
+pub type WebAssets = &'static [(&'static str, &'static str, &'static [u8])];
+
+pub fn build_router_with_assets(static_dir: Option<PathBuf>, assets: WebAssets) -> Router {
     let state = AppState::with_static_dir(static_dir.clone());
     let mut api = Router::new()
         .route("/api/health", get(health))
@@ -1897,6 +1933,22 @@ pub fn build_router(static_dir: Option<PathBuf>) -> Router {
         api = api
             .route("/", get(serve_index_html))
             .route("/index.html", get(serve_index_html));
+    } else if !assets.is_empty() {
+        // Serve only the files compiled into the desktop executable. Reuse the
+        // same session bootstrap and request guards as the on-disk web bundle.
+        api = api.fallback(get(
+            move |State(state): State<AppState>, uri: axum::http::Uri| async move {
+                let path = uri.path().strip_prefix('/').unwrap_or_default();
+                let name = if path.is_empty() { "index.html" } else { path };
+                let Some(&(_, mime, bytes)) = assets.iter().find(|(file, _, _)| *file == name) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if name == "index.html" {
+                    return index_response(String::from_utf8_lossy(bytes).into_owned(), &state.api_token);
+                }
+                ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+            },
+        ));
     }
     let mut api = api.with_state(state);
     if let Some(dir) = static_dir {
@@ -1932,7 +1984,7 @@ mod audit_regression_tests {
 
             let exported = velopwl_importer::export_sxsch(&orig, "sxsch");
             assert!(
-                exported.warnings.is_empty(),
+                exported.warnings.len() == 1 && exported.warnings[0].contains("POP 触发器"),
                 "{name} export warnings: {:?}",
                 exported.warnings
             );

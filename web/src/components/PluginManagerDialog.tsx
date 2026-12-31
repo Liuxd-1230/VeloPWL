@@ -36,7 +36,7 @@ interface Props {
   circuit: CircuitIR | null;
   metrics: SimMetrics | null | undefined;
   stability: StabilityReport | null;
-  onLoadCircuit: (ir: CircuitIR) => void;
+  onLoadCircuit: (ir: CircuitIR) => boolean;
   onCircuitMutated: () => void;
   onTriggerRun: (mode: "all" | "pop" | "transient" | "ac") => void;
   onPluginCountChange?: (enabledCount: number) => void;
@@ -143,8 +143,8 @@ export function PluginManagerDialog({
           reply(cur.circuit);
         } else if (method === "loadCircuit") {
           if (!params?.circuit) throw new Error("missing circuit payload");
-          cur.onLoadCircuit(params.circuit as CircuitIR);
-          reply({ ok: true });
+          const ok = cur.onLoadCircuit(params.circuit as CircuitIR);
+          reply(ok ? { ok } : { ok, error: "已取消替换原理图" });
         } else if (method === "addElements") {
           const els = Array.isArray(params?.elements) ? params.elements : [];
           if (params?.params && typeof params.params === "object") {
@@ -192,7 +192,7 @@ export function PluginManagerDialog({
       const r = await fetch(pluginAssetUrl(plugin.id, file));
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const ir = (await r.json()) as CircuitIR;
-      onLoadCircuit(ir);
+      if (!onLoadCircuit(ir)) return;
       setBanner({ kind: "ok", text: `已载入插件模板「${title}」到画布。` });
       onClose();
     } catch (e) {

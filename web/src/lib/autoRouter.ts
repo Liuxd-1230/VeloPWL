@@ -121,7 +121,7 @@ export function computeOrthogonalWaypoints(
   const sDir = sPos === "left" ? -1 : sPos === "right" ? 1 : sPos === "top" ? -1 : 1;
   const tDir = tPos === "left" ? -1 : tPos === "right" ? 1 : tPos === "top" ? -1 : 1;
   const exclude = new Set([sourceId, targetId]);
-  const stub = 18;
+  const stub = 16;
 
   // 1. User manually dragged a waypoint offset -> honor explicit userOffset directly
   if (Math.abs(userOffset) >= 0.5) {
@@ -217,7 +217,7 @@ export function computeOrthogonalWaypoints(
     let sx1 = sHoriz ? sx + sDir * stub : sx;
     let tx1 = tHoriz ? tx + tDir * stub : tx;
     // Ensure vertical drop from (sx1, sy) -> (sx1, corridorY) doesn't slice through a shunt component underneath a rail junction
-    const findClearVerticalX = (x0: number, yA: number, yB: number): number => {
+    const findClearVerticalX = (x0: number, yA: number, yB: number, endX: number, direction: number): number => {
       const hitsAt = (x: number) =>
         obstacles.some((b) => !exclude.has(b.id) && segIntersectsBox(x, yA, x, yB, b, 6));
       if (!hitsAt(x0)) return x0;
@@ -230,12 +230,12 @@ export function computeOrthogonalWaypoints(
       }
       candidates.sort((a, b) => Math.abs(a - x0) - Math.abs(b - x0));
       for (const cx of candidates) {
-        if (!hitsAt(cx)) return cx;
+        if ((cx - endX) * direction >= 0 && !hitsAt(cx)) return cx;
       }
       return x0;
     };
-    const clearSx1 = findClearVerticalX(sx1, sy, corridorY);
-    const clearTx1 = findClearVerticalX(tx1, corridorY, ty);
+    const clearSx1 = findClearVerticalX(sx1, sy, corridorY, sx, sHoriz ? sDir : 0);
+    const clearTx1 = findClearVerticalX(tx1, corridorY, ty, tx, tHoriz ? tDir : 0);
     const pts: Point2D[] = [{ x: sx, y: sy }];
     if (Math.abs(clearSx1 - sx) >= 0.5) pts.push({ x: clearSx1, y: sy });
     pts.push({ x: clearSx1, y: corridorY }, { x: clearTx1, y: corridorY });
@@ -335,7 +335,7 @@ export function computeOrthogonalWaypoints(
     }
   } else {
     // Vertical -> Horizontal L-bend
-    if ((sDir > 0 && ty >= sy) || (sDir < 0 && ty <= sy)) {
+    if (((sDir > 0 && ty >= sy) || (sDir < 0 && ty <= sy)) && (sx - tx) * tDir >= 0) {
       candidates.push({
         pts: [
           { x: sx, y: sy },
@@ -413,12 +413,15 @@ export function computeOrthogonalWaypoints(
 }
 
 /** Remove redundant collinear intermediate points from an orthogonal polyline. */
+const snap8 = (v: number) => Math.round(v / 8) * 8;
+
 export function simplifyOrtho(pts: Point2D[]): Point2D[] {
-  if (pts.length <= 2) return pts;
-  const out: Point2D[] = [pts[0]];
-  for (let i = 1; i < pts.length; i++) {
+  const snapped = pts.map((p) => ({ x: snap8(p.x), y: snap8(p.y) }));
+  if (snapped.length <= 2) return snapped;
+  const out: Point2D[] = [snapped[0]];
+  for (let i = 1; i < snapped.length; i++) {
     const prev = out[out.length - 1];
-    const cur = pts[i];
+    const cur = snapped[i];
     if (Math.hypot(cur.x - prev.x, cur.y - prev.y) < 0.5) continue;
     if (out.length >= 2) {
       const pp = out[out.length - 2];

@@ -3,6 +3,7 @@ import {
   BaseEdge,
   EdgeLabelRenderer,
   useReactFlow,
+  useStore,
   type EdgeProps,
 } from "@xyflow/react";
 import {
@@ -28,6 +29,7 @@ export interface OrthogonalEdgeData extends Record<string, unknown> {
   obstacles?: RoutingObstacle[];
   verticalCrossings?: VerticalWireSegment[];
   onWireOffsetChange?: (edgeId: string, nextOffset: number) => void;
+  onWireOffsetCommit?: (edgeId: string, nextOffset: number) => void;
 }
 
 export function OrthogonalEdge({
@@ -48,6 +50,7 @@ export function OrthogonalEdge({
   data,
   interactionWidth,
 }: EdgeProps) {
+  const handleZoom = useStore(state => selected ? state.transform[2] : 1);
   const { getZoom } = useReactFlow();
   const d = data as OrthogonalEdgeData | undefined;
   const userOffset = typeof d?.wireOffset === "number" ? d.wireOffset : 0;
@@ -75,22 +78,28 @@ export function OrthogonalEdge({
     if (!onChange) return;
     startRef.current = { clientX: e.clientX, clientY: e.clientY, baseOffset: userOffset };
     const zoom = getZoom() || 1;
-    const onMove = (ev: PointerEvent) => {
-      if (!startRef.current) return;
+    const offsetAt = (ev: PointerEvent) => {
+      if (!startRef.current) return userOffset;
       const deltaPx =
         geom.dragAxis === "x"
           ? (ev.clientX - startRef.current.clientX) / zoom
           : (ev.clientY - startRef.current.clientY) / zoom;
-      const snapped = Math.round((startRef.current.baseOffset + deltaPx) / 8) * 8;
-      onChange(id, snapped);
+      return Math.round((startRef.current.baseOffset + deltaPx) / 8) * 8;
     };
-    const onUp = () => {
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId === e.pointerId) onChange(id, offsetAt(ev));
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== e.pointerId) return;
+      d?.onWireOffsetCommit?.(id, ev.type === "pointercancel" ? userOffset : offsetAt(ev));
       startRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   return (
@@ -119,14 +128,22 @@ export function OrthogonalEdge({
             type="button"
             className={`wire-waypoint-handle nodrag nopan axis-${geom.dragAxis}`}
             style={{
-              transform: `translate(-50%, -50%) translate(${geom.handleX}px, ${geom.handleY}px)`,
+              transform: `translate(-50%, -50%) translate(${geom.handleX}px, ${geom.handleY}px) scale(${1 / handleZoom})`,
             }}
             onPointerDown={handlePointerDown}
+            onClick={e => e.stopPropagation()}
+            onKeyDown={e => {
+              const keys = geom.dragAxis === "x" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+              if (!keys.includes(e.key) && e.key !== "Home") return;
+              e.stopPropagation();
+              e.preventDefault();
+              d.onWireOffsetCommit?.(id, e.key === "Home" ? 0 : userOffset + (e.key === keys[0] ? -8 : 8));
+            }}
             onDoubleClick={(e) => {
               e.stopPropagation();
-              d.onWireOffsetChange?.(id, 0);
+              d.onWireOffsetCommit?.(id, 0);
             }}
-            title="拖拽调节正交导线拐点位置 · 双击复位智能避障走线"
+            title="拖动或按方向键调整走线，双击或按 Home 复位"
             aria-label="调节导线拐点"
           />
         )}

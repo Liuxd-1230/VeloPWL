@@ -17,11 +17,17 @@ import type {
 
 export type AnyObj = Record<string, any>;
 
-async function post<T>(path: string, body: AnyObj): Promise<T> {
+async function post<T>(path: string, body: AnyObj, signal?: AbortSignal): Promise<T> {
+  const timeout = AbortSignal.timeout(120_000);
   const r = await fetch(path, {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+  }).catch((error) => {
+    if (signal?.aborted) throw new Error("已取消等待，后台计算可能仍在运行");
+    if (timeout.aborted) throw new Error("等待超过 120 秒，请缩小计算范围后重试");
+    throw error;
   });
   if (!r.ok) {
     let msg = await r.text();
@@ -33,12 +39,6 @@ async function post<T>(path: string, body: AnyObj): Promise<T> {
     }
     throw new Error(msg || `HTTP ${r.status}`);
   }
-  return r.json();
-}
-
-export async function getHealth(): Promise<{ status: string; version: string }> {
-  const r = await fetch("/api/health");
-  if (!r.ok) throw new Error(`Health check failed: ${r.status}`);
   return r.json();
 }
 
@@ -98,6 +98,7 @@ export const apiTransient = (
     tStart: cfg?.tStart,
     tEnd: cfg?.tEnd,
     hMax: cfg?.hMax,
+    lteRelTol: cfg?.lteRelTol,
     maxPoints: cfg?.maxPoints ?? 4000,
     windowCycles: cfg?.windowCycles ?? 0,
     extraProbes,
@@ -107,8 +108,8 @@ export const apiSweep = (
   circuit: CircuitIR,
   param: string,
   values: number[],
-  analysis: "pop" | "ac" = "pop"
-) => post<SweepResponse>("/api/sweep", { circuit, param, values, analysis });
+  analysis: "pop" | "ac" = "pop", signal?: AbortSignal
+) => post<SweepResponse>("/api/sweep", { circuit, param, values, analysis }, signal);
 
 export const apiImport = (payload: AnyObj) =>
   post<ImportResponse>("/api/import", payload);
@@ -122,8 +123,8 @@ export const apiStability = (circuit: CircuitIR, overrides?: Record<string, numb
 export const apiCanvasSync = (circuit: CircuitIR) =>
   post<{ ok: boolean }>("/api/canvas/sync", { circuit });
 
-export const apiCanvasTool = (name: string, args: AnyObj = {}) =>
-  post<AnyObj>("/api/canvas/tool", { name, arguments: args });
+export const apiCanvasTool = (name: string, args: AnyObj = {}, signal?: AbortSignal) =>
+  post<AnyObj>("/api/canvas/tool", { name, arguments: args }, signal);
 
 export const apiMonteCarlo = (
   circuit: CircuitIR,
@@ -131,7 +132,7 @@ export const apiMonteCarlo = (
   samples = 40,
   seed = 20260101,
   includeStability = false,
-  specs?: MonteCarloSpecs
+  specs?: MonteCarloSpecs, signal?: AbortSignal
 ) =>
   post<MonteCarloResponse>("/api/montecarlo", {
     circuit,
@@ -140,7 +141,7 @@ export const apiMonteCarlo = (
     seed,
     includeStability,
     specs: specs ?? {},
-  });
+  }, signal);
 
 export interface DetectedLlmProvider {
   env_var: string;
@@ -227,17 +228,6 @@ export const apiLlmSaveConfig = (payload: {
     config: PublicSavedLlmConfig;
     config_path: string;
   }>("/api/llm/config", payload);
-
-export const apiLlmChat = (payload: {
-  base_url: string;
-  model: string;
-  api_key?: string;
-  messages: AnyObj[];
-  tools?: AnyObj[];
-  tool_choice?: string;
-  temperature?: number;
-  thinking_level?: ThinkingLevel;
-}) => post<AnyObj>("/api/llm/chat", payload);
 
 export type PiStreamEvent =
   | {
@@ -340,13 +330,14 @@ export async function apiPiStream(
   if (buf.trim()) flushLine(buf);
 }
 
-export const apiDesignSynthesize = (spec: AnyObj) =>
-  post<AnyObj>("/api/design/synthesize", spec);
+export const apiDesignSynthesize = (spec: AnyObj, signal?: AbortSignal) =>
+  post<AnyObj>("/api/design/synthesize", spec, signal);
 
 export const apiDesignReport = (
   circuit: CircuitIR,
   overrides?: Record<string, number>,
-  schematicSvg?: string | null
+  schematicSvg?: string | null,
+  signal?: AbortSignal
 ) =>
   post<{
     title: string;
@@ -361,7 +352,7 @@ export const apiDesignReport = (
     circuit,
     overrides,
     schematicSvg: schematicSvg || undefined,
-  });
+  }, signal);
 
 export const apiExportNetlist = (
   circuit: CircuitIR,

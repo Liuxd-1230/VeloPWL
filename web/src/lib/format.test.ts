@@ -13,6 +13,7 @@ function close(actual: number | null, expected: number, label: string) {
 
 describe("parseSIInput", () => {
   it("preserves mega vs milli and femto prefixes", () => {
+    assert.equal(parseSIInput("1e308G"), null);
     close(parseSIInput("1M"), 1e6, "1M");
     close(parseSIInput("1MHz"), 1e6, "1MHz");
     close(parseSIInput("1 MHz"), 1e6, "1 MHz");

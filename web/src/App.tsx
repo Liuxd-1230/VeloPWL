@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { reflowCircuit } from "./lib/circuitLayout";
+import { version as appVersion } from "../package.json";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   Bot,
   Braces,
   ChevronDown,
@@ -45,17 +48,15 @@ import {
   getExamples,
   type RemoteUpdateInfo,
 } from "./api";
-import { AgentPanel, type AgentUiContext } from "./components/AgentPanel";
+import type { AgentUiContext } from "./components/AgentPanel";
 import { ComponentPalette } from "./components/ComponentPalette";
-import { DesignWizardDialog, type DesignDialogTab } from "./components/DesignWizardDialog";
-import { ImportDialog } from "./components/ImportDialog";
+import type { DesignDialogTab } from "./components/DesignWizardDialog";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { JsonEditorDialog } from "./components/JsonEditorDialog";
 import { ModalDialog } from "./components/ModalDialog";
-import { PluginManagerDialog } from "./components/PluginManagerDialog";
 import { SchematicCanvas } from "./components/SchematicCanvas";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
-import { SweepDialog, type AnalysisDialogMode } from "./components/SweepDialog";
+import type { AnalysisDialogMode } from "./components/SweepDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WaveformDock } from "./components/WaveformDock";
 import { exportSchematicSvg } from "./lib/exportSvg";
@@ -70,6 +71,9 @@ import {
 import {
   alignElementsInCircuit,
   connectElementPins,
+  outputConflict,
+  outputDiagnostics,
+  isSignalOutput,
   createElementInCircuit,
   createTemplateSchematic,
   deleteElementFromCircuit,
@@ -117,6 +121,11 @@ import type {
   ViewSettings,
 } from "./types";
 
+const AgentPanel = lazy(() => import("./components/AgentPanel").then(m => ({ default: m.AgentPanel })));
+const DesignWizardDialog = lazy(() => import("./components/DesignWizardDialog").then(m => ({ default: m.DesignWizardDialog })));
+const SweepDialog = lazy(() => import("./components/SweepDialog").then(m => ({ default: m.SweepDialog })));
+const PluginManagerDialog = lazy(() => import("./components/PluginManagerDialog").then(m => ({ default: m.PluginManagerDialog })));
+const ImportDialog = lazy(() => import("./components/ImportDialog").then(m => ({ default: m.ImportDialog })));
 function defaultTracesFor(ir: CircuitIR): { traces: TraceSpec[]; paneCount: number } {
   const ta = ir.analyses.find((a) => a.kind === "transient");
   const rawProbes: string[] = Array.isArray(ta?.probes) ? ta.probes : ["v(vout)", "i(L1)"];
@@ -130,7 +139,7 @@ function defaultTracesFor(ir: CircuitIR): { traces: TraceSpec[]; paneCount: numb
   rawProbes.forEach((p, idx) => {
     // Put voltage on P1, current/extra on P2 by default for clean split reading
     const pane = p.startsWith("v(") ? 0 : 1;
-    add(p, pane, idx < 3);
+    add(p, pane, idx < 2);
   });
   if (traces.length === 0) {
     add("v(vout)", 0, true);
@@ -177,6 +186,36 @@ function collectExtraProbes(traces: TraceSpec[]): string[] {
   return Array.from(set);
 }
 
+// The toolbar scrolls horizontally. Keep its menus outside the scroll clip
+// while preserving DOM containment for outside clicks and keyboard navigation.
+function useToolbarMenu(open: boolean, align: "left" | "right") {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    const anchor = menu?.previousElementSibling;
+    const bar = menu?.closest(".topbar");
+    if (!open || !menu || !anchor || !bar) return;
+    const position = () => {
+      const rect = anchor.getBoundingClientRect();
+      const x = align === "left" ? rect.left : rect.right - menu.offsetWidth;
+      menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - menu.offsetWidth - 6))}px`;
+      menu.style.top = `${rect.bottom + 6}px`;
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(anchor);
+    observer.observe(menu);
+    bar.addEventListener("scroll", position);
+    window.addEventListener("resize", position);
+    return () => {
+      observer.disconnect();
+      bar.removeEventListener("scroll", position);
+      window.removeEventListener("resize", position);
+    };
+  }, [open, align]);
+  return ref;
+}
+
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(readTheme());
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
@@ -195,10 +234,10 @@ export default function App() {
       cleanSchematic: true, // Default: clean transparent schematic symbols (no black boxes)
       showMinimap: false, // Default: hidden (no black corner box)
       showLegend: false,
-      showProbeBadges: true,
-      showAcMarkers: true, // Explicitly show ~AC injection & BODE probe locations on schematic
+      showProbeBadges: false,
+      showAcMarkers: false,
       showMetricsSidebar: true,
-      showPalette: false,
+      showPalette: window.innerWidth >= 1200,
       popCycles: savedCycles,
     };
   });
@@ -211,7 +250,6 @@ export default function App() {
 
   const [overrides, setOverrides] = useState<Record<string, number>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [lastAddedId, setLastAddedId] = useState<string | null>(null);
   const [tool, setTool] = useState<"select" | "probe">("select");
   const [probeSubMode, setProbeSubMode] = useState<ProbeSubMode>("auto");
 
@@ -227,7 +265,15 @@ export default function App() {
   });
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
-  const [dockH, setDockH] = useState(310);
+  const [dockH, setDockH] = useState(() => Math.max(270, Math.round(window.innerHeight * 0.42)));
+  useEffect(() => {
+    const resize = () => {
+      setDockH(h => Math.min(h, Math.max(250, Math.floor(window.innerHeight * 0.45))));
+      if (window.innerWidth < 980) setViewSettings(s => s.showPalette ? { ...s, showPalette: false } : s);
+    };
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
   const [dockTab, setDockTab] = useState<"scope" | "bode" | "stability">("scope");
   const [scopeSource, setScopeSource] = useState<"pop" | "transient">("pop");
   const [traces, setTraces] = useState<TraceSpec[]>([]);
@@ -257,6 +303,7 @@ export default function App() {
 
   const [busy, setBusy] = useState(false);
   const [busyTransient, setBusyTransient] = useState(false);
+  const outputErrors = useMemo(() => circuit ? outputDiagnostics(circuit) : [], [circuit]);
   const [err, setErr] = useState<string | null>(null);
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
 
@@ -277,7 +324,23 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<RemoteUpdateInfo | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  useEffect(() => {
+    const close = (e: PointerEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+      const target = e.target as HTMLElement;
+      if (e instanceof KeyboardEvent || !target.closest(".doc-menu-wrap")) setShowDocMenu(false);
+      if (e instanceof KeyboardEvent || !target.closest(".more-menu-wrap")) setShowMoreMenu(false);
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, []);
   const [showDocMenu, setShowDocMenu] = useState(false);
+  const docMenu = useToolbarMenu(showDocMenu, "left");
+  const moreMenu = useToolbarMenu(showMoreMenu, "right");
   const [defaultFolderOpen, setDefaultFolderOpen] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [compDesignerOpen, setCompDesignerOpen] = useState(false);
@@ -291,9 +354,41 @@ export default function App() {
   const [newProjectErr, setNewProjectErr] = useState<string | null>(null);
   const [rightPane, setRightPane] = useState<"inspector" | "agent">("inspector");
   const [pendingAgentPrompt, setPendingAgentPrompt] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [guideHint, setGuideHint] = useState<string | null>(null);
+  // Session storage isolates drafts across workbench tabs and survives refresh.
+  const draftKey = "velopwl-workbench-draft-v1";
+  const savedCircuit = useRef<CircuitIR | null>(null);
+  const documentGeneration = useRef(0);
+  const fullRun = useRef(0);
+  const transientRun = useRef(0);
+  const stabilityRun = useRef(0);
+  const invalidateResults = useCallback(() => {
+    ++fullRun.current;
+    ++transientRun.current;
+    ++stabilityRun.current;
+    wsRef.current?.invalidate();
+    setBusy(false);
+    setBusyTransient(false);
+    setBusyStability(false);
+    setPop(null);
+    setAc(null);
+    setTransient(null);
+    setStability(null);
+    setLastLatencyMs(null);
+    setDiagnostics([]);
+    setErr(null);
+  }, []);
   const latestSimStateRef = useRef({ circuit, overrides, acOpts });
   latestSimStateRef.current = { circuit, overrides, acOpts };
+
+  const hasChanges = useCallback(() => {
+    const current = latestSimStateRef.current;
+    return !!current.circuit && (current.circuit !== savedCircuit.current ||
+      Object.keys(current.overrides).length > 0);
+  }, []);
+  const canReplace = () => !hasChanges() || window.confirm("当前原理图有未保存的修改，确定放弃并切换吗？");
 
   const isPopoutScope = useMemo(() => {
     try {
@@ -302,6 +397,31 @@ export default function App() {
       return false;
     }
   }, []);
+
+  useEffect(() => {
+    if (isPopoutScope) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!hasChanges()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [isPopoutScope, hasChanges]);
+
+  useEffect(() => {
+    if (isPopoutScope || !circuit) return;
+    try {
+      if (hasChanges()) {
+        const draft = { ...circuit, parameters: { ...circuit.parameters, ...overrides } };
+        sessionStorage.setItem(draftKey, JSON.stringify(draft));
+      } else {
+        sessionStorage.removeItem(draftKey);
+      }
+    } catch {
+      setErr("无法在当前标签页保存草稿，请手动保存工程。");
+    }
+  }, [circuit, overrides, isPopoutScope, hasChanges]);
 
   // Per-tab scope session ID isolates popout Scope windows across multiple workbench tabs (#24)
   const scopeSessionId = useMemo(() => {
@@ -380,15 +500,27 @@ export default function App() {
       (s) => setWsStatus(s),
       (res) => {
         setPop(res.pop);
-        if (res.ac) setAc(res.ac);
+        setAc(res.ac ?? null);
         setLastLatencyMs(res.elapsedMs);
         setDiagnostics(res.pop.diagnostics ?? []);
         setErr(null);
       },
-      (msg) => setErr(msg),
+      (msg) => { invalidateResults(); setErr(msg); },
       (syncEv) => {
+        if (isPopoutScope) return;
         if (syncEv.circuit) {
           const cir = syncEv.circuit;
+          const current = latestSimStateRef.current.circuit;
+          if (current && hasChanges() && !window.confirm("收到远程原理图，确定替换当前未保存的修改吗？")) return;
+          if (current) {
+            const params = { ...current.parameters, ...latestSimStateRef.current.overrides };
+            setUndoStack((stack) => [...stack.slice(-29), { ...current, parameters: params }]);
+          }
+          setRedoStack([]);
+          documentGeneration.current++;
+          setActiveProjectId(null);
+          setOverrides({});
+          invalidateResults();
           setCircuit(cir);
           setExId("__custom__");
           const trDef = defaultTracesFor(cir);
@@ -455,8 +587,10 @@ export default function App() {
           if (act.run_ac && cur.circuit) {
             setDockTab("bode");
             setDockOpen(true);
+            const request = ++fullRun.current;
+            setBusy(false);
             void apiAc(cur.circuit, cur.overrides, nextAc)
-              .then((a) => setAc(a))
+              .then((a) => { if (request === fullRun.current) setAc(a); })
               .catch(() => {});
           }
         }
@@ -483,9 +617,9 @@ export default function App() {
 
   // Keep server live canvas synchronized whenever user switches/edits schematics in browser
   useEffect(() => {
-    if (!circuit) return;
+    if (!circuit || isPopoutScope) return;
     void apiCanvasSync(circuit).catch(() => {});
-  }, [circuit]);
+  }, [circuit, isPopoutScope]);
 
   const runFullRest = useCallback(
     async (
@@ -501,6 +635,14 @@ export default function App() {
       },
       extraProbes: string[]
     ) => {
+      const conflict = outputDiagnostics(cir)[0];
+      if (conflict) {
+        invalidateResults();
+        setErr(conflict.message);
+        return;
+      }
+      wsRef.current?.invalidate();
+      const request = ++fullRun.current;
       setBusy(true);
       setErr(null);
       const t0 = performance.now();
@@ -510,15 +652,18 @@ export default function App() {
           apiAc(cir, ov, customAc),
           apiStability(cir, ov).catch(() => null),
         ]);
+        if (request !== fullRun.current) return;
         setPop(p);
         setAc(a);
-        if (st?.stability) setStability(st.stability);
+        setStability(st?.stability ?? null);
         setDiagnostics([...(p.diagnostics ?? []), ...(a.diagnostics ?? [])]);
         setLastLatencyMs(performance.now() - t0);
       } catch (e: any) {
+        if (request !== fullRun.current) return;
+        invalidateResults();
         setErr(String(e?.message ?? e));
       } finally {
-        setBusy(false);
+        if (request === fullRun.current) setBusy(false);
       }
     },
     []
@@ -543,8 +688,21 @@ export default function App() {
       .then((list) => {
         if (!active) return;
         setExamples(list);
-        if (list[0]) {
-          const cir = list[0].circuit;
+        if (list[0] && !latestSimStateRef.current.circuit) {
+          let cir = list[0].circuit;
+          savedCircuit.current = cir;
+          try {
+            const raw = sessionStorage.getItem(draftKey);
+            if (raw) {
+              const draft = JSON.parse(raw) as CircuitIR;
+              if (Array.isArray(draft.nodes) && Array.isArray(draft.elements) &&
+                  Array.isArray(draft.analyses) && window.confirm("恢复刷新前未保存的原理图草稿吗？")) {
+                cir = draft;
+              }
+            }
+          } catch {
+            setGuideHint("无法读取标签页草稿，已打开默认样例。");
+          }
           const initTr = defaultTracesFor(cir);
           const initTc = defaultTransientCfgFor(cir);
           const initAc = {
@@ -557,7 +715,7 @@ export default function App() {
             fStop: 50000,
             pointsPerDecade: 60,
           };
-          setExId(list[0].id);
+          setExId(cir === savedCircuit.current ? list[0].id : "__custom__");
           setCircuit(cir);
           setTraces(initTr.traces);
           setPaneCount(initTr.paneCount);
@@ -580,16 +738,51 @@ export default function App() {
     [traces]
   );
 
+  type Rename = { kind: "element" | "net"; from: string; to: string };
+  const renames = useRef(new WeakMap<CircuitIR, { before: CircuitIR; change: Rename }>());
+  const applyEdit = useCallback((next: CircuitIR) => {
+    const prev = latestSimStateRef.current.circuit;
+    // Moving a symbol or a wire does not change the operating point.
+    const onlyLayout = prev && Object.keys({...prev, ...next}).every(key =>
+      key === "layout" || key === "wireOffsets" || prev[key as keyof CircuitIR] === next[key as keyof CircuitIR]);
+    setCircuit(next);
+    if (onlyLayout) return;
+    // Only explicit renames may retarget a live probe. A rewire or deletion
+    // can change the net list just as much, but must not silently move it.
+    const forward = renames.current.get(next);
+    const reverse = prev && renames.current.get(prev);
+    const rename = forward?.before === prev ? forward?.change :
+      reverse?.before === next ? { ...reverse.change, from: reverse.change.to, to: reverse.change.from } : null;
+    if (rename) {
+      const { kind, from, to } = rename;
+      const prefixes = kind === "element" ? ["i"] : ["v", "s"];
+      setTraces(items => items.map(t => {
+        if (!prefixes.some(p => t.expr === p + "(" + from + ")")) return t;
+        const expr = t.expr[0] + "(" + to + ")";
+        return { ...t, expr, id: t.id === "probe:" + t.expr ? "probe:" + expr : t.id, label: t.label === t.expr ? expr : t.label };
+      }));
+      setAcOpts(ac => ({ ...ac,
+        sourceId: kind === "element" && ac.sourceId === from ? to : ac.sourceId,
+        outputNode: kind === "net" && ac.outputNode === from ? to : ac.outputNode,
+      }));
+    }
+    invalidateResults();
+    void apiValidate(next).then(v => {
+      if (latestSimStateRef.current.circuit === next) setDiagnostics(v.diagnostics ?? []);
+    }).catch(e => {
+      if (latestSimStateRef.current.circuit === next) setErr(String(e?.message ?? e));
+    });
+  }, [invalidateResults]);
+
   const commitCircuitEdit = useCallback(
     (next: CircuitIR) => {
       if (circuit) {
         setUndoStack((s) => [...s.slice(-29), circuit]);
         setRedoStack([]);
       }
-      setCircuit(next);
-      void apiValidate(next).then((v) => setDiagnostics(v.diagnostics ?? []));
+      applyEdit(next);
     },
-    [circuit]
+    [circuit, applyEdit]
   );
 
   const handleUndo = useCallback(() => {
@@ -597,29 +790,31 @@ export default function App() {
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((s) => [...s, circuit]);
-    setCircuit(prev);
-    void apiValidate(prev).then((v) => setDiagnostics(v.diagnostics ?? []));
-  }, [undoStack, circuit]);
+    applyEdit(prev);
+  }, [undoStack, circuit, applyEdit]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0 || !circuit) return;
     const next = redoStack[redoStack.length - 1];
     setRedoStack((s) => s.slice(0, -1));
     setUndoStack((s) => [...s, circuit]);
-    setCircuit(next);
-    void apiValidate(next).then((v) => setDiagnostics(v.diagnostics ?? []));
-  }, [redoStack, circuit]);
+    applyEdit(next);
+  }, [redoStack, circuit, applyEdit]);
 
   const runStabilityNow = useCallback(async () => {
     if (!circuit) return;
+    const request = ++stabilityRun.current;
     setBusyStability(true);
     try {
       const res = await apiStability(circuit, overrides);
+      if (request !== stabilityRun.current) return;
       setStability(res.stability);
     } catch (e: any) {
+      if (request !== stabilityRun.current) return;
+      setStability(null);
       setErr(String(e?.message ?? e));
     } finally {
-      setBusyStability(false);
+      if (request === stabilityRun.current) setBusyStability(false);
     }
   }, [circuit, overrides]);
 
@@ -630,17 +825,23 @@ export default function App() {
   }, [circuit, overrides, acOpts, extraProbes, runFullRest]);
 
   const runAcOnly = useCallback(
-    async (optsOverride = acOpts) => {
-      if (!circuit) return;
+    async (optsOverride = acOpts, target = circuit) => {
+      if (!target) return;
+      setAc(null);
+      wsRef.current?.invalidate();
+      const request = ++fullRun.current;
       setBusy(true);
       setErr(null);
       try {
-        const a = await apiAc(circuit, overrides, optsOverride);
+        const a = await apiAc(target, overrides, optsOverride);
+        if (request !== fullRun.current) return;
         setAc(a);
       } catch (e: any) {
+        if (request !== fullRun.current) return;
+        invalidateResults();
         setErr(String(e?.message ?? e));
       } finally {
-        setBusy(false);
+        if (request === fullRun.current) setBusy(false);
       }
     },
     [circuit, overrides, acOpts]
@@ -649,16 +850,20 @@ export default function App() {
   const runTransientNow = useCallback(
     async (cfgOverride = transientCfg, probesOverride = extraProbes) => {
       if (!circuit) return;
+      const request = ++transientRun.current;
       setBusyTransient(true);
       setErr(null);
       try {
         const tr = await apiTransient(circuit, overrides, cfgOverride, probesOverride);
+        if (request !== transientRun.current) return;
         setTransient(tr);
         setScopeSource("transient");
       } catch (e: any) {
+        if (request !== transientRun.current) return;
+        setTransient(null);
         setErr(String(e?.message ?? e));
       } finally {
-        setBusyTransient(false);
+        if (request === transientRun.current) setBusyTransient(false);
       }
     },
     [circuit, overrides, transientCfg, extraProbes]
@@ -677,7 +882,7 @@ export default function App() {
 
   const triggerLiveSim = useCallback(
     (cir: CircuitIR, nextOv: Record<string, number>, probesList = extraProbes) => {
-      setTransient(null);
+      invalidateResults();
       if (!liveWs) return;
       const sent = wsRef.current?.run(
         cir,
@@ -802,10 +1007,22 @@ export default function App() {
     transientCfg,
   ]);
 
+  const saveAction = useRef<() => Promise<void>>(async () => {});
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
+      if (ev.isComposing || ev.defaultPrevented || target?.isContentEditable || document.querySelector("dialog[open]")) return;
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "s" && !isPopoutScope) {
+        ev.preventDefault();
+        if (!ev.repeat) {
+          // Commit any pending blur-driven field edit before taking the snapshot.
+          if (target instanceof HTMLInputElement) target.blur();
+          window.requestAnimationFrame(() => void saveAction.current());
+        }
+        return;
+      }
+      if (ev.repeat || document.querySelector(".doc-popover, .more-menu")) return;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (target?.closest?.(".uplot-host")) return;
@@ -896,22 +1113,30 @@ export default function App() {
   const handleUpdateElementPin = useCallback(
     (elId: string, field: string, value: string) => {
       if (!circuit) return;
+      const conflict = outputConflict(circuit, elId, field, value.trim());
+      if (conflict) { setErr(conflict); return; }
       const next = updateElementPin(circuit, elId, field, value);
-      commitCircuitEdit(next);
+      if (next !== circuit) commitCircuitEdit(next);
     },
     [circuit, commitCircuitEdit]
   );
 
   const handleAddElement = useCallback(
-    (kind: string) => {
+    (kind: string, point?: { x: number; y: number }) => {
       if (!circuit) return;
       const { circuit: next, newId } = createElementInCircuit(circuit, kind);
+      if (point) next.layout = { ...next.layout, [newId]: point };
       commitCircuitEdit(next);
-      setLastAddedId(newId);
+      setTool("select");
       setSelectedId(newId);
     },
     [circuit, commitCircuitEdit]
   );
+
+  const selectedPart = circuit?.elements.find(el => el.id === selectedId);
+  const groundPin = selectedPart?.kind === "diode" ? "anode" : selectedPart?.n ? "n" : null;
+  const canGround = selectedPart && groundPin &&
+    ![selectedPart.p, selectedPart.n, selectedPart.anode, selectedPart.cathode].includes(circuit?.ground ?? "gnd");
 
   const handleGroundSelected = useCallback(() => {
     if (!circuit || !selectedId) return;
@@ -928,16 +1153,26 @@ export default function App() {
     ) => {
       if (!circuit) return;
       const next = connectElementPins(circuit, srcId, srcHandle, dstId, dstHandle);
-      if (next) commitCircuitEdit(next);
+      if (next === circuit) {
+        setGuideHint("这两个端口已经连接。");
+      } else if (next) {
+        commitCircuitEdit(next);
+      } else if (srcId === dstId) {
+        setErr("不能把同一模块的输出直接接回自身输入。请通过独立的反馈模块连接。");
+      } else if ([srcHandle, dstHandle].some(h => isSignalOutput(h?.replace(/^pin:|-tgt$/g, "") ?? ""))) {
+        setErr("信号输出只能接到控制输入或开关 G 端。要驱动电气节点，请使用受控源。");
+      } else {
+        setErr("无法连接这两个端口。请从信号输出或电气节点接到输入端。");
+      }
     },
     [circuit, commitCircuitEdit]
   );
 
   const handleDisconnectEdge = useCallback(
-    (targetId: string, netName: string) => {
+    (targetId: string, netName: string, pin: string) => {
       if (!circuit) return;
-      const next = disconnectEdgeInCircuit(circuit, targetId, netName);
-      commitCircuitEdit(next);
+      const next = disconnectEdgeInCircuit(circuit, targetId, netName, pin);
+      if (next !== circuit) commitCircuitEdit(next);
     },
     [circuit, commitCircuitEdit]
   );
@@ -946,7 +1181,11 @@ export default function App() {
     (oldId: string, newId: string) => {
       if (!circuit) return;
       const next = renameElementId(circuit, oldId, newId);
-      if (!next) return;
+      if (!next) {
+        setErr("元件标识不可用，请换一个未占用的名称。");
+        return;
+      }
+      renames.current.set(next, { before: circuit, change: { kind: "element", from: oldId, to: newId.trim() } });
       commitCircuitEdit(next);
       if (selectedId === oldId) setSelectedId(newId.trim());
     },
@@ -957,7 +1196,11 @@ export default function App() {
     (oldNet: string, newNet: string) => {
       if (!circuit) return;
       const next = renameNetLabel(circuit, oldNet, newNet);
-      if (!next) return;
+      if (!next) {
+        if (oldNet !== newNet) setErr("无法重命名。请使用未占用的网络名称，地线和电流探针不能直接改名。");
+        return;
+      }
+      renames.current.set(next, { before: circuit, change: { kind: "net", from: oldNet, to: newNet.trim() } });
       commitCircuitEdit(next);
     },
     [circuit, commitCircuitEdit]
@@ -971,14 +1214,16 @@ export default function App() {
       for (const [id, p] of Object.entries(positions)) {
         layout[id] = { ...(layout[id] ?? {}), x: p.x, y: p.y };
       }
-      setCircuit({ ...circuit, layout });
+      commitCircuitEdit({ ...circuit, layout });
     },
-    [circuit]
+    [circuit, commitCircuitEdit]
   );
 
   const handleResetLayout = useCallback(() => {
     if (!circuit) return;
-    commitCircuitEdit({ ...circuit, layout: {}, wireOffsets: {} });
+    const next = reflowCircuit(circuit);
+    if (Object.keys(circuit.wireOffsets ?? {}).length ||
+        JSON.stringify(next.layout) !== JSON.stringify(circuit.layout ?? {})) commitCircuitEdit(next);
   }, [circuit, commitCircuitEdit]);
 
   const handleRotateElements = useCallback(
@@ -1009,19 +1254,23 @@ export default function App() {
   const handleDuplicateElements = useCallback(
     (elements: CircuitElement[], layout: Record<string, ElementLayout>): string[] => {
       if (!circuit) return [];
-      const res = duplicateElementsInCircuit(circuit, elements, layout, { x: 48, y: 48 });
+      const res = duplicateElementsInCircuit(circuit, elements, layout, { x: 160, y: 0 });
       commitCircuitEdit(res.circuit);
       return res.newIds;
     },
     [circuit, commitCircuitEdit]
   );
 
-  const handleWireOffsetChange = useCallback(
-    (edgeId: string, nextOffset: number) => {
-      setCircuit((prev) => (prev ? updateWireOffsetInCircuit(prev, edgeId, nextOffset) : prev));
-    },
-    []
-  );
+  // Preview the route without mutating the saved circuit or its history.
+  const [wirePreview, setWirePreview] = useState<{base: CircuitIR; edge: string; value: number} | null>(null);
+  const handleWireOffsetChange = useCallback((edge: string, value: number) => {
+    if (circuit) setWirePreview({base: circuit, edge, value});
+  }, [circuit]);
+  const handleWireOffsetCommit = useCallback((edge: string, value: number) => {
+    setWirePreview(null);
+    if (!circuit || latestSimStateRef.current.circuit !== circuit || (circuit.wireOffsets?.[edge] ?? 0) === value) return;
+    commitCircuitEdit(updateWireOffsetInCircuit(circuit, edge, value));
+  }, [circuit, commitCircuitEdit]);
 
   const handleGroupSubcircuit = useCallback(
     (memberIds: string[], name?: string) => {
@@ -1104,6 +1353,7 @@ export default function App() {
         const a = document.createElement("a");
         a.href = url;
         a.download = res.filename;
+        if (res.warnings?.length) setGuideHint([...new Set(res.warnings)].join(" "));
         a.click();
         URL.revokeObjectURL(url);
       } catch (e: any) {
@@ -1114,6 +1364,7 @@ export default function App() {
   );
 
   const handleCreateNewSchematic = async () => {
+    if (!canReplace()) return;
     const clean = newName.trim() || "new-schematic";
     const dupExists = savedProjects.some((p) => p.name === clean);
     if (dupExists && !newOverwriteConfirmed) {
@@ -1131,7 +1382,7 @@ export default function App() {
       if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
       setSavedProjects(res.projects);
       setActiveProjectId(res.project.id);
-      activateCircuit("__custom__", res.project.circuit);
+      activateCircuit("__custom__", res.project.circuit, res.project.id);
       setNewProjectErr(null);
       setNewOverwriteConfirmed(false);
       setShowNewModal(false);
@@ -1140,10 +1391,13 @@ export default function App() {
     }
   };
 
+  const withOverrides = (cir: CircuitIR): CircuitIR =>
+    Object.keys(overrides).length ? { ...cir, parameters: { ...cir.parameters, ...overrides } } : cir;
+
   const handleSaveSchematic = () => {
     if (!circuit) return;
     const base = (circuit.meta?.name || exId || "schematic").replace(/[^a-zA-Z0-9_-]+/g, "_");
-    const blob = new Blob([JSON.stringify(circuit, null, 2) + "\n"], {
+    const blob = new Blob([JSON.stringify(withOverrides(circuit), null, 2) + "\n"], {
       type: "application/json;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
@@ -1155,7 +1409,31 @@ export default function App() {
   };
 
   const handleSaveToLocalProjects = async () => {
-    if (!circuit) return;
+    if (!circuit || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    const generation = documentGeneration.current;
+    const snapshot = withOverrides(circuit);
+    const markSaved = (id: string) => {
+      const latest = latestSimStateRef.current;
+      if (documentGeneration.current !== generation) return;
+      if (latest.circuit !== circuit || latest.overrides !== overrides) {
+        savedCircuit.current = snapshot;
+        setActiveProjectId(id);
+        setExId("__custom__");
+        setGuideHint("已保存提交时的版本。后续修改尚未保存。");
+        return;
+      }
+      savedCircuit.current = snapshot;
+      setCircuit(snapshot);
+      setOverrides({});
+      setActiveProjectId(id);
+      setExId("__custom__");
+      setShowDocMenu(false);
+      const message = "已保存到我的工程";
+      setGuideHint(message);
+      window.setTimeout(() => setGuideHint(current => current === message ? null : current), 2400);
+    };
     const cleanName = circuit.meta?.name?.trim() || exId || `project-${Date.now()}`;
     const existingProj = activeProjectId
       ? savedProjects.find((p) => p.id === activeProjectId)
@@ -1163,31 +1441,39 @@ export default function App() {
     try {
       const res = await saveProject({
         id: activeProjectId,
-        name: cleanName,
-        circuit,
+        name: existingProj?.name ?? cleanName,
+        circuit: snapshot,
         overwrite: Boolean(activeProjectId),
         expectedVersion: existingProj?.version ?? null,
       });
       setSavedProjects(res.projects);
-      setActiveProjectId(res.project.id);
-      setExId("__custom__");
+      markSaved(res.project.id);
     } catch (e) {
       if (e instanceof ProjectStoreError && e.code === "DUPLICATE_NAME") {
         // Save as a distinct suffixed copy instead of silently clobbering an unrelated project
         const altName = `${cleanName} (${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })})`;
-        const res = await saveProject({ id: null, name: altName, circuit, overwrite: false });
+        const res = await saveProject({ id: null, name: altName, circuit: snapshot, overwrite: false })
+          .catch((error) => { setErr(String(error)); return null; });
+        if (!res) return;
         setSavedProjects(res.projects);
-        setActiveProjectId(res.project.id);
-        setExId("__custom__");
+        markSaved(res.project.id);
         setGuideHint(`已另存为「${altName}」，避免覆盖同名工程「${cleanName}」`);
         window.setTimeout(() => setGuideHint(null), 4000);
       } else {
         setErr(e instanceof Error ? e.message : String(e));
       }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
+  saveAction.current = handleSaveToLocalProjects;
 
-  const activateCircuit = (id: string, cir: CircuitIR) => {
+  const activateCircuit = (id: string, cir: CircuitIR, projectId: string | null = null) => {
+    documentGeneration.current++;
+    invalidateResults();
+    setActiveProjectId(projectId);
+    savedCircuit.current = projectId || id !== "__custom__" ? cir : null;
     const trDef = defaultTracesFor(cir);
     const tcDef = defaultTransientCfgFor(cir);
     const hasLoop = cir.elements.some(
@@ -1205,7 +1491,6 @@ export default function App() {
     };
     setExId(id);
     setCircuit(cir);
-    setLastAddedId(null);
     setUndoStack([]);
     setRedoStack([]);
     setOverrides({});
@@ -1224,11 +1509,12 @@ export default function App() {
     if (hasPulse) {
       setScopeSource("transient");
       void runFullRest(cir, {}, nextAc, pList);
+      const request = ++transientRun.current;
       setBusyTransient(true);
       void apiTransient(cir, {}, tcDef, pList)
-        .then((tr) => setTransient(tr))
-        .catch((e) => setErr(String(e?.message ?? e)))
-        .finally(() => setBusyTransient(false));
+        .then((tr) => { if (request === transientRun.current) setTransient(tr); })
+        .catch((e) => { if (request === transientRun.current) setErr(String(e?.message ?? e)); })
+        .finally(() => { if (request === transientRun.current) setBusyTransient(false); });
     } else {
       setScopeSource("pop");
       void runFullRest(cir, {}, nextAc, pList);
@@ -1237,12 +1523,14 @@ export default function App() {
 
   const handleSelectExample = (id: string) => {
     const found = examples.find((e) => e.id === id);
-    if (!found) return;
+    if (!found || !canReplace()) return;
     activateCircuit(id, found.circuit);
   };
 
   const handleLoadCircuit = (next: CircuitIR) => {
+    if (!canReplace()) return false;
     activateCircuit("__custom__", next);
+    return true;
   };
 
   const handleAppendElements = (els: CircuitElement[]) => {
@@ -1297,13 +1585,11 @@ export default function App() {
         if (scopeSource === "transient") {
           void runTransientNow(transientCfg, pList);
         } else {
-          void apiPop(circuit, overrides, pList)
-            .then((p) => setPop(p))
-            .catch((e) => setErr(String(e?.message ?? e)));
+          void runFullRest(circuit, overrides, acOpts, pList);
         }
       }
     },
-    [circuit, traces, paneCount, dockOpen, scopeSource, overrides, transientCfg, runTransientNow]
+    [circuit, traces, paneCount, dockOpen, scopeSource, overrides, transientCfg, runTransientNow, runFullRest, acOpts]
   );
 
   const handleAddMathTrace = useCallback(
@@ -1319,12 +1605,10 @@ export default function App() {
       if (scopeSource === "transient") {
         void runTransientNow(transientCfg, pList);
       } else {
-        void apiPop(circuit, overrides, pList)
-          .then((p) => setPop(p))
-          .catch((e) => setErr(String(e?.message ?? e)));
+        void runFullRest(circuit, overrides, acOpts, pList);
       }
     },
-    [circuit, traces, scopeSource, overrides, transientCfg, runTransientNow]
+    [circuit, traces, scopeSource, overrides, transientCfg, runTransientNow, runFullRest, acOpts]
   );
 
   const handleToggleTrace = useCallback((id: string) => {
@@ -1485,22 +1769,10 @@ export default function App() {
       }
 
       setUndoStack((s) => [...s.slice(-29), circuit]);
+      setRedoStack([]);
       setCircuit(next);
-      void apiCanvasSync(next).catch(() => {});
-      void (async () => {
-        try {
-          const p = await apiPop(next, overrides, collectExtraProbes(traces));
-          setPop(p);
-          setDiagnostics(p.diagnostics ?? []);
-          const a = await apiAc(next, overrides, nextAcOpts);
-          setAc(a);
-          const st = await apiStability(next, overrides);
-          if (st.stability) setStability(st.stability);
-          setErr(null);
-        } catch (e: any) {
-          setErr(String(e?.message ?? e));
-        }
-      })();
+      invalidateResults();
+      void runFullRest(next, overrides, nextAcOpts, collectExtraProbes(traces));
     },
     [circuit, acOpts, pop, overrides, traces]
   );
@@ -1528,7 +1800,7 @@ export default function App() {
         ? `converged=${pop.converged}, triggered=${Boolean(pop.triggered)}, fsw=${pop.switchingFreqHz ? `${(pop.switchingFreqHz / 1e3).toFixed(1)}kHz` : "n/a"}, vout=${pop.metrics?.vout_avg?.toFixed(4) ?? "n/a"}V, ripple=${pop.metrics?.vout_ripple_pp ? `${(pop.metrics.vout_ripple_pp * 1e3).toFixed(2)}mV` : "n/a"}`
         : "not run",
       acSummary: ac
-        ? `converged=${ac.converged}, mode=${ac.mode}, ${ac.sourceLabel ?? ""}->v(${ac.outputNode ?? "vout"}), pts=${ac.points?.length ?? 0}, fc=${ac.fcHz ? `${(ac.fcHz / 1e3).toFixed(2)}kHz` : "n/a"}, PM=${ac.phaseMarginDeg !== null ? `${ac.phaseMarginDeg.toFixed(1)}deg` : "n/a"}${ac.diagnostics?.length ? `, diag=${ac.diagnostics.map((d) => d.message).join("; ")}` : ""}`
+        ? `converged=${ac.converged}, mode=${ac.mode}, ${ac.sourceLabel ?? ""}->v(${ac.outputNode ?? "vout"}), pts=${ac.points?.length ?? 0}, fc=${ac.fcHz ? `${(ac.fcHz / 1e3).toFixed(2)}kHz` : "n/a"}, PM=${ac.phaseMarginDeg != null ? `${ac.phaseMarginDeg.toFixed(1)}deg` : "n/a"}${ac.diagnostics?.length ? `, diag=${ac.diagnostics.map((d) => d.message).join("; ")}` : ""}`
         : "not run",
       transientSummary: transient
         ? `converged=${transient.converged}, fsw=${transient.detectedFreqHz ? `${(transient.detectedFreqHz / 1e3).toFixed(1)}kHz` : "n/a"}, vout=${transient.metrics?.vout_avg?.toFixed(4) ?? "n/a"}V, ripple=${transient.metrics?.vout_ripple_pp ? `${(transient.metrics.vout_ripple_pp * 1e3).toFixed(2)}mV` : "n/a"}`
@@ -1559,7 +1831,7 @@ export default function App() {
     <div className="workbench">
       <header className="topbar">
         <span className="brand">
-          <span className="brand-dot" /> VeloPWL
+          <Activity size={22} strokeWidth={2.5} color="var(--accent)" /><span>VeloPWL</span>
         </span>
 
         {updateInfo?.updateAvailable && (
@@ -1580,19 +1852,21 @@ export default function App() {
             type="button"
             className={`doc-pill ${showDocMenu ? "active" : ""}`}
             onClick={() => setShowDocMenu((v) => !v)}
-            title="切换、管理或删除原理图（内置样例收纳于「默认」文件夹）"
+            title="打开工程或内置样例"
             aria-label="切换原理图"
+            aria-expanded={showDocMenu}
           >
             <FileText size={13} className="muted" />
             <span className="doc-pill-name">
               {circuit?.meta?.name || exId || "未命名原理图"}
             </span>
-            {activeProjectId && <span className="doc-dot" title="已保存至我的工程" />}
+            {hasChanges() ? <span className="doc-dot dirty" role="img" aria-label="有未保存的修改" title="有未保存的修改 (Ctrl+S)" />
+              : activeProjectId && <span className="doc-dot" role="img" aria-label="已保存" title="已保存至我的工程" />}
             <ChevronDown size={12} className="muted" />
           </button>
 
           {showDocMenu && (
-            <div className="doc-popover" onMouseLeave={() => setShowDocMenu(false)}>
+            <div ref={docMenu} className="doc-popover">
               <div className="doc-pop-head">
                 <span className="doc-pop-title">原理图</span>
                 <div style={{ display: "flex", gap: 4 }}>
@@ -1602,9 +1876,10 @@ export default function App() {
                     onClick={() => {
                       void handleSaveToLocalProjects();
                     }}
-                    title="保存当前原理图到我的工程"
+                    disabled={saving || !circuit}
+                    title="保存当前原理图到我的工程 (Ctrl+S)"
                   >
-                    <Save size={11} /> 保存
+                    <Save size={11} /> {saving ? "保存中…" : "保存"}
                   </button>
                   <button
                     type="button"
@@ -1624,7 +1899,7 @@ export default function App() {
 
               <div className="doc-section-label">我的工程 ({savedProjects.length})</div>
               {savedProjects.length === 0 ? (
-                <div className="doc-empty muted">点击右上角「保存」或「新建」创建个人原理图</div>
+                <div className="doc-empty muted">保存当前图纸后，可在这里重新打开。</div>
               ) : (
                 <div className="doc-list">
                   {savedProjects.map((proj) => {
@@ -1635,9 +1910,9 @@ export default function App() {
                           type="button"
                           className="doc-row-main"
                           onClick={() => {
-                            setActiveProjectId(proj.id);
+                            if (!canReplace()) return;
                             setShowDocMenu(false);
-                            activateCircuit("__custom__", proj.circuit);
+                            activateCircuit("__custom__", proj.circuit, proj.id);
                           }}
                         >
                           <FileText size={12} />
@@ -1650,13 +1925,14 @@ export default function App() {
                           aria-label={`删除 ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (!window.confirm("确定删除工程「" + proj.name + "」吗？") || (isCur && !canReplace())) return;
                             void deleteProject(proj.id)
                               .then((remaining) => {
                                 setSavedProjects(remaining);
                                 if (activeProjectId === proj.id) {
                                   if (remaining[0]) {
                                     setActiveProjectId(remaining[0].id);
-                                    activateCircuit("__custom__", remaining[0].circuit);
+                                    activateCircuit("__custom__", remaining[0].circuit, remaining[0].id);
                                   } else {
                                     const blank = createTemplateSchematic("blank", "untitled");
                                     setActiveProjectId(null);
@@ -1688,7 +1964,7 @@ export default function App() {
               >
                 {defaultFolderOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 {defaultFolderOpen ? <FolderOpen size={13} /> : <Folder size={13} />}
-                <span>默认</span>
+                <span>内置样例</span>
                 <span className="doc-folder-count numeric">{examples.length}</span>
               </button>
 
@@ -1702,7 +1978,6 @@ export default function App() {
                           type="button"
                           className="doc-row-main"
                           onClick={() => {
-                            setActiveProjectId(null);
                             handleSelectExample(ex.id);
                             setShowDocMenu(false);
                           }}
@@ -1721,7 +1996,13 @@ export default function App() {
                 type="button"
                 className="doc-clear-btn"
                 onClick={() => {
+                  if (!canReplace()) return;
+                  invalidateResults();
+                  setUndoStack([]);
+                  setRedoStack([]);
                   const blank = createTemplateSchematic("blank", "untitled");
+                  savedCircuit.current = blank;
+                  documentGeneration.current++;
                   setActiveProjectId(null);
                   setExId("__custom__");
                   setCircuit(blank);
@@ -1751,10 +2032,11 @@ export default function App() {
           <PanelLeft size={15} />
         </button>
 
-        <div className="seg" role="tablist" aria-label="画布工具模式">
+        <div className="seg" role="group" aria-label="画布工具模式">
           <button
             type="button"
             className={tool === "select" ? "active" : ""}
+            aria-pressed={tool === "select"}
             onClick={() => setTool("select")}
             title="选择与编辑 (V)"
             aria-label="选择模式"
@@ -1764,6 +2046,7 @@ export default function App() {
           <button
             type="button"
             className={tool === "probe" ? "active" : ""}
+            aria-pressed={tool === "probe"}
             onClick={() => setTool("probe")}
             title="探针测波形 (P)"
             aria-label="探针模式"
@@ -1788,13 +2071,13 @@ export default function App() {
 
         <button
           type="button"
-          className="btn primary run-pill"
+          className="btn primary run-pill" aria-busy={busy}
           onClick={run}
           disabled={busy || !circuit}
           title="运行 POP + AC 仿真 (R)"
           aria-label="运行仿真"
         >
-          <Play size={13} /> {busy ? "…" : "运行"}
+          <Play size={15} fill="currentColor" /> {busy ? "计算中" : "运行"}
         </button>
 
         <div className="btn-group">
@@ -1820,9 +2103,10 @@ export default function App() {
           </button>
         </div>
 
-        <div className="view-seg" role="tablist" aria-label="工作区视图分页">
+        <div className="view-seg" role="group" aria-label="工作区视图分页">
           <button
             type="button"
+            aria-pressed={viewLayout === "schematic"}
             className={viewLayout === "schematic" ? "active" : ""}
             onClick={() => {
               setViewLayout("schematic");
@@ -1835,6 +2119,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            aria-pressed={viewLayout === "split"}
             className={viewLayout === "split" ? "active" : ""}
             onClick={() => {
               setViewLayout("split");
@@ -1847,6 +2132,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            aria-pressed={viewLayout === "scope"}
             className={viewLayout === "scope" ? "active" : ""}
             onClick={() => {
               setViewLayout("scope");
@@ -1862,7 +2148,7 @@ export default function App() {
         <div className="spacer" />
 
         <div className="status-strip">
-          {pop?.metrics && (
+          {pop?.metrics?.vout_avg != null && (
             <button
               type="button"
               className="telemetry-pill numeric"
@@ -1905,7 +2191,7 @@ export default function App() {
               setDesignInitTab("wizard");
               setShowDesignWizard(true);
             }}
-            title="电源设计向导 & 工程评审报告"
+            title="电源设计向导与评审报告"
             aria-label="设计向导"
           >
             <Wand2 size={15} />
@@ -1961,11 +2247,12 @@ export default function App() {
               onClick={() => setShowMoreMenu((v) => !v)}
               title="更多工具（参数扫描 / 导入网表 / JSON / 显示设置）"
               aria-label="更多工具"
+              aria-expanded={showMoreMenu}
             >
               <MoreHorizontal size={15} />
             </button>
             {showMoreMenu && (
-              <div className="more-menu" onMouseLeave={() => setShowMoreMenu(false)}>
+              <div ref={moreMenu} className="more-menu">
                 <button
                   type="button"
                   onClick={() => {
@@ -1982,7 +2269,7 @@ export default function App() {
                     handleSaveToLocalProjects();
                   }}
                 >
-                  <Save size={13} /> 存至本地工程库
+                  <Save size={13} /> 保存到我的工程 (Ctrl+S)
                 </button>
                 <button
                   type="button"
@@ -2091,7 +2378,7 @@ export default function App() {
                     setShowUpdate(true);
                   }}
                 >
-                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? "0.5.0"})
+                  <CloudDownload size={13} /> 远程更新 (v{updateInfo?.currentVersion ?? appVersion})
                 </button>
                 {lastLatencyMs !== null && (
                   <div className="more-menu-foot muted numeric">
@@ -2116,6 +2403,7 @@ export default function App() {
           {viewSettings.showPalette && (
             <ComponentPalette
               selectedId={selectedId}
+              groundPin={canGround ? groundPin : null}
               macros={savedMacros}
               onAddElement={handleAddElement}
               onGroundSelected={handleGroundSelected}
@@ -2126,10 +2414,10 @@ export default function App() {
 
           <div className="canvas-region">
             <SchematicCanvas
-              circuit={circuit}
+              onPlace={handleAddElement}
+              circuit={wirePreview && wirePreview.base === circuit ? updateWireOffsetInCircuit(circuit, wirePreview.edge, wirePreview.value) : circuit}
               overrides={overrides}
               selectedId={selectedId}
-              lastAddedId={lastAddedId}
               toolMode={tool}
               probeSubMode={probeSubMode}
               probedExprs={probedExprs}
@@ -2148,15 +2436,16 @@ export default function App() {
               onDeleteElements={handleDeleteElements}
               onDuplicateElements={handleDuplicateElements}
               onWireOffsetChange={handleWireOffsetChange}
+              onWireOffsetCommit={handleWireOffsetCommit}
               onGroupSubcircuit={handleGroupSubcircuit}
               onToggleSubcircuit={handleToggleSubcircuit}
               onUngroupSubcircuit={handleUngroupSubcircuit}
               onSaveSubcircuitMacro={handleSaveSubcircuitMacro}
               onAlignElements={handleAlignElements}
             />
-            {guideHint && (
+            {guideHint && !err && (
               <div className="toast-guide" role="status">
-                <span>🧭 {guideHint}</span>
+                <span>{guideHint}</span>
                 <button
                   type="button"
                   className="icon-btn"
@@ -2187,11 +2476,20 @@ export default function App() {
               circuit={circuit}
               overrides={overrides}
               selectedId={selectedId}
-              diagnostics={diagnostics}
+              diagnostics={[...outputErrors, ...diagnostics]}
               liveWs={liveWs}
               wsStatus={wsStatus}
               onOverrideChange={handleOverrideChange}
               onResetOverride={handleResetOverride}
+              onEditParameters={(parameters) => {
+                if (!circuit) return;
+                const remaining = Object.fromEntries(Object.entries(overrides).filter(([k]) =>
+                  k in parameters && circuit.parameters[k] === parameters[k]));
+                setOverrides(remaining);
+                const next = { ...circuit, parameters };
+                commitCircuitEdit(next);
+                triggerLiveSim(next, remaining);
+              }}
               onResetAllOverrides={handleResetAllOverrides}
               onToggleLiveWs={setLiveWs}
               onUpdateElementField={handleUpdateElementField}
@@ -2210,14 +2508,14 @@ export default function App() {
               }}
             />
           ) : (
-            <AgentPanel
+            <Suspense fallback={<span role="status">加载中…</span>}><AgentPanel
               circuit={circuit}
               stability={stability}
               uiContext={agentUiContext}
               pendingPrompt={pendingAgentPrompt}
               onPendingPromptConsumed={() => setPendingAgentPrompt(null)}
               onClose={() => setRightPane("inspector")}
-            />
+            /></Suspense>
           )}
         </div>
         )}
@@ -2270,8 +2568,8 @@ export default function App() {
             const nextAc = { ...acOpts, mode: "loop_gain" as AcMode, sourceId: acId };
             setAcOpts(nextAc);
             commitCircuitEdit(nextCir);
-            void apiAc(nextCir, overrides, nextAc).then((a) => setAc(a)).catch(() => {});
-            setGuideHint(`已串联物理 AC 扰动源 (${acId}) 与双端 Bode 探针，已切换至 Middlebrook T(s) 环路扫频`);
+            void runAcOnly(nextAc, nextCir);
+            setGuideHint(`已插入 ${acId} 和波特探针`);
             window.setTimeout(() => setGuideHint(null), 4500);
           }}
           onOpenStepTest={() => {
@@ -2304,16 +2602,16 @@ export default function App() {
         )}
       </main>
 
-      <DesignWizardDialog
+      {showDesignWizard && <Suspense fallback={<span role="status">加载中…</span>}><DesignWizardDialog
         open={showDesignWizard}
         initialTab={designInitTab}
         circuit={circuit}
         overrides={overrides}
         onLoadCircuit={handleLoadCircuit}
         onClose={() => setShowDesignWizard(false)}
-      />
+      /></Suspense>}
 
-      <SweepDialog
+      {showSweep && <Suspense fallback={<span role="status">加载中…</span>}><SweepDialog
         open={showSweep}
         initialMode={sweepInitMode}
         circuit={circuit}
@@ -2321,20 +2619,22 @@ export default function App() {
         themeKey={resolvedTheme}
         onApplyCircuit={(optCir) => {
           if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
+          invalidateResults();
           setCircuit(optCir);
           setOverrides({});
           void apiCanvasSync(optCir).catch(() => {});
           void runFullRest(optCir, {}, acOpts, collectExtraProbes(traces));
         }}
         onClose={() => setShowSweep(false)}
-      />
+      /></Suspense>}
 
-      <ImportDialog
+      {showImport && <Suspense fallback={<span role="status">加载中…</span>}><ImportDialog
         open={showImport}
         onClose={() => setShowImport(false)}
         onLoadCircuit={handleLoadCircuit}
         onAppendElements={handleAppendElements}
-      />
+        onImportFailed={invalidateResults}
+      /></Suspense>}
 
       <JsonEditorDialog
         open={showJson}
@@ -2427,8 +2727,8 @@ export default function App() {
                         type="button"
                         className="btn btn-xs primary"
                         onClick={() => {
-                          if (circuit) setUndoStack((s) => [...s.slice(-29), circuit]);
-                          activateCircuit("__custom__", p.circuit);
+                          if (!canReplace()) return;
+                          activateCircuit("__custom__", p.circuit, p.id);
                           setShowNewModal(false);
                         }}
                       >
@@ -2544,7 +2844,7 @@ export default function App() {
           <label className="setting-row">
             <div>
               <strong>显示画布功率/控制图例</strong>
-              <div className="muted">在画布右上角显示颜色图例与重置布局按钮</div>
+              <div className="muted">在画布右上角显示网络颜色图例</div>
             </div>
             <input
               type="checkbox"
@@ -2570,16 +2870,13 @@ export default function App() {
         </div>
       </ModalDialog>
 
-      <PluginManagerDialog
+      {showPlugins && <Suspense fallback={<span role="status">加载中…</span>}><PluginManagerDialog
         open={showPlugins}
         onClose={() => setShowPlugins(false)}
         circuit={circuit}
         metrics={pop?.metrics}
         stability={stability}
-        onLoadCircuit={(ir) => {
-          setActiveProjectId(null);
-          activateCircuit("__custom__", ir);
-        }}
+        onLoadCircuit={handleLoadCircuit}
         onCircuitMutated={() => {
           void run();
         }}
@@ -2594,7 +2891,7 @@ export default function App() {
           }
         }}
         onPluginCountChange={setPluginCount}
-      />
+      /></Suspense>}
 
       <ShortcutsDialog
         open={showShortcuts}

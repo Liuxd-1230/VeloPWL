@@ -1,48 +1,82 @@
 {
   "schemaVersion": "0.1.0",
   "meta": {
-    "name": "m8-sync-buck-12v3v3-deadtime",
+    "name": "同步 Buck 12V→3.3V 死区",
     "description": "12V -> 3.3V / 5A Synchronous Buck with complementary Deadtime driver ($Tdead=80ns) and low-side MOSFET body diode",
-    "tags": ["m8", "sync-buck", "half-bridge", "deadtime", "ccm"]
+    "tags": [
+      "m8",
+      "sync-buck",
+      "half-bridge",
+      "deadtime",
+      "ccm"
+    ]
   },
   "parameters": {
-    "Vin": 12.0,
-    "Tsw": 5e-6,
-    "Tdead": 80e-9,
-    "L": 10e-6,
+    "Vin": 12,
+    "Tsw": 0.000005,
+    "Tdead": 8e-8,
+    "L": 0.00001,
     "Rdcr": 0.01,
-    "C": 220e-6,
+    "C": 0.00022,
     "Resr": 0.015,
     "Rload": 0.66
   },
-  "nodes": ["gnd", "vin", "sw", "vout", "pwm"],
+  "nodes": [
+    "gnd",
+    "vin",
+    "sw",
+    "vout",
+    "pwm"
+  ],
   "ground": "gnd",
-  "signals": ["gate_hi", "gate_lo"],
+  "signals": [
+    "gate_hi",
+    "gate_lo"
+  ],
   "elements": [
     {
       "id": "V1",
       "kind": "vsource",
       "p": "vin",
       "n": "gnd",
-      "waveform": { "type": "dc", "value": "$Vin" }
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
     },
     {
       "id": "S_HI",
       "kind": "pwl_switch",
       "p": "vin",
       "n": "sw",
-      "on": { "r": 0.018 },
-      "off": { "r": 1e7 },
-      "control": { "type": "signal", "signal": "gate_hi", "vth": 0.5 }
+      "on": {
+        "r": 0.018
+      },
+      "off": {
+        "r": 10000000
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate_hi",
+        "vth": 0.5
+      }
     },
     {
       "id": "S_LO",
       "kind": "pwl_switch",
       "p": "sw",
       "n": "gnd",
-      "on": { "r": 0.012 },
-      "off": { "r": 1e7 },
-      "control": { "type": "signal", "signal": "gate_lo", "vth": 0.5 }
+      "on": {
+        "r": 0.012
+      },
+      "off": {
+        "r": 10000000
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate_lo",
+        "vth": 0.5
+      }
     },
     {
       "id": "D_BODY",
@@ -51,7 +85,7 @@
       "cathode": "sw",
       "vf": 0.7,
       "ron": 0.05,
-      "roff": 1e8
+      "roff": 100000000
     },
     {
       "id": "L1",
@@ -59,7 +93,7 @@
       "p": "sw",
       "n": "vout",
       "l": "$L",
-      "ic": 5.0,
+      "ic": 5,
       "dcr": "$Rdcr"
     },
     {
@@ -85,12 +119,12 @@
       "n": "gnd",
       "waveform": {
         "type": "pulse",
-        "v1": 0.0,
-        "v2": 1.0,
-        "delay": 0.0,
+        "v1": 0,
+        "v2": 1,
+        "delay": 0,
         "rise": 1e-9,
         "fall": 1e-9,
-        "width": 1.50e-6,
+        "width": 0.0000015,
         "period": "$Tsw"
       }
     },
@@ -99,7 +133,7 @@
       "kind": "resistor",
       "p": "pwm",
       "n": "gnd",
-      "r": 10000.0
+      "r": 10000
     },
     {
       "id": "DT1",
@@ -109,8 +143,8 @@
       "out_lo": "gate_lo",
       "t_dead": "$Tdead",
       "vth": 0.5,
-      "voh": 1.0,
-      "vol": 0.0
+      "voh": 1,
+      "vol": 0
     }
   ],
   "analyses": [
@@ -122,7 +156,55 @@
       "hMin": 1e-12,
       "hMax": 5e-8,
       "metricsWindowCycles": 4,
-      "probes": ["v(vout)", "i(L1)", "v(sw)", "s(gate_hi)", "s(gate_lo)"]
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "v(sw)",
+        "s(gate_hi)",
+        "s(gate_lo)"
+      ]
     }
-  ]
+  ],
+  "layout": {
+    "V1": {
+      "x": 72,
+      "y": 96
+    },
+    "S_HI": {
+      "x": 192,
+      "y": 56
+    },
+    "S_LO": {
+      "x": 360,
+      "y": 96
+    },
+    "D_BODY": {
+      "x": 520,
+      "y": 96
+    },
+    "L1": {
+      "x": 672,
+      "y": 56
+    },
+    "C1": {
+      "x": 808,
+      "y": 96
+    },
+    "R1": {
+      "x": 1000,
+      "y": 96
+    },
+    "VPWM": {
+      "x": 72,
+      "y": 336
+    },
+    "RPWM": {
+      "x": 184,
+      "y": 336
+    },
+    "DT1": {
+      "x": 400,
+      "y": 296
+    }
+  }
 }

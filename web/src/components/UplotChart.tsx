@@ -118,6 +118,45 @@ export function UplotChart({
     el.innerHTML = "";
     const chart = new uPlot(opts, data, el);
     chartRef.current = chart;
+    const onWheel = (e: WheelEvent) => {
+      const full = fullRangeRef.current;
+      const { min, max, distr } = chart.scales.x;
+      if (!full || min == null || max == null || max <= min || !e.deltaY) return;
+      const log = distr === 3;
+      if (log && full.min <= 0) return;
+      e.preventDefault();
+      const transform = log ? Math.log : (n: number) => n;
+      const inverse = log ? Math.exp : (n: number) => n;
+      const lo = transform(full.min), hi = transform(full.max);
+      const rect = chart.over.getBoundingClientRect();
+      const fraction = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+      const span = transform(max) - transform(min);
+      const anchor = transform(min) + fraction * span;
+      const next = Math.min(hi - lo, Math.max((hi - lo) / 10000, span * (e.deltaY < 0 ? 0.8 : 1.25)));
+      const left = Math.max(lo, Math.min(hi - next, anchor - fraction * next));
+      chart.setScale("x", { min: inverse(left), max: inverse(left + next) });
+    };
+    chart.over.addEventListener("wheel", onWheel, { passive: false });
+    const range = document.createElement("button");
+    range.type = "button";
+    range.className = "btn axis-lock";
+    range.textContent = "Y ↕";
+    range.title = "固定纵轴量程，再次点击恢复自动量程";
+    range.setAttribute("aria-pressed", "false");
+    const auto = new Map(Object.entries(chart.scales).map(([key, scale]) => [key, scale.auto]));
+    range.onclick = () => {
+      const lock = range.getAttribute("aria-pressed") !== "true";
+      for (const key of new Set(series.map(s => s.scale ?? "y"))) {
+        const scale = chart.scales[key];
+        if (!scale || scale.min == null || scale.max == null) continue;
+        scale.auto = lock ? () => false : auto.get(key);
+      }
+      const { min, max } = chart.scales.x;
+      if (!lock && min != null && max != null) chart.setScale("x", { min, max });
+      range.setAttribute("aria-pressed", String(lock));
+      range.textContent = lock ? "Y 固定" : "Y ↕";
+    };
+    el.appendChild(range);
 
     let rafId: number | null = null;
     const ro = new ResizeObserver((entries) => {
@@ -139,6 +178,8 @@ export function UplotChart({
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
+      chart.over.removeEventListener("wheel", onWheel);
+      range.remove();
       ro.disconnect();
       chartRef.current = null;
       chart.destroy();
@@ -213,7 +254,7 @@ export function UplotChart({
       tabIndex={0}
       role="region"
       aria-label="交互式波形图（聚焦后可用 ←/→ 平移，+/- 缩放，0 复位）"
-      title="点击聚焦后支持键盘：←/→ 平移视窗（Shift加速）· +/− 缩放 · 0 复位"
+      title="滚轮缩放 · 拖动框选 · 双击复位 · ←/→ 平移视窗（Shift加速）· +/− 缩放 · 0 复位"
       onKeyDown={handleKeyDown}
     />
   );

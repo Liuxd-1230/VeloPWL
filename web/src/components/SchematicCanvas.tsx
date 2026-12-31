@@ -11,7 +11,6 @@ import {
   type Connection,
   type Edge,
   type NodeChange,
-  type OnSelectionChangeParams,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
@@ -52,23 +51,38 @@ import { OrthogonalEdge } from "./OrthogonalEdge";
 const nodeTypes = { circuit: CircuitNode, junction: JunctionNode, subcircuit: SubcircuitNode };
 const edgeTypes = { orthogonal: OrthogonalEdge };
 
+// Keep labels clear of the floating edit tools and reserve space for zoom controls.
+const fitPadding = { top: "62px", bottom: "26px", left: "56px", right: "24px" } as const;
+
 function AutoFitOnCircuitChange({ signature }: { signature: string }) {
   const { fitView } = useReactFlow();
+  const anchor = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const container = anchor.current?.closest(".canvas-wrap");
+    if (!container) return;
+    let timer = 0;
+    const observer = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => void fitView({ padding: fitPadding, duration: 0 }), 120);
+    });
+    observer.observe(container);
+    return () => { clearTimeout(timer); observer.disconnect(); };
+  }, [fitView]);
   useEffect(() => {
     if (!signature) return;
     const t = window.setTimeout(() => {
-      void fitView({ padding: 0.18, duration: 180 });
+      void fitView({ padding: fitPadding, duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180 });
     }, 30);
     return () => window.clearTimeout(t);
   }, [signature, fitView]);
-  return null;
+  return <span ref={anchor} hidden />;
 }
 
 interface SchematicCanvasProps {
+  onPlace: (kind: string, point: { x: number; y: number }) => void;
   circuit: CircuitIR | null;
   overrides: Record<string, number>;
   selectedId: string | null;
-  lastAddedId: string | null;
   toolMode: "select" | "probe";
   probeSubMode: ProbeSubMode;
   probedExprs: Set<string>;
@@ -83,7 +97,7 @@ interface SchematicCanvasProps {
     dstId: string,
     dstHandle: string | null | undefined
   ) => void;
-  onDisconnectEdge: (targetId: string, netName: string) => void;
+  onDisconnectEdge: (targetId: string, netName: string, pin: string) => void;
   onRenameNetLabel: (oldNet: string, newNet: string) => void;
   onCommitPositions: (positions: Record<string, { x: number; y: number }>) => void;
   onResetLayout: () => void;
@@ -95,6 +109,7 @@ interface SchematicCanvasProps {
     layout: Record<string, ElementLayout>
   ) => string[];
   onWireOffsetChange: (edgeId: string, nextOffset: number) => void;
+  onWireOffsetCommit?: (edgeId: string, nextOffset: number) => void;
   onGroupSubcircuit: (memberIds: string[], name?: string) => void;
   onToggleSubcircuit: (groupId: string) => void;
   onUngroupSubcircuit: (groupId: string) => void;
@@ -107,10 +122,10 @@ interface SchematicCanvasProps {
 }
 
 export function SchematicCanvas({
+  onPlace,
   circuit,
   overrides,
   selectedId,
-  lastAddedId,
   toolMode,
   probeSubMode,
   probedExprs,
@@ -129,12 +144,14 @@ export function SchematicCanvas({
   onDeleteElements,
   onDuplicateElements,
   onWireOffsetChange,
+  onWireOffsetCommit,
   onGroupSubcircuit,
   onToggleSubcircuit,
   onUngroupSubcircuit,
   onSaveSubcircuitMacro,
   onAlignElements,
 }: SchematicCanvasProps) {
+  const project = useRef<ReturnType<typeof useReactFlow>["screenToFlowPosition"] | null>(null);
   const [customPos, setCustomPos] = useState<Record<string, { x: number; y: number }>>({});
   const [boxSelect, setBoxSelect] = useState(false);
   const [gridSize, setGridSize] = useState<8 | 16>(() => {
@@ -144,7 +161,7 @@ export function SchematicCanvas({
       return 16;
     }
   });
-  const toggleGridSize = () => {
+  const toggleGridSize = useCallback(() => {
     setGridSize((g) => {
       const next: 8 | 16 = g === 16 ? 8 : 16;
       try {
@@ -154,11 +171,12 @@ export function SchematicCanvas({
       }
       return next;
     });
-  };
+  }, []);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectedEdge, setSelectedEdge] = useState<{
     id: string;
     targetId: string;
+    pin: string;
     netName: string;
   } | null>(null);
   const [netLabelDraft, setNetLabelDraft] = useState("");
@@ -170,19 +188,26 @@ export function SchematicCanvas({
   } | null>(null);
 
   const circuitNameSig = circuit?.meta?.name ?? "";
+  const layoutSig = JSON.stringify(circuit?.layout ?? {});
+  const topologySig = JSON.stringify(circuit?.elements.map(el => el.id));
   useEffect(() => {
     setCustomPos({});
     setSelectedEdge(null);
-    setSelectedIds([]);
     setShowGroupInput(false);
-  }, [circuitNameSig]);
+  }, [circuitNameSig, layoutSig, topologySig]);
 
-  // Keep selectedIds in sync only when parent clears selection or selects a brand-new element outside current multi-selection
+  // Layout edits keep the selection. Only discard IDs that no longer exist.
+  useEffect(() => {
+    const valid = new Set([...circuit?.elements ?? [], ...circuit?.groups ?? []].map(e => e.id));
+    setSelectedIds(prev => prev.every(id => valid.has(id)) ? prev : prev.filter(id => valid.has(id)));
+    if (selectedId && !valid.has(selectedId)) onSelectElement(null);
+  }, [circuit, selectedId, onSelectElement]);
+
   useEffect(() => {
     if (!selectedId) {
-      setSelectedIds((prev) => (prev.length === 1 ? [] : prev));
+      setSelectedIds(prev => prev.length ? [] : prev);
     } else {
-      setSelectedIds((prev) => (prev.includes(selectedId) ? prev : [selectedId]));
+      setSelectedIds(prev => prev.includes(selectedId) ? prev : [selectedId]);
     }
   }, [selectedId]);
 
@@ -197,21 +222,7 @@ export function SchematicCanvas({
     return selectedIds.filter((id) => elSet.has(id));
   }, [selectedIds, circuit]);
 
-  // Place newly added element into clear free canvas space so it never overlaps existing components
-  useEffect(() => {
-    if (!lastAddedId) return;
-    setCustomPos((prev) => {
-      if (prev[lastAddedId]) return prev;
-      const count = Object.keys(prev).length;
-      const pos = {
-        x: Math.round((816 + (count % 2) * 144) / 16) * 16,
-        y: Math.round((64 + Math.floor(count / 2) * 112) / 16) * 16,
-      };
-      return { ...prev, [lastAddedId]: pos };
-    });
-  }, [lastAddedId]);
-
-  const { nodes: computedNodes, edges } = useMemo(
+  const { nodes: computedNodes, edges: rawEdges } = useMemo(
     () =>
       buildCircuitGraph(
         circuit,
@@ -226,13 +237,15 @@ export function SchematicCanvas({
         viewSettings.showAcMarkers,
         acVisual,
         customPos,
-        onWireOffsetChange
+        onWireOffsetChange,
+        new Set(selectedIds)
       ),
     [
       circuit,
       overrides,
       selectedId,
       selectedEdge?.id,
+      selectedIds,
       toolMode,
       probedExprs,
       metrics,
@@ -244,17 +257,19 @@ export function SchematicCanvas({
       onWireOffsetChange,
     ]
   );
+  const edges = useMemo(
+    () =>
+      rawEdges.map((e) => ({
+        ...e,
+        data: e.data ? { ...e.data, onWireOffsetCommit } : e.data,
+      })),
+    [rawEdges, onWireOffsetCommit]
+  );
 
   const [nodes, setNodes] = useState<AnySchematicNode[]>(computedNodes);
 
   useEffect(() => {
-    setNodes((prev) => {
-      const prevSelected = new Map(prev.map((n) => [n.id, Boolean(n.selected)]));
-      return computedNodes.map((n) => {
-        const hadSel = prevSelected.get(n.id);
-        return hadSel !== undefined ? { ...n, selected: hadSel } : n;
-      });
-    });
+    setNodes(computedNodes);
   }, [computedNodes]);
 
   // Helper to snapshot current node positions for selected elements before copying/duplicating
@@ -266,10 +281,10 @@ export function SchematicCanvas({
       if (els.length === 0) return null;
       const lay: Record<string, ElementLayout> = {};
       for (const n of nodes) {
-        if (idSet.has(n.id)) {
-          const prev = circuit.layout?.[n.id] ?? {};
-          lay[n.id] = { ...prev, x: n.position.x, y: n.position.y };
-        }
+        if (n.type === "junction") continue;
+        // Include automatic placements when searching for space for the copied group.
+        const prev = circuit.layout?.[n.id] ?? {};
+        lay[n.id] = { ...prev, x: n.position.x, y: n.position.y };
       }
       return { elements: els, layout: lay };
     },
@@ -280,11 +295,38 @@ export function SchematicCanvas({
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
+      if (ev.isComposing || ev.defaultPrevented || target?.isContentEditable || document.querySelector("dialog[open]")) return;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (target?.closest?.(".uplot-host")) return;
+      if (ev.key.startsWith("Arrow") && target?.closest?.(".wire-waypoint-handle")) return;
+      if (document.querySelector(".doc-popover, .more-menu")) return;
 
       const key = ev.key.toLowerCase();
+      if (key === "escape") {
+        setSelectedEdge(null);
+        setSelectedIds([]);
+        onSelectElement(null);
+        return;
+      }
+      if (toolMode !== "select") return;
+      if (ev.repeat && !key.startsWith("arrow")) return;
+      if (key === "g" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        toggleGridSize();
+        return;
+      }
+      if (target?.closest(".react-flow__node, .react-flow__nodesselection") &&
+          selectedIds.length && !ev.ctrlKey && !ev.metaKey && !ev.altKey && key.startsWith("arrow")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const step = gridSize * (ev.shiftKey ? 4 : 1);
+        const dx = key === "arrowright" ? step : key === "arrowleft" ? -step : 0;
+        const dy = key === "arrowdown" ? step : key === "arrowup" ? -step : 0;
+        onCommitPositions(Object.fromEntries(nodes.filter(n => selectedIds.includes(n.id))
+          .map(n => [n.id, { x: n.position.x + dx, y: n.position.y + dy }])));
+        return;
+      }
       if ((ev.ctrlKey || ev.metaKey) && key === "c" && selectedElementIds.length > 0) {
         ev.preventDefault();
         const snap = captureElementsForCopy(selectedElementIds);
@@ -336,7 +378,8 @@ export function SchematicCanvas({
       if (ev.key === "Delete" || ev.key === "Backspace") {
         if (selectedEdge) {
           ev.preventDefault();
-          onDisconnectEdge(selectedEdge.targetId, selectedEdge.netName);
+          if (!selectedEdge.pin) return;
+          onDisconnectEdge(selectedEdge.targetId, selectedEdge.netName, selectedEdge.pin);
           setSelectedEdge(null);
         } else if (selectedElementIds.length > 0) {
           ev.preventDefault();
@@ -349,7 +392,8 @@ export function SchematicCanvas({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [
-    selectedEdge,
+    selectedEdge, toggleGridSize,
+    nodes, selectedIds, gridSize, onCommitPositions, toolMode,
     selectedElementIds,
     captureElementsForCopy,
     onDisconnectEdge,
@@ -362,45 +406,50 @@ export function SchematicCanvas({
 
   const onNodesChange = useCallback((changes: NodeChange<AnySchematicNode>[]) => {
     setNodes((nds) => applyNodeChanges(changes, nds));
+    // Only user selection changes update the inspector. Mirroring rendered
+    // selection back into props would loop during a rename or undo.
+    const selection = changes.filter(c => c.type === "select");
+    if (selection.length) {
+      const ids = new Set(selectedIds);
+      for (const c of selection) {
+        if (c.id.startsWith("__junc_")) continue;
+        if (c.selected) ids.add(c.id);
+        else ids.delete(c.id);
+      }
+      const next = [...ids];
+      setSelectedIds(next);
+      onSelectElement(next[0] ?? null);
+      if (next.length) setSelectedEdge(null);
+    }
     for (const c of changes) {
       if (c.type === "position" && c.position && !c.id.startsWith("__junc_")) {
         const pos = c.position;
         setCustomPos((prev) => ({ ...prev, [c.id]: pos }));
       }
     }
-  }, []);
+  }, [selectedIds, onSelectElement]);
 
   const handleNodeDragStop = useCallback(
     (_: unknown, _node: AnySchematicNode, draggedNodes: AnySchematicNode[]) => {
       const batch: Record<string, { x: number; y: number }> = {};
       for (const n of draggedNodes) {
         if (!n.id.startsWith("__junc_")) {
-          batch[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+          batch[n.id] = {
+            x: Math.round(n.position.x / 8) * 8,
+            y: Math.round(n.position.y / 8) * 8,
+          };
         }
       }
       if (Object.keys(batch).length > 0) {
         onCommitPositions(batch);
+        setCustomPos((prev) => {
+          const next = { ...prev };
+          for (const id of Object.keys(batch)) delete next[id];
+          return next;
+        });
       }
     },
     [onCommitPositions]
-  );
-
-  const handleSelectionChange = useCallback(
-    ({ nodes: selNodes }: OnSelectionChangeParams) => {
-      const ids = selNodes
-        .filter((n) => n.type !== "junction")
-        .map((n) => n.id);
-      setSelectedIds((prev) => {
-        if (prev.length === ids.length && prev.every((v, i) => v === ids[i])) {
-          return prev;
-        }
-        return ids;
-      });
-      if (ids.length >= 1) {
-        onSelectElement(ids[0]);
-      }
-    },
-    [onSelectElement]
   );
 
   const handleNodeClick = useCallback(
@@ -409,7 +458,7 @@ export function SchematicCanvas({
       setSelectedEdge(null);
       if (node.type === "subcircuit") {
         setSelectedIds([node.id]);
-        onSelectElement(null);
+        onSelectElement(node.id);
         return;
       }
       if (toolMode !== "probe" || !circuit) {
@@ -466,7 +515,9 @@ export function SchematicCanvas({
       const d = edge.data;
       if (!d?.netName) return;
       if (toolMode === "probe") {
-        if (d.edgeKind === "signal") {
+        if (/^i\(.+\)$/.test(d.netName)) {
+          onProbeTrigger(d.netName);
+        } else if (d.edgeKind === "signal") {
           onProbeTrigger(`s(${d.netName})`);
         } else {
           onProbeTrigger(`v(${d.netName})`);
@@ -476,7 +527,10 @@ export function SchematicCanvas({
       // Select edge so user can highlight, drag waypoint, rename net Label, or disconnect it
       onSelectElement(null);
       setSelectedIds([]);
-      setSelectedEdge({ id: edge.id, targetId: edge.target, netName: d.netName });
+      const useTarget = edge.targetHandle?.startsWith("pin:");
+      const handle = useTarget ? edge.targetHandle : edge.sourceHandle;
+      const pin = handle?.startsWith("pin:") ? handle.slice(4).replace(/-tgt$/, "") : "";
+      setSelectedEdge({ id: edge.id, targetId: useTarget ? edge.target : edge.source, pin, netName: d.netName });
       setNetLabelDraft(d.netName);
     },
     [toolMode, onProbeTrigger, onSelectElement]
@@ -491,21 +545,32 @@ export function SchematicCanvas({
     [onConnectPins]
   );
 
-  const hasCustomLayout =
-    Object.keys(customPos).length > 0 ||
-    Object.keys(circuit?.layout ?? {}).length > 0 ||
-    Object.keys(circuit?.wireOffsets ?? {}).length > 0;
-
   const expandedGroups = (circuit?.groups ?? []).filter((g) => !g.collapsed);
 
   return (
     <div className={`canvas-wrap ${toolMode === "probe" ? "cursor-probe" : ""}`}>
       <ReactFlow
+        onInit={flow => { project.current = flow.screenToFlowPosition; }}
+        onDragOver={e => {
+          if (e.dataTransfer.types.includes("application/x-velopwl-part")) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+          }
+        }}
+        onDrop={e => {
+          const kind = e.dataTransfer.getData("application/x-velopwl-part");
+          if (!kind || !project.current) return;
+          e.preventDefault();
+          const point = project.current({ x: e.clientX, y: e.clientY });
+          onPlace(kind, { x: Math.round((point.x - 48) / gridSize) * gridSize,
+            y: Math.round((point.y - 32) / gridSize) * gridSize });
+        }}
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         connectionMode={ConnectionMode.Loose}
+        deleteKeyCode={null}
         snapToGrid
         snapGrid={[gridSize, gridSize]}
         selectionOnDrag={boxSelect}
@@ -514,20 +579,13 @@ export function SchematicCanvas({
         multiSelectionKeyCode={["Meta", "Control", "Shift"]}
         onNodesChange={onNodesChange}
         onNodeDragStop={handleNodeDragStop}
-        onSelectionDragStop={(_, selNodes) => {
-          const batch: Record<string, { x: number; y: number }> = {};
-          for (const n of selNodes) {
-            if (!n.id.startsWith("__junc_")) {
-              batch[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
-            }
-          }
-          if (Object.keys(batch).length > 0) onCommitPositions(batch);
-        }}
-        onSelectionChange={handleSelectionChange}
+        onSelectionDragStop={(event, selNodes) => { if (selNodes.length) handleNodeDragStop(event, selNodes[0], selNodes); }}
         onNodeClick={handleNodeClick}
         onNodeDoubleClick={handleNodeDoubleClick}
         onEdgeClick={handleEdgeClick}
-        onConnect={handleConnect}
+        nodesDraggable={toolMode === "select"}
+        nodesConnectable={toolMode === "select"}
+        onConnect={toolMode === "select" ? handleConnect : undefined}
         onPaneClick={() => {
           onSelectElement(null);
           setSelectedIds([]);
@@ -535,13 +593,13 @@ export function SchematicCanvas({
           setShowGroupInput(false);
         }}
         fitView
-        fitViewOptions={{ padding: 0.2 }}
-        minZoom={0.35}
+        fitViewOptions={{ padding: fitPadding }}
+        minZoom={0.18}
         maxZoom={2.2}
         proOptions={{ hideAttribution: true }}
       >
         <Background gap={gridSize} size={1} color="var(--dot)" />
-        <AutoFitOnCircuitChange signature={circuitNameSig} />
+        <AutoFitOnCircuitChange signature={JSON.stringify([circuitNameSig, circuit?.elements.map(el => el.id)])} />
         <Controls position="bottom-left" showInteractive={false} />
         {viewSettings.showMinimap && (
           <MiniMap
@@ -567,13 +625,14 @@ export function SchematicCanvas({
       </ReactFlow>
 
       {/* Compact CAD Action Toolbar (top-left/center) */}
-      {toolMode === "select" && (
+      {toolMode === "select" && !selectedEdge && (
         <div className="cad-toolbar">
           <button
             type="button"
             className={`btn btn-xs ${boxSelect ? "primary" : ""}`}
             onClick={() => setBoxSelect((v) => !v)}
-            title="切换框选模式（也可按住 Shift 拖拽多选，16px 栅格自动对齐）"
+            aria-pressed={boxSelect}
+            title="切换框选模式，也可按住 Shift 拖拽多选"
           >
             <BoxSelect size={12} /> {boxSelect ? "框选中" : "框选"}
           </button>
@@ -584,7 +643,7 @@ export function SchematicCanvas({
               setCustomPos({});
               onResetLayout();
             }}
-            title="智能自动排布与通道避障布线"
+            title="按电路连接重新排布，清除手动位置和走线（可撤销）"
           >
             <RotateCcw size={12} /> 重排
           </button>
@@ -592,7 +651,7 @@ export function SchematicCanvas({
             type="button"
             className={`btn btn-xs numeric ${gridSize === 8 ? "primary" : ""}`}
             onClick={toggleGridSize}
-            title={`切换网格吸附粒度：当前 ${gridSize}px（${gridSize === 16 ? "12pt 主网格" : "6pt 精细半网格"}）`}
+            title={`切换至 ${gridSize === 16 ? 8 : 16} px 网格 (G)`}
           >
             <Grid3x3 size={11} /> {gridSize}px
           </button>
@@ -845,15 +904,22 @@ export function SchematicCanvas({
       )}
 
       {selectedEdge && toolMode === "select" && (
-        <div className="edge-action-bar">
-          <span className="muted">网络 Label:</span>
+        <div className="edge-action-bar" role="group" aria-label="编辑导线">
+          <span className="muted">网络</span>
           <input
             type="text"
             className="input-xs numeric"
             style={{ width: 92 }}
+            aria-label="网络名称"
             value={netLabelDraft}
             onChange={(e) => setNetLabelDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setSelectedEdge(null);
+                return;
+              }
               if (e.key === "Enter" && netLabelDraft.trim()) {
                 onRenameNetLabel(selectedEdge.netName, netLabelDraft.trim());
                 setSelectedEdge(null);
@@ -871,21 +937,21 @@ export function SchematicCanvas({
               }
             }}
           >
-            改 Label
+            重命名
           </button>
           <button
             type="button"
             className="btn btn-xs"
+            disabled={!selectedEdge.pin}
+            title={selectedEdge.pin ? `断开 ${selectedEdge.targetId} 的 ${selectedEdge.pin} 引脚` : "请选择连接元件引脚的分支"}
             onClick={() => {
-              onDisconnectEdge(selectedEdge.targetId, selectedEdge.netName);
+              onDisconnectEdge(selectedEdge.targetId, selectedEdge.netName, selectedEdge.pin);
               setSelectedEdge(null);
             }}
           >
-            <Scissors size={12} /> 断开
+            <Scissors size={12} /> {selectedEdge.pin ? "断开" : "主干线"}
           </button>
-          <span className="muted" style={{ fontSize: 10 }}>
-            · 拖蓝点调走线
-          </span>
+          <button type="button" className="icon-btn" aria-label="结束编辑导线" title="结束编辑导线 (Esc)" onClick={() => setSelectedEdge(null)}>×</button>
         </div>
       )}
 
@@ -899,19 +965,7 @@ export function SchematicCanvas({
         </div>
       )}
 
-      {hasCustomLayout && !viewSettings.showLegend && (
-        <button
-          type="button"
-          className="btn btn-xs canvas-relayout-btn"
-          onClick={() => {
-            setCustomPos({});
-            onResetLayout();
-          }}
-          title="清除手动排布与走线偏移，恢复标准垂直对齐布局"
-        >
-          <RotateCcw size={11} /> 整理布局
-        </button>
-      )}
+
 
       {viewSettings.showLegend && (
         <div className="canvas-legend">
@@ -921,19 +975,7 @@ export function SchematicCanvas({
           <span className="legend-chip">
             <span className="dot ctrl" /> 控制环路
           </span>
-          {hasCustomLayout && (
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={() => {
-                setCustomPos({});
-                onResetLayout();
-              }}
-              title="重置自动布局"
-            >
-              <RotateCcw size={12} /> 重置布局
-            </button>
-          )}
+
         </div>
       )}
     </div>

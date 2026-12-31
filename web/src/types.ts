@@ -167,8 +167,8 @@ export interface AcResponse {
   resonantPeakHz: number | null;
   maxMagDb: number;
   fcHz: number | null;
-  phaseMarginDeg: number | null;
-  gainMarginDb: number | null;
+  phaseMarginDeg?: number | null;
+  gainMarginDb?: number | null;
   fswHz?: number | null;
   nyquistHz?: number | null;
   aliasedBeyondNyquist?: boolean;
@@ -226,6 +226,7 @@ export interface TransientConfig {
   tStart: number;
   tEnd: number;
   hMax: number;
+  lteRelTol?: number;
   maxPoints: number;
   windowCycles: number; // 0 = full transient, >0 = last N switching cycles (alias-free)
 }

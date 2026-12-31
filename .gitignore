@@ -5,3 +5,4 @@ dist-release/
 *.tmp
 
 *.tsbuildinfo
+/web/public/wave.wasm

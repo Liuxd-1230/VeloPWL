@@ -52,12 +52,39 @@ fn decode_chunked(s: &str) -> String {
     out
 }
 
+// Each smoke server gets an isolated, short-lived session. Never overwrite the desktop token.
+fn token_path(port: u16) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!("velopwl-gate-{}-{port}", std::process::id()))
+        .join("session")
+}
+struct SmokeServer(std::process::Child, u16);
+impl Drop for SmokeServer {
+    fn drop(&mut self) {
+        stop(&mut self.0);
+        let path = token_path(self.1);
+        let _ = std::fs::remove_file(&path);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+fn session_header(port: u16) -> Result<String, String> {
+    let token = std::fs::read_to_string(token_path(port)).map_err(|e| e.to_string())?;
+    Ok(format!("x-velopwl-token: {}\r\n", token.trim()))
+}
+
 fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<HttpResp, String> {
     let t0 = Instant::now();
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let b = body.unwrap_or("");
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", b.len(), b);
+    let auth = if path == "/api/health" || path == "/" {
+        String::new()
+    } else {
+        session_header(port)?
+    };
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", b.len(), b);
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -111,7 +138,8 @@ fn stop(ch: &mut Child) {
 fn ws_connect(port: u16) -> Result<TcpStream, String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let req = format!("GET /ws/sim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    let auth = session_header(port)?;
+    let req = format!("GET /ws/sim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 512];
@@ -263,13 +291,17 @@ pub fn gate_m4() -> Result<(), String> {
         "velopwl-server"
     });
     let port = free_port();
-    let mut srv = Command::new(&exe)
-        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        .current_dir(&root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let srv = SmokeServer(
+        Command::new(&exe)
+            .env("VELOPWL_API_TOKEN_PATH", token_path(port))
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .current_dir(&root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?,
+        port,
+    );
     wait_ready(port)?;
     let health = http(port, "GET", "/api/health", None)?;
     let hj = jbody(&health)?;
@@ -416,7 +448,7 @@ pub fn gate_m4() -> Result<(), String> {
         return Err("G2 no ac".into());
     }
     drop(ws);
-    stop(&mut srv);
+    drop(srv);
 
     // G3 web build and theme contract
     let wdir = root.join("web");
@@ -472,20 +504,24 @@ pub fn gate_m4() -> Result<(), String> {
 
     // G4 static single-process smoke
     let port2 = free_port();
-    let mut srv2 = Command::new(&exe)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port2.to_string(),
-            "--static-dir",
-            wdir.join("dist").to_str().unwrap(),
-        ])
-        .current_dir(&root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let srv2 = SmokeServer(
+        Command::new(&exe)
+            .env("VELOPWL_API_TOKEN_PATH", token_path(port2))
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port2.to_string(),
+                "--static-dir",
+                wdir.join("dist").to_str().unwrap(),
+            ])
+            .current_dir(&root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?,
+        port2,
+    );
     wait_ready(port2)?;
     let idx = http(port2, "GET", "/", None)?;
     if idx.status != 200 || !idx.body.contains("id=\"root\"") {
@@ -500,7 +536,7 @@ pub fn gate_m4() -> Result<(), String> {
         idx.status,
         idx.body.len()
     );
-    stop(&mut srv2);
+    drop(srv2);
 
     // G5
     for g in ["m0", "m1", "m2", "m3a", "m3b"] {

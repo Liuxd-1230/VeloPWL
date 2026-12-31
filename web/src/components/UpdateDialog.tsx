@@ -1,3 +1,4 @@
+import { version as appVersion } from "../../package.json";
 import { useEffect, useState } from "react";
 import { CheckCircle2, CloudDownload, ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
 import { apiApplyUpdate, apiCheckUpdate, type RemoteUpdateInfo } from "../api";
@@ -54,7 +55,7 @@ export function UpdateDialog({ open, onClose, initialInfo, onInfoUpdated }: Prop
   const handleApply = async () => {
     setApplying(true);
     setErrorMsg(null);
-    setStatusMsg("正在从远端下载更新包并校验 SHA-256 签名…");
+    setStatusMsg("正在从远端下载更新包并验证发布签名与 SHA-256 摘要…");
     try {
       const res = await apiApplyUpdate();
       setRestarting(true);
@@ -112,7 +113,7 @@ export function UpdateDialog({ open, onClose, initialInfo, onInfoUpdated }: Prop
           <div>
             <div className="muted" style={{ fontSize: 11 }}>当前安装版本</div>
             <div className="numeric" style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>
-              v{info?.currentVersion ?? "0.5.0"}
+              v{info?.currentVersion ?? appVersion}
             </div>
           </div>
           <div>

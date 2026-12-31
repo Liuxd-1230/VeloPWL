@@ -1,43 +1,78 @@
 {
   "schemaVersion": "0.1.0",
   "meta": {
-    "name": "m7-buck-pcmc-slope",
+    "name": "Buck 峰值电流模 + 斜坡补偿",
     "description": "12V -> 7.5V (D=0.625 > 0.5) Peak Current-Mode Control (PCMC) Buck with SR-Latch and tunable slope compensation ($Mslope) demonstrating subharmonic stabilization",
-    "tags": ["m7", "buck", "pcmc", "current-mode", "sr_latch", "slope-compensation"]
+    "tags": [
+      "m7",
+      "buck",
+      "pcmc",
+      "current-mode",
+      "sr_latch",
+      "slope-compensation"
+    ]
   },
   "parameters": {
-    "Vin": 12.0,
+    "Vin": 12,
     "Vref": 7.5,
-    "fsw": 200000.0,
-    "Tsw": 5e-6,
-    "L": 47e-6,
+    "fsw": 200000,
+    "Tsw": 0.000005,
+    "L": 0.000047,
     "Rdcr": 0.02,
-    "C": 220e-6,
+    "C": 0.00022,
     "Resr": 0.06,
-    "Rload": 5.0,
+    "Rload": 5,
     "Kp": 0.25,
-    "Ki": 350.0,
+    "Ki": 350,
     "Mslope": 0.6
   },
-  "nodes": ["gnd", "vin", "sw", "vout", "vref", "clk"],
+  "nodes": [
+    "gnd",
+    "vin",
+    "sw",
+    "vout",
+    "vref",
+    "clk"
+  ],
   "ground": "gnd",
-  "signals": ["err", "prop", "integ", "icmd_raw", "icmd", "vslope", "isense", "ireset", "gate"],
+  "signals": [
+    "err",
+    "prop",
+    "integ",
+    "icmd_raw",
+    "icmd",
+    "vslope",
+    "isense",
+    "ireset",
+    "gate"
+  ],
   "elements": [
     {
       "id": "V1",
       "kind": "vsource",
       "p": "vin",
       "n": "gnd",
-      "waveform": { "type": "dc", "value": "$Vin" }
+      "waveform": {
+        "type": "dc",
+        "value": "$Vin"
+      }
     },
     {
       "id": "S1",
       "kind": "pwl_switch",
       "p": "vin",
       "n": "sw",
-      "on": { "r": 0.04 },
-      "off": { "r": 1e7 },
-      "control": { "type": "signal", "signal": "gate", "vth": 0.5 }
+      "on": {
+        "r": 0.04
+      },
+      "off": {
+        "r": 10000000
+      },
+      "control": {
+        "type": "signal",
+        "signal": "gate",
+        "vth": 0.5
+      }
     },
     {
       "id": "D1",
@@ -46,7 +81,7 @@
       "cathode": "sw",
       "vf": 0.3,
       "ron": 0.02,
-      "roff": 1e8
+      "roff": 100000000
     },
     {
       "id": "L1",
@@ -78,14 +113,17 @@
       "kind": "vsource",
       "p": "vref",
       "n": "gnd",
-      "waveform": { "type": "dc", "value": "$Vref" }
+      "waveform": {
+        "type": "dc",
+        "value": "$Vref"
+      }
     },
     {
       "id": "RREF",
       "kind": "resistor",
       "p": "vref",
       "n": "gnd",
-      "r": 10000.0
+      "r": 10000
     },
     {
       "id": "VCLK",
@@ -94,9 +132,9 @@
       "n": "gnd",
       "waveform": {
         "type": "pulse",
-        "v1": 0.0,
-        "v2": 1.0,
-        "delay": 0.0,
+        "v1": 0,
+        "v2": 1,
+        "delay": 0,
         "rise": 1e-8,
         "fall": 1e-8,
         "width": 2e-7,
@@ -108,14 +146,20 @@
       "kind": "resistor",
       "p": "clk",
       "n": "gnd",
-      "r": 10000.0
+      "r": 10000
     },
     {
       "id": "SUMERR",
       "kind": "summer",
       "out": "err",
-      "ins": ["vref", "vout"],
-      "weights": [1.0, -1.0]
+      "ins": [
+        "vref",
+        "vout"
+      ],
+      "weights": [
+        1,
+        -1
+      ]
     },
     {
       "id": "GAIN",
@@ -136,8 +180,14 @@
       "id": "SUMCTRL",
       "kind": "summer",
       "out": "icmd_raw",
-      "ins": ["prop", "integ"],
-      "weights": [1.0, 1.0]
+      "ins": [
+        "prop",
+        "integ"
+      ],
+      "weights": [
+        1,
+        1
+      ]
     },
     {
       "id": "LIM",
@@ -153,15 +203,21 @@
       "out": "vslope",
       "freq": "$fsw",
       "amp": "$Mslope",
-      "offset": 0.0,
-      "phaseDeg": 0.0
+      "offset": 0,
+      "phaseDeg": 0
     },
     {
       "id": "SUMCS",
       "kind": "summer",
       "out": "isense",
-      "ins": ["i(L1)", "vslope"],
-      "weights": [1.0, 1.0]
+      "ins": [
+        "i(L1)",
+        "vslope"
+      ],
+      "weights": [
+        1,
+        1
+      ]
     },
     {
       "id": "CMPI",
@@ -169,9 +225,9 @@
       "out": "ireset",
       "inp": "isense",
       "inn": "icmd",
-      "voh": 1.0,
-      "vol": 0.0,
-      "hyst": 0.0
+      "voh": 1,
+      "vol": 0,
+      "hyst": 0
     },
     {
       "id": "USR",
@@ -180,8 +236,8 @@
       "set": "clk",
       "reset": "ireset",
       "vth": 0.5,
-      "voh": 1.0,
-      "vol": 0.0,
+      "voh": 1,
+      "vol": 0,
       "init_high": true
     }
   ],
@@ -194,7 +250,91 @@
       "hMin": 1e-12,
       "hMax": 1e-7,
       "metricsWindowCycles": 4,
-      "probes": ["v(vout)", "i(L1)", "s(isense)", "s(icmd)", "s(gate)"]
+      "probes": [
+        "v(vout)",
+        "i(L1)",
+        "s(isense)",
+        "s(icmd)",
+        "s(gate)"
+      ]
     }
-  ]
+  ],
+  "layout": {
+    "V1": {
+      "x": 72,
+      "y": 96
+    },
+    "S1": {
+      "x": 192,
+      "y": 56
+    },
+    "D1": {
+      "x": 360,
+      "y": 96
+    },
+    "L1": {
+      "x": 512,
+      "y": 56
+    },
+    "C1": {
+      "x": 648,
+      "y": 96
+    },
+    "R1": {
+      "x": 840,
+      "y": 96
+    },
+    "VREF": {
+      "x": 72,
+      "y": 392
+    },
+    "RREF": {
+      "x": 184,
+      "y": 392
+    },
+    "VCLK": {
+      "x": 72,
+      "y": 520
+    },
+    "RCLK": {
+      "x": 184,
+      "y": 520
+    },
+    "SUMERR": {
+      "x": 400,
+      "y": 352
+    },
+    "GAIN": {
+      "x": 592,
+      "y": 352
+    },
+    "INT": {
+      "x": 592,
+      "y": 480
+    },
+    "SUMCTRL": {
+      "x": 784,
+      "y": 352
+    },
+    "LIM": {
+      "x": 976,
+      "y": 352
+    },
+    "RAMP": {
+      "x": 80,
+      "y": 608
+    },
+    "SUMCS": {
+      "x": 400,
+      "y": 480
+    },
+    "CMPI": {
+      "x": 1168,
+      "y": 352
+    },
+    "USR": {
+      "x": 1360,
+      "y": 352
+    }
+  }
 }

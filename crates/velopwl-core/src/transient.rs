@@ -214,7 +214,11 @@ pub fn initialize_control_state(net: &Netlist, st: &mut State) {
 pub fn next_deadtime_edge_after(net: &Netlist, st: &State, t: f64) -> Option<f64> {
     let mut best: Option<f64> = None;
     for (bi, b) in net.controls.iter().enumerate() {
-        if let ControlBlock::Deadtime { t_dead, .. } = b {
+        if let ControlBlock::Deadtime { t_dead, .. }
+        | ControlBlock::SrLatch {
+            min_off_time: t_dead, ..
+        } = b
+        {
             let et = st.dt_edge_time.get(bi).copied().unwrap_or(f64::NEG_INFINITY);
             if et.is_finite() && *t_dead > 0.0 {
                 let ready_t = et + *t_dead;
@@ -242,10 +246,20 @@ pub fn sync_signal_switches(net: &Netlist, st: &mut State) {
         let mut changed = false;
         for (bi, b) in net.controls.iter().enumerate() {
             match b {
-                ControlBlock::SrLatch { set, reset, vth, .. } => {
+                ControlBlock::SrLatch {
+                    set,
+                    reset,
+                    vth,
+                    min_off_time,
+                    ..
+                } => {
                     let s_hi = net.signal_ref_value(*set, &st.x, &y) > *vth;
                     let r_hi = net.signal_ref_value(*reset, &st.x, &y) > *vth;
-                    let next = if r_hi {
+                    if r_hi && st.comp_high[bi] {
+                        st.dt_edge_time[bi] = st.t;
+                    }
+                    let hold = st.t < st.dt_edge_time[bi] + min_off_time;
+                    let next = if r_hi || hold {
                         false
                     } else if s_hi {
                         true
@@ -1232,7 +1246,21 @@ fn run_transient_from_inner(
     let mut consecutive_rejects = 0u64;
     let diode_count = d.len();
 
+    let cancellation = crate::cancellation::Token::current();
     while st.t < t_end {
+        if stats.steps % 64 == 0 && cancellation.as_ref().is_some_and(|c| c.cancelled()) {
+            return abort_transient(
+                stats,
+                events,
+                diagnostics,
+                samples,
+                probe_names,
+                probe_series,
+                st,
+                "NUM-CANCELLED",
+                "Simulation cancelled".into(),
+            );
+        }
         if stats.steps > opt.max_steps {
             let t_now = st.t;
             return abort_transient(
@@ -1333,6 +1361,34 @@ fn run_transient_from_inner(
             continue;
         }
 
+        // Embedded BE/TR difference on energy-storage states. Avoid algebraic
+        // jumps at switching edges, which are handled by the event bracketer.
+        let mut growth = 1.5;
+        if let Some(tol) = opt
+            .lte_rel_tol
+            .filter(|_| method == IntegrationMethod::Trapezoidal && !reaches_edge)
+        {
+            if let Some(be) = solve_linear(net, &st, hstep, IntegrationMethod::BackwardEuler) {
+                let mut error = 0.0_f64;
+                for device in &net.devices {
+                    let (a, b) = match device {
+                        Device::Capacitor { a, b, .. } => (
+                            volt(net, &xnew, *a) - volt(net, &xnew, *b),
+                            volt(net, &be, *a) - volt(net, &be, *b),
+                        ),
+                        Device::Inductor { branch, .. } => (xnew[*branch], be[*branch]),
+                        _ => continue,
+                    };
+                    error = error.max((a - b).abs() / (1e-8 + tol * a.abs().max(b.abs())));
+                }
+                growth = (0.9 / error.sqrt()).clamp(0.2, 1.5);
+                if error > 1.0 && hstep > opt.h_min * 1.001 {
+                    stats.rejected_steps += 1;
+                    h = (hstep * growth).max(opt.h_min);
+                    continue;
+                }
+            }
+        }
         let mut best: Option<(f64, usize, bool, f64)> = None;
         for &i in &d {
             let on = st.diode_on[i];
@@ -1701,7 +1757,7 @@ fn run_transient_from_inner(
                 method = IntegrationMethod::Trapezoidal;
                 h = (h * 2.0).min(h_max_eff);
             } else {
-                h = (h * 1.5).min(h_max_eff);
+                h = (h * growth).clamp(opt.h_min, h_max_eff);
             }
         }
     }

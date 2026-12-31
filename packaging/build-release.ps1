@@ -9,6 +9,7 @@
 [CmdletBinding()]
 param(
     [string]$Repo = "Liuxd-1230/VeloPWL",
+    [string]$OutputDirectory,
     [switch]$SkipBuild
 )
 
@@ -38,9 +39,9 @@ if (-not $SkipBuild) {
 }
 
 # 3. Stage clean installation tree
-$OutDir = Join-Path $Root "dist-release"
-$StageRoot = Join-Path $OutDir "stage\VeloPWL"
-if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
+$OutDir = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory, $Root) } else { Join-Path $Root "dist-release" }
+# Never clear the release directory. A fresh stage also prevents stale assets.
+$StageRoot = Join-Path $OutDir ("stage-" + [guid]::NewGuid().ToString("N") + "\VeloPWL")
 New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
 
 Copy-Item (Join-Path $Root "target\release\VeloPWL.exe") $StageRoot
@@ -60,7 +61,7 @@ if (Test-Path (Join-Path $Root "plugins")) {
 $ZipName = "VeloPWL-$Tag-windows-x86_64.zip"
 $ZipPath = Join-Path $OutDir $ZipName
 Write-Host "==> Creating portable / OTA update archive: $ZipName" -ForegroundColor Cyan
-Compress-Archive -Path (Join-Path $StageRoot "*") -DestinationPath $ZipPath -CompressionLevel Optimal
+Compress-Archive -Path (Join-Path $StageRoot "*") -DestinationPath $ZipPath -CompressionLevel Optimal -Force
 
 # 5. Locate Inno Setup 6 compiler (ISCC.exe) and build Setup EXE
 $IsccCandidates = @(
@@ -105,7 +106,7 @@ $Manifest = [ordered]@{
     tag = $Tag
     published_at = $PublishedAt
     release_url = "https://github.com/$Repo/releases/tag/$Tag"
-    notes = "VeloPWL $Tag — DSH/PTC (Programmatic Tool Calling) sandboxed JavaScript orchestrator inside Pi Harness for one-shot full-circuit synthesis & iterative simulation (including 18V->1V 20A 500kHz ACOT Sync Buck), atomic set_schematic/batch_add_elements, 24-turn loop, and honest variable-frequency POP diagnostics."
+    notes = "VeloPWL $Tag — 改进原理图布线和撤销、SPICE 回导、LTspice 与 SIMPLIS 导出，修复轻载阶跃与设计向导仿真问题，新增蒙特卡洛失败诊断。"
     windows_x86_64 = [ordered]@{
         name = $ZipName
         url = "$BaseDl/$ZipName"
@@ -117,6 +118,22 @@ $Manifest = [ordered]@{
         url = "$BaseDl/$SetupName"
         sha256 = $SetupHash
         size = $SetupSize
+    }
+}
+# Supply a PKCS#8 Ed25519 PEM via a protected file outside the release tree.
+if ($env:VELOPWL_SIGNING_KEY_FILE) {
+    if (-not $env:VELOPWL_UPDATE_PUBLIC_KEY) { throw "Missing pinned update public key" }
+    $messagePath = [IO.Path]::GetTempFileName()
+    $sigPath = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($messagePath, "VeloPWL/windows-x86_64`n$Version`n$ZipHash")
+        & openssl pkeyutl -sign -rawin -inkey $env:VELOPWL_SIGNING_KEY_FILE -in $messagePath -out $sigPath
+        if ($LASTEXITCODE -ne 0) { throw "Release signature failed" }
+        $sig = [IO.File]::ReadAllBytes($sigPath)
+        if ($sig.Length -ne 64) { throw "Expected an Ed25519 signature" }
+        $Manifest.windows_x86_64["signature"] = [Convert]::ToBase64String($sig)
+    } finally {
+        Remove-Item -LiteralPath $messagePath,$sigPath -Force
     }
 }
 $ManifestPath = Join-Path $OutDir "manifest.json"

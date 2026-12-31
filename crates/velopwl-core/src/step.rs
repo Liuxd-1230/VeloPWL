@@ -1,7 +1,7 @@
 //! M10: Zero-startup POP-seeded Load Step & Line Step large-signal transient verification engine.
 
 use crate::netlist::Netlist;
-use crate::pop::{solve_pop_with, state_from_vec, PopOptions};
+use crate::pop::{solve_pop_with, PopOptions};
 use crate::transient::run_transient_from;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -93,12 +93,17 @@ fn avg_in_window(t: &[f64], y: &[f64], t0: f64, t1: f64) -> Option<f64> {
     let mut area = 0.0_f64;
     let mut span = 0.0_f64;
     for i in 0..t.len().saturating_sub(1) {
-        if t[i + 1] < t0 || t[i] > t1 {
+        let start = t[i].max(t0);
+        let end = t[i + 1].min(t1);
+        if end <= start {
             continue;
         }
-        let dt = t[i + 1] - t[i];
-        area += 0.5 * (y[i] + y[i + 1]) * dt;
-        span += dt;
+        let interpolate = |time: f64| {
+            let fraction = (time - t[i]) / (t[i + 1] - t[i]);
+            y[i] + fraction * (y[i + 1] - y[i])
+        };
+        area += 0.5 * (interpolate(start) + interpolate(end)) * (end - start);
+        span += end - start;
     }
     if span > 0.0 {
         Some(area / span)
@@ -114,32 +119,29 @@ fn calc_settle_time(
     t_end: f64,
     v_target: f64,
     band_v: f64,
+    dwell: f64,
 ) -> Option<f64> {
-    let mut last_out: Option<f64> = None;
-    let mut had_any = false;
-    for i in 0..t.len() {
-        if t[i] < t_edge || t[i] > t_end {
+    // Only a sample inside the band can establish recovery after an excursion.
+    let mut settled = None;
+    let mut outside = false;
+    let mut last = t_edge;
+    for (&time, &value) in t.iter().zip(y) {
+        if time < t_edge || time > t_end {
             continue;
         }
-        had_any = true;
-        if (y[i] - v_target).abs() > band_v {
-            last_out = Some(t[i]);
+        last = time;
+        if !value.is_finite() || (value - v_target).abs() > band_v {
+            outside = true;
+            settled = None;
+        } else if settled.is_none() {
+            settled = Some(if outside { time - t_edge } else { 0.0 });
         }
     }
-    if !had_any {
-        return None;
-    }
-    match last_out {
-        None => Some(0.0),
-        Some(tl) if tl >= t_end - 1e-9 => None, // did not settle within window
-        Some(tl) => Some((tl - t_edge).max(0.0)),
-    }
+    // A partial final ripple cycle is insufficient evidence of recovery.
+    settled.filter(|delay| last - t_edge - delay >= dwell)
 }
 
-fn peak_downsample_step(
-    samples: &[crate::metrics::Sample],
-    max_points: usize,
-) -> StepWaveform {
+fn peak_downsample_step(samples: &[crate::metrics::Sample], max_points: usize) -> StepWaveform {
     let n = samples.len();
     if max_points == 0 || n <= max_points {
         return StepWaveform {
@@ -188,6 +190,16 @@ pub fn run_step_response(
     base_ir: &CircuitIR,
     req: &StepResponseRequest,
 ) -> Result<StepResponseResult, String> {
+    if !req.step_delta.is_finite()
+        || req.step_delta == 0.0
+        || !(5e-6..=10e-3).contains(&req.pre_time_s)
+        || !(20e-6..=50e-3).contains(&req.pulse_width_s)
+        || !(20e-6..=50e-3).contains(&req.post_time_s)
+        || !(1e-9..=req.pulse_width_s * 0.25).contains(&req.edge_time_s)
+        || !(0.1..=10.0).contains(&req.settle_band_pct)
+    {
+        return Err("阶跃参数越界，请检查幅值、脉宽、边沿与容差带".into());
+    }
     let t_wall = Instant::now();
     let base_net = Netlist::from_ir(base_ir)?;
     let mut pop = solve_pop_with(&base_net, &PopOptions::default());
@@ -210,13 +222,18 @@ pub fn run_step_response(
         ));
     }
 
-    let pre = req.pre_time_s.clamp(5e-6, 10e-3);
-    let width = req.pulse_width_s.clamp(20e-6, 50e-3);
-    let post = req.post_time_s.clamp(20e-6, 50e-3);
-    let edge = req.edge_time_s.clamp(1e-9, width * 0.25);
-    let total_t = pre + width + post;
+    let pre = req.pre_time_s;
+    let width = req.pulse_width_s;
+    let post = req.post_time_s;
+    let edge = req.edge_time_s;
+    // Pulse width is the plateau duration. Recovery starts at the falling edge.
+    let t_step_end = pre + edge + width;
+    let total_t = t_step_end + edge + post;
     let kind = req.step_kind.trim().to_ascii_lowercase();
 
+    if !matches!(kind.as_str(), "line" | "load") {
+        return Err("阶跃类型必须为 load 或 line".into());
+    }
     let mut step_ir = base_ir.clone();
     let gnd = step_ir.ground.clone();
     let out_node = base_net
@@ -278,11 +295,30 @@ pub fn run_step_response(
         }
     }
 
-    let step_net = Netlist::from_ir(&step_ir)?;
-    let st0 = state_from_vec(&step_net, &pop.steady_state_vec, 0.0);
+    let mut step_net = Netlist::from_ir(&step_ir)?;
+    // At low ESR a triggered controller may need several timer/reset events
+    // per h_max interval. Allow additional work without relaxing tolerances.
+    if pop.triggered {
+        let budget = step_net.options.max_steps;
+        step_net.options.max_steps = budget.saturating_add(budget.min(250_000));
+    }
+    // Preserve trigger-entry latch, switch and comparator states. The added load
+    // current source appends one device, with no new MNA branch or control state.
+    let mut st0 = pop.steady_state;
+    st0.t = 0.0;
+    let count = step_net.devices.len();
+    st0.diode_on.resize(count, false);
+    st0.switch_on.resize(count, false);
+    st0.cap_i.resize(count, 0.0);
+    st0.ind_v.resize(count, 0.0);
     let (tr, _) = run_transient_from(&step_net, st0, total_t, true);
     if !tr.converged || tr.samples.len() < 4 {
-        return Err("step transient did not converge".into());
+        let reason = tr
+            .diagnostics
+            .first()
+            .map(|d| d.message.as_str())
+            .unwrap_or("insufficient samples");
+        return Err(format!("step transient did not converge: {reason}"));
     }
 
     let ts: Vec<f64> = tr.samples.iter().map(|s| s.t).collect();
@@ -290,17 +326,14 @@ pub fn run_step_response(
     let ils: Vec<f64> = tr.samples.iter().map(|s| s.il).collect();
 
     let vout_pre = avg_in_window(&ts, &vs, 0.0, pre).unwrap_or(pop.metrics.vout_avg);
-    let ripple_pre = pop.metrics.vout_ripple_pp.abs();
-    let t_step_end = pre + width;
-    let vout_settled_step =
-        avg_in_window(&ts, &vs, t_step_end - width * 0.2, t_step_end).unwrap_or(vout_pre);
-    let vout_settled_post =
-        avg_in_window(&ts, &vs, total_t - post * 0.2, total_t).unwrap_or(vout_pre);
 
-    // Step phase excursions [pre, pre + width]
+    let vout_settled_step = avg_in_window(&ts, &vs, t_step_end - width * 0.2, t_step_end).unwrap_or(vout_pre);
+    let vout_settled_post = avg_in_window(&ts, &vs, total_t - post * 0.2, total_t).unwrap_or(vout_pre);
+
+    // Step phase through the start of the falling edge
     let mut vmin_step = f64::INFINITY;
     let mut vmax_step = f64::NEG_INFINITY;
-    // Recovery phase excursions [pre + width, total_t]
+    // Recovery phase includes the falling edge
     let mut vmin_rec = f64::INFINITY;
     let mut vmax_rec = f64::NEG_INFINITY;
     let mut il_peak = f64::NEG_INFINITY;
@@ -324,14 +357,22 @@ pub fn run_step_response(
     let recovery_overshoot_v = (vmax_rec - vout_pre).max(0.0);
     let recovery_undershoot_v = (vout_pre - vmin_rec).max(0.0);
 
-    let band_v = ((req.settle_band_pct.clamp(0.1, 10.0) / 100.0) * ref_v).max(ripple_pre * 1.25);
-    let settle_time_s = calc_settle_time(&ts, &vs, pre, t_step_end, vout_settled_step, band_v);
+    let band_v = req.settle_band_pct / 100.0 * ref_v;
+    let dwell = pop
+        .period
+        .or_else(|| base_net.switching_period())
+        .unwrap_or_default();
+    let settle_time_s = calc_settle_time(&ts, &vs, pre, t_step_end, vout_settled_step, band_v, dwell);
     let recovery_settle_time_s =
-        calc_settle_time(&ts, &vs, t_step_end, total_t, vout_settled_post, band_v);
+        calc_settle_time(&ts, &vs, t_step_end, total_t, vout_settled_post, band_v, dwell);
 
     Ok(StepResponseResult {
         converged: true,
-        step_kind: if kind == "line" { "line".into() } else { "load".into() },
+        step_kind: if kind == "line" {
+            "line".into()
+        } else {
+            "load".into()
+        },
         step_delta: req.step_delta,
         target_name,
         elapsed_ms: t_wall.elapsed().as_secs_f64() * 1000.0,
@@ -349,4 +390,23 @@ pub fn run_step_response(
         il_min_a: il_min,
         waveform: peak_downsample_step(&tr.samples, req.max_points),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_excludes_outside_samples_and_interpolates_edges() {
+        assert_eq!(avg_in_window(&[0., 1., 2.], &[0., 2., 10.], 0.5, 1.), Some(1.5));
+    }
+
+    #[test]
+    fn settling_requires_observed_reentry() {
+        let measure = |y: &[f64]| calc_settle_time(&[0., 1., 2.], y, 0., 2.5, 5., 0.05, 1.);
+        assert_eq!(measure(&[5., 4., 5.]), None);
+        assert_eq!(measure(&[4., 5., 5.]), Some(1.));
+        assert_eq!(measure(&[5., 5., 4.]), None);
+        assert_eq!(measure(&[5., 5., 5.]), Some(0.));
+    }
 }

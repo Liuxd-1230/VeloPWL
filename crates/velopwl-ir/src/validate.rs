@@ -106,6 +106,33 @@ fn signal_terms(e: &Element) -> Vec<&str> {
     }
 }
 
+fn signal_outputs(e: &Element) -> Vec<&str> {
+    match e {
+        Element::SrLatch { out, out_bar, .. } => {
+            let mut names = vec![out.as_str()];
+            if let Some(other) = out_bar {
+                names.push(other.as_str());
+            }
+            names
+        }
+        Element::Deadtime { out_hi, out_lo, .. } => vec![out_hi, out_lo],
+        Element::Comparator { out, .. }
+        | Element::Sawtooth { out, .. }
+        | Element::Gain { out, .. }
+        | Element::Limiter { out, .. }
+        | Element::Integrator { out, .. }
+        | Element::Not { out, .. }
+        | Element::Summer { out, .. }
+        | Element::And { out, .. }
+        | Element::Or { out, .. }
+        | Element::Nand { out, .. }
+        | Element::Nor { out, .. }
+        | Element::Xor { out, .. }
+        | Element::Compensator { out, .. } => vec![out],
+        _ => Vec::new(),
+    }
+}
+
 fn pair_of(e: &Element) -> Option<(&str, &str)> {
     match e {
         Element::Resistor { p, n, .. }
@@ -309,7 +336,26 @@ pub fn validate(ir: &CircuitIR) -> Vec<Diagnostic> {
         }
     }
 
+    let mut driven = BTreeSet::new();
     for e in &ir.elements {
+        for name in signal_outputs(e) {
+            let reason = if node_idx.contains_key(name) {
+                Some("conflicts with an electrical node")
+            } else if !driven.insert(name) {
+                Some("has multiple drivers")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                out.push(
+                    Diagnostic::error(
+                        "IR-E002",
+                        format!("{}: output signal '{}' {}", e.id(), name, reason),
+                    )
+                    .at(json!({"element": e.id(), "signal": name})),
+                );
+            }
+        }
         for t in node_terms(e) {
             if !node_idx.contains_key(t) {
                 out.push(

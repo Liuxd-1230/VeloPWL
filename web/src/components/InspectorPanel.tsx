@@ -20,8 +20,9 @@ import {
   parseSIInput,
   resolveNumExpr,
 } from "../lib/format";
+import { validateParamValue } from "../lib/paramValidate";
 import { getElementReferencedParams } from "../lib/circuitLayout";
-import { getEditablePinFields, LOGIC_KINDS, MULTI_INPUT_LOGIC_KINDS } from "../lib/circuitEdit";
+import { isSignalOutput, outputConflict, getEditablePinFields, LOGIC_KINDS, MULTI_INPUT_LOGIC_KINDS } from "../lib/circuitEdit";
 
 interface InspectorPanelProps {
   circuit: CircuitIR | null;
@@ -33,6 +34,7 @@ interface InspectorPanelProps {
   onOverrideChange: (param: string, value: number) => void;
   onResetOverride: (param: string) => void;
   onResetAllOverrides: () => void;
+  onEditParameters: (values: Record<string, number>) => void;
   onToggleLiveWs: (v: boolean) => void;
   onUpdateElementField: (elId: string, updater: (el: CircuitElement) => CircuitElement) => void;
   onUpdateElementPin: (elId: string, field: string, value: string) => void;
@@ -63,6 +65,7 @@ function ParamSliderRow({
   const unit = paramUnitHint(name);
   const bounds = paramSliderBounds(name, baseValue);
   const [draft, setDraft] = useState(formatSI(currentValue, "", 4));
+  const [paramErr, setParamErr] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(formatSI(currentValue, "", 4));
@@ -90,7 +93,14 @@ function ParamSliderRow({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onBlur={() => {
+              if (draft === formatSI(currentValue, "", 4)) return;
               const parsed = parseSIInput(draft);
+              const problem = validateParamValue(name, parsed);
+              if (problem) {
+                setParamErr(problem);
+                return;
+              }
+              setParamErr(null);
               if (parsed !== null && parsed !== currentValue) {
                 onChange(parsed);
               } else {
@@ -99,11 +109,23 @@ function ParamSliderRow({
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
+                if (draft === formatSI(currentValue, "", 4)) return;
                 const parsed = parseSIInput(draft);
+                const problem = validateParamValue(name, parsed);
+                if (problem) {
+                  setParamErr(problem);
+                  return;
+                }
+                setParamErr(null);
                 if (parsed !== null) onChange(parsed);
               }
             }}
           />
+          {paramErr && (
+            <div className="alert-err" role="alert" style={{ marginTop: 4, fontSize: 11 }}>
+              {paramErr}
+            </div>
+          )}
           {isOverridden && (
             <button
               type="button"
@@ -152,6 +174,7 @@ export function InspectorPanel({
   onOverrideChange,
   onResetOverride,
   onResetAllOverrides,
+  onEditParameters,
   onToggleLiveWs,
   onUpdateElementField,
   onUpdateElementPin,
@@ -171,6 +194,29 @@ export function InspectorPanel({
 
   const selectedEl = circuit?.elements.find((e) => e.id === selectedId) ?? null;
   const paramEntries = Object.entries(circuit?.parameters ?? {});
+  const [paramName, setParamName] = useState("");
+  const [paramInput, setParamInput] = useState("");
+  const [paramError, setParamError] = useState("");
+  const changeBase = (remove: boolean) => {
+    if (!circuit) return;
+    const key = paramName.trim();
+    const next = { ...circuit.parameters };
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key) || key in Object.prototype) {
+      setParamError("名称须以字母或下划线开头，不含 $"); return;
+    }
+    if (remove) {
+      if (JSON.stringify([circuit.elements, circuit.analyses]).includes(JSON.stringify("$" + key))) {
+        setParamError("该参数仍被引用，请先解除引用"); return;
+      }
+      delete next[key];
+    } else {
+      const value = parseSIInput(paramInput);
+      if (value === null || !Number.isFinite(value)) { setParamError("请输入有效数值"); return; }
+      next[key] = value;
+    }
+    onEditParameters(next);
+    setParamError(""); setParamName(""); setParamInput("");
+  };
   const overrideCount = Object.keys(overrides).length;
   const allNetSuggestions = [...(circuit?.nodes ?? []), ...(circuit?.signals ?? [])];
 
@@ -485,6 +531,10 @@ export function InspectorPanel({
         out.push({ key: "t_dead", label: "死区时间 Tdead", unit: "s", value: el.t_dead, setter: (v) => ({ ...el, t_dead: v }) });
       out.push({ key: "vth", label: "阈值 Vth", unit: "V", value: el.vth ?? 0.5, setter: (v) => ({ ...el, vth: v }) });
     } else if (LOGIC_KINDS.has(el.kind)) {
+      if (el.kind === "sr_latch") {
+        out.push({ key: "min_off_time", label: "最小关断时间", unit: "s", value: el.min_off_time ?? el.minOffTime ?? 0,
+          setter: (v) => { const { minOffTime, ...rest } = el; return { ...rest, min_off_time: Math.max(0, v) }; } });
+      }
       out.push({ key: "vth", label: "阈值 Vth", unit: "V", value: el.vth ?? 0.5, setter: (v) => ({ ...el, vth: v }) });
       out.push({ key: "voh", label: "高电平 Voh", unit: "V", value: el.voh ?? 1, setter: (v) => ({ ...el, voh: v }) });
       out.push({ key: "vol", label: "低电平 Vol", unit: "V", value: el.vol ?? 0, setter: (v) => ({ ...el, vol: v }) });
@@ -532,6 +582,20 @@ export function InspectorPanel({
       <div className="inspector-body">
         {pane === "params" ? (
           <>
+            <details className="parameter-editor">
+              <summary>编辑基准参数</summary>
+              <input className="input" list="base-params" placeholder="参数名" value={paramName}
+                onChange={e => {
+                  setParamName(e.target.value);
+                  setParamInput(String(circuit?.parameters[e.target.value] ?? ""));
+                  setParamError("");
+                }} />
+              <datalist id="base-params">{paramEntries.map(([k]) => <option key={k} value={k} />)}</datalist>
+              <input className="input" placeholder="数值，如 47u" value={paramInput} onChange={e => setParamInput(e.target.value)} />
+              <button className="btn" onClick={() => changeBase(false)}>{Object.hasOwn(circuit?.parameters ?? {}, paramName.trim()) ? "更新" : "新增"}</button>
+              <button className="btn" disabled={!Object.hasOwn(circuit?.parameters ?? {}, paramName.trim())} onClick={() => changeBase(true)}>删除</button>
+              {paramError && <div role="alert">{paramError}</div>}
+            </details>
             {overrideCount > 0 && (
               <div className="override-banner">
                 <span>已调谐 {overrideCount} 项参数</span>
@@ -576,13 +640,16 @@ export function InspectorPanel({
                   defaultValue={selectedEl.id}
                   key={`id-${selectedEl.id}`}
                   onBlur={(e) => {
-                    if (e.target.value.trim() && e.target.value.trim() !== selectedEl.id) {
-                      onRenameElement(selectedEl.id, e.target.value);
-                    }
+                    const next = e.target.value.trim();
+                    e.target.value = selectedEl.id;
+                    if (next && next !== selectedEl.id) onRenameElement(selectedEl.id, next);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
-                      onRenameElement(selectedEl.id, (e.target as HTMLInputElement).value);
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      e.currentTarget.value = selectedEl.id;
+                      e.currentTarget.blur();
                     }
                   }}
                 />
@@ -850,11 +917,17 @@ export function InspectorPanel({
                       style={{ flex: 1 }}
                       defaultValue={sig}
                       key={`${selectedEl.id}-lsig-${idx}-${sig}`}
-                      onBlur={(e) => onUpdateElementPin(selectedEl.id, `ins:${idx}`, e.target.value)}
-                      onKeyDown={(e) =>
-                        e.key === "Enter" &&
-                        onUpdateElementPin(selectedEl.id, `ins:${idx}`, (e.target as HTMLInputElement).value)
-                      }
+                      aria-label={`输入端 ${idx+1}`}
+                      onBlur={e => {
+                        const value = e.currentTarget.value.trim();
+                        e.currentTarget.value = value || sig;
+                        if (value && value !== sig) onUpdateElementPin(selectedEl.id, `ins:${idx}`, value);
+                      }}
+                      onKeyDown={e => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === "Escape") e.currentTarget.value = sig;
+                        if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
+                      }}
                     />
                     {(selectedEl.ins ?? []).length > 2 && (
                       <button
@@ -923,11 +996,17 @@ export function InspectorPanel({
                         style={{ flex: 1 }}
                         defaultValue={sig}
                         key={`${selectedEl.id}-sig-${idx}-${sig}`}
-                        onBlur={(e) => onUpdateElementPin(selectedEl.id, `ins:${idx}`, e.target.value)}
-                        onKeyDown={(e) =>
-                          e.key === "Enter" &&
-                          onUpdateElementPin(selectedEl.id, `ins:${idx}`, (e.target as HTMLInputElement).value)
-                        }
+                        aria-label={`输入端 ${idx+1}`}
+                      onBlur={e => {
+                        const value = e.currentTarget.value.trim();
+                        e.currentTarget.value = value || sig;
+                        if (value && value !== sig) onUpdateElementPin(selectedEl.id, `ins:${idx}`, value);
+                      }}
+                      onKeyDown={e => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === "Escape") e.currentTarget.value = sig;
+                        if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
+                      }}
                       />
                       {(selectedEl.ins ?? []).length > 1 && (
                         <button
@@ -956,25 +1035,32 @@ export function InspectorPanel({
               return (
                 <div className="el-section">
                   <div className="section-label">引脚连接（回车应用）</div>
+                  {pinFields.map(pf => outputConflict(circuit, selectedEl.id, pf.field, pf.value))
+                    .filter(Boolean).map(message => <div key={message} className="c3" role="alert">{message}</div>)}
                   {pinFields.map((pf) => (
                     <div key={`${selectedEl.id}-${pf.field}`} className="row" style={{ marginBottom: 4 }}>
                       <span className="muted">{pf.label}</span>
                       <input
                         type="text"
-                        list="velopwl-net-suggestions"
+                        list={isSignalOutput(pf.field) ? undefined : "velopwl-net-suggestions"}
+                        aria-label={pf.label}
+                        aria-invalid={!!outputConflict(circuit, selectedEl.id, pf.field, pf.value)}
                         className="input-sm numeric"
                         style={{ width: 112, textAlign: "left" }}
                         defaultValue={pf.value}
                         key={`${selectedEl.id}-${pf.field}-${pf.value}`}
                         onBlur={(e) => {
-                          if (e.target.value.trim() && e.target.value.trim() !== pf.value) {
-                            onUpdateElementPin(selectedEl.id, pf.field, e.target.value);
+                          e.currentTarget.value = e.currentTarget.value.trim() || pf.value;
+                          if (e.target.value !== pf.value) {
+                            const value = e.target.value;
+                            if (outputConflict(circuit, selectedEl.id, pf.field, value.trim())) e.target.value = pf.value;
+                            onUpdateElementPin(selectedEl.id, pf.field, value);
                           }
                         }}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            onUpdateElementPin(selectedEl.id, pf.field, (e.target as HTMLInputElement).value);
-                          }
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === "Escape") e.currentTarget.value = pf.value;
+                          if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
                         }}
                       />
                     </div>
@@ -1028,6 +1114,7 @@ export function InspectorPanel({
                         defaultValue={formatSI(f.value, "", 4)}
                         key={`${selectedEl.id}-${f.key}-${f.value}`}
                         onBlur={(e) => {
+                          if (e.target.value === e.target.defaultValue) return;
                           const parsed = parseSIInput(e.target.value);
                           if (parsed !== null && parsed !== f.value) {
                             onUpdateElementField(selectedEl.id, f.setter.bind(null, parsed));
@@ -1035,7 +1122,8 @@ export function InspectorPanel({
                         }}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
-                            const parsed = parseSIInput((e.target as HTMLInputElement).value);
+                            if (e.currentTarget.value === e.currentTarget.defaultValue) return;
+                            const parsed = parseSIInput(e.currentTarget.value);
                             if (parsed !== null) {
                               onUpdateElementField(selectedEl.id, f.setter.bind(null, parsed));
                             }

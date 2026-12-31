@@ -1,6 +1,7 @@
 //! velopwl-core — M1 PWL transient engine (netlist, MNA, BE/TR companions, event loop).
 
 pub mod ac;
+pub mod cancellation;
 pub mod compensator;
 pub mod design;
 pub mod integrate;

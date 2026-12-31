@@ -1,8 +1,6 @@
 //! M12: Spec-to-Circuit Power Converter Synthesizer & Engineering Design Review Report Generator.
 
-use crate::ac::{
-    sweep_control_to_output, sweep_loop_gain, AcOptions, AcResult,
-};
+use crate::ac::{sweep_control_to_output, sweep_loop_gain, AcOptions, AcResult};
 use crate::compensator::{
     apply_compensator_to_ir, design_compensator_closed_loop, design_k_factor, extract_plant_bode,
     synthesize_rc_bom, CompDesignResult, CompensatorSpec, RcNetworkBom,
@@ -59,6 +57,9 @@ pub struct DesignSpec {
     pub mc_samples: usize,
     #[serde(default)]
     pub name: Option<String>,
+    /// Preferred values for energy-storage parts, applied before loop design.
+    #[serde(default)]
+    pub preferred_series: Option<String>,
 }
 
 fn default_topology() -> String {
@@ -110,6 +111,7 @@ impl Default for DesignSpec {
             r1_ohm: default_r1_ohm(),
             run_monte_carlo: default_run_mc(),
             mc_samples: default_mc_samples(),
+            preferred_series: None,
             name: None,
         }
     }
@@ -176,6 +178,31 @@ pub struct DesignReportOutput {
     pub rc_bom: Option<RcNetworkBom>,
     pub checks: Vec<SignoffCheck>,
     pub all_passed: bool,
+}
+
+fn preferred(v: f64, series: &str) -> f64 {
+    const E24: &[u16] = &[
+        100, 110, 120, 130, 150, 160, 180, 200, 220, 240, 270, 300, 330, 360, 390, 430, 470, 510, 560, 620,
+        680, 750, 820, 910, 1000,
+    ];
+    const E96: &[u16] = &[
+        100, 102, 105, 107, 110, 113, 115, 118, 121, 124, 127, 130, 133, 137, 140, 143, 147, 150, 154, 158,
+        162, 165, 169, 174, 178, 182, 187, 191, 196, 200, 205, 210, 215, 221, 226, 232, 237, 243, 249, 255,
+        261, 267, 274, 280, 287, 294, 301, 309, 316, 324, 332, 340, 348, 357, 365, 374, 383, 392, 402, 412,
+        422, 432, 442, 453, 464, 475, 487, 499, 511, 523, 536, 549, 562, 576, 590, 604, 619, 634, 649, 665,
+        681, 698, 715, 732, 750, 768, 787, 806, 825, 845, 866, 887, 909, 931, 953, 976, 1000,
+    ];
+    let values = match series {
+        "E24" => E24,
+        "E96" => E96,
+        _ => return round_eng(v),
+    };
+    let scale = 10.0_f64.powi(v.log10().floor() as i32 - 2);
+    values
+        .iter()
+        .map(|&x| scale * f64::from(x))
+        .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+        .unwrap_or(v)
 }
 
 fn round_eng(v: f64) -> f64 {
@@ -271,14 +298,24 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
     let fsw = spec.fsw_hz.clamp(20_000.0, 2_000_000.0);
     let p_out = spec.vout * spec.iout;
 
+    let series = spec.preferred_series.as_deref().unwrap_or("");
+    if !matches!(series, "" | "E24" | "E96") {
+        return Err("元件系列仅支持 E24 或 E96".into());
+    }
+    let storage_value = |v| preferred(v, series);
     let mut notes = Vec::new();
+    if !series.is_empty() {
+        notes.push(format!(
+            "电感与输出电容采用 {series} 标称值。补偿器和签核指标均按选定值重算。"
+        ));
+    }
     let (mut ir, comp_type, target_fc) = match topo {
         "buck" => {
             let d = (spec.vout / spec.vin).clamp(0.08, 0.88);
             let di_l = (0.30 * spec.iout).max(0.15);
-            let l_val = round_eng(((spec.vout * (1.0 - d)) / (fsw * di_l)).clamp(1e-6, 10e-3));
+            let l_val = storage_value(((spec.vout * (1.0 - d)) / (fsw * di_l)).clamp(1e-6, 10e-3));
             let c_cap = (di_l / (8.0 * fsw * (dv_target * 0.55))).max(47e-6);
-            let c_val = round_eng(c_cap.clamp(47e-6, 4700e-6));
+            let c_val = storage_value(c_cap.clamp(47e-6, 4700e-6));
             let esr_val = round_eng((0.35 * dv_target / di_l).clamp(0.008, 0.04));
             let dcr_val = round_eng((0.008 * spec.vout / spec.iout).clamp(0.008, 0.08));
             let i_sat = round_eng((spec.iout + 0.5 * di_l) * 1.8);
@@ -326,7 +363,13 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                     tags: vec!["wizard".into(), "buck".into()],
                 },
                 ground: "gnd".into(),
-                nodes: vec!["gnd".into(), "vin".into(), "sw".into(), "vout".into(), "vref".into()],
+                nodes: vec![
+                    "gnd".into(),
+                    "vin".into(),
+                    "sw".into(),
+                    "vout".into(),
+                    "vref".into(),
+                ],
                 signals: vec!["dctrl".into(), "ramp".into(), "gate".into()],
                 parameters: params,
                 elements: vec![
@@ -439,7 +482,12 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                     h_min: 1e-12,
                     h_max: (1.0 / (fsw * 60.0)).min(50e-9),
                     metrics_window_cycles: 4,
-                    probes: vec!["v(vout)".into(), "i(L1)".into(), "v(sw)".into(), "s(dctrl)".into()],
+                    probes: vec![
+                        "v(vout)".into(),
+                        "i(L1)".into(),
+                        "v(sw)".into(),
+                        "s(dctrl)".into(),
+                    ],
                 })],
                 layout: BTreeMap::new(),
                 wire_offsets: BTreeMap::new(),
@@ -451,9 +499,9 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             let d = (1.0 - spec.vin / spec.vout).clamp(0.12, 0.78);
             let i_l = spec.iout / (1.0 - d);
             let di_l = (0.30 * i_l).max(0.15);
-            let l_val = round_eng(((spec.vin * d) / (fsw * di_l)).clamp(2e-6, 10e-3));
-            let c_cap = ((spec.iout * d) / (fsw * (dv_target * 0.65))).max(15e-6);
-            let c_val = round_eng(c_cap.clamp(15e-6, 4700e-6));
+            let l_val = storage_value(((spec.vin * d) / (fsw * di_l)).clamp(2e-6, 10e-3));
+            let c_cap = ((spec.iout * d) / (fsw * (dv_target * 0.45))).max(15e-6);
+            let c_val = storage_value(c_cap.clamp(15e-6, 4700e-6));
             let esr_val = round_eng((0.35 * dv_target / i_l.max(0.5)).clamp(0.008, 0.05));
             let dcr_val = round_eng((0.008 * spec.vin / i_l.max(0.5)).clamp(0.008, 0.08));
             let f_rhpz = (r_load * (1.0 - d).powi(2)) / (2.0 * PI * l_val);
@@ -472,7 +520,7 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                 fmt_si(f_rhpz, "Hz")
             ));
             notes.push(format!(
-                "为规避右半平面零点 (RHPZ) 相位拖累，Type II 穿越频率自动限制在 fc={} (≈ f_RHPZ/5)",
+                "为规避右半平面零点 (RHPZ) 相位拖累，Type III 穿越频率自动限制在 fc={} (≈ f_RHPZ/5)",
                 fmt_si(fc, "Hz")
             ));
 
@@ -486,18 +534,23 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             let ir = CircuitIR {
                 schema_version: "0.1.0".into(),
                 meta: Meta {
-                    name: spec
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("wiz-boost-{}v-to-{}v", spec.vin as i64, spec.vout as i64)),
+                    name: spec.name.clone().unwrap_or_else(|| {
+                        format!("wiz-boost-{}v-to-{}v", spec.vin as i64, spec.vout as i64)
+                    }),
                     description: format!(
-                        "Auto-synthesized {:.1}V -> {:.2}V @ {:.2}A Closed-Loop Boost (Type II)",
+                        "Auto-synthesized {:.1}V -> {:.2}V @ {:.2}A Closed-Loop Boost (Type III)",
                         spec.vin, spec.vout, spec.iout
                     ),
                     tags: vec!["wizard".into(), "boost".into()],
                 },
                 ground: "gnd".into(),
-                nodes: vec!["gnd".into(), "vin".into(), "sw".into(), "vout".into(), "vref".into()],
+                nodes: vec![
+                    "gnd".into(),
+                    "vin".into(),
+                    "sw".into(),
+                    "vout".into(),
+                    "vref".into(),
+                ],
                 signals: vec!["dctrl".into(), "ramp".into(), "gate".into()],
                 parameters: params,
                 elements: vec![
@@ -570,15 +623,15 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                     },
                     Element::Compensator {
                         id: "COMP1".into(),
-                        comp_type: "type2".into(),
+                        comp_type: "type3".into(),
                         vref: "vref".into(),
                         vfb: "vout".into(),
                         out: "dctrl".into(),
                         f_ugf: NumExpr::Number(fc * 0.25),
                         f_z1: Some(NumExpr::Number(fc * 0.3)),
                         f_p1: Some(NumExpr::Number(fc * 4.0)),
-                        f_z2: None,
-                        f_p2: None,
+                        f_z2: Some(NumExpr::Number(fc * 0.3)),
+                        f_p2: Some(NumExpr::Number(fc * 4.0)),
                         lo: NumExpr::Number(0.05),
                         hi: NumExpr::Number(0.84),
                         ic: d,
@@ -610,13 +663,18 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                     h_min: 1e-12,
                     h_max: (1.0 / (fsw * 60.0)).min(50e-9),
                     metrics_window_cycles: 4,
-                    probes: vec!["v(vout)".into(), "i(L1)".into(), "v(sw)".into(), "s(dctrl)".into()],
+                    probes: vec![
+                        "v(vout)".into(),
+                        "i(L1)".into(),
+                        "v(sw)".into(),
+                        "s(dctrl)".into(),
+                    ],
                 })],
                 layout: BTreeMap::new(),
                 wire_offsets: BTreeMap::new(),
                 groups: Vec::new(),
             };
-            (ir, "type2", fc)
+            (ir, "type3", fc)
         }
         _ => {
             // Isolated Flyback
@@ -624,8 +682,8 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             let n_ratio = round_eng(((spec.vout + 0.5) * (1.0 - d) / (spec.vin * d)).clamp(0.05, 4.0));
             let i_m_avg = (p_out / (0.9 * spec.vin * d)).max(0.2);
             let di_m = 0.35 * i_m_avg;
-            let lm = round_eng(((spec.vin * d) / (fsw * di_m)).clamp(10e-6, 10e-3));
-            let c_val = round_eng(((spec.iout * d) / (fsw * (dv_target * 0.65))).clamp(22e-6, 4700e-6));
+            let lm = storage_value(((spec.vin * d) / (fsw * di_m)).clamp(10e-6, 10e-3));
+            let c_val = storage_value(((spec.iout * d) / (fsw * (dv_target * 0.45))).clamp(22e-6, 4700e-6));
             let esr_val = round_eng((0.35 * dv_target / spec.iout.max(0.5)).clamp(0.008, 0.05));
             let f_rhpz = (r_load * (1.0 - d).powi(2)) / (2.0 * PI * lm * n_ratio * n_ratio * d);
             let fc = spec
@@ -652,18 +710,24 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             let ir = CircuitIR {
                 schema_version: "0.1.0".into(),
                 meta: Meta {
-                    name: spec
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("wiz-flyback-{}v-to-{}v", spec.vin as i64, spec.vout as i64)),
+                    name: spec.name.clone().unwrap_or_else(|| {
+                        format!("wiz-flyback-{}v-to-{}v", spec.vin as i64, spec.vout as i64)
+                    }),
                     description: format!(
-                        "Auto-synthesized {:.1}V -> {:.2}V @ {:.2}A Isolated Flyback (Type II)",
+                        "Auto-synthesized {:.1}V -> {:.2}V @ {:.2}A Isolated Flyback (Type III)",
                         spec.vin, spec.vout, spec.iout
                     ),
                     tags: vec!["wizard".into(), "flyback".into()],
                 },
                 ground: "gnd".into(),
-                nodes: vec!["gnd".into(), "vin".into(), "sw".into(), "sec".into(), "vout".into(), "vref".into()],
+                nodes: vec![
+                    "gnd".into(),
+                    "vin".into(),
+                    "sw".into(),
+                    "sec".into(),
+                    "vout".into(),
+                    "vref".into(),
+                ],
                 signals: vec!["dctrl".into(), "ramp".into(), "gate".into()],
                 parameters: params,
                 elements: vec![
@@ -738,15 +802,15 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                     },
                     Element::Compensator {
                         id: "COMP1".into(),
-                        comp_type: "type2".into(),
+                        comp_type: "type3".into(),
                         vref: "vref".into(),
                         vfb: "vout".into(),
                         out: "dctrl".into(),
                         f_ugf: NumExpr::Number(fc * 0.25),
                         f_z1: Some(NumExpr::Number(fc * 0.3)),
                         f_p1: Some(NumExpr::Number(fc * 4.0)),
-                        f_z2: None,
-                        f_p2: None,
+                        f_z2: Some(NumExpr::Number(fc * 0.3)),
+                        f_p2: Some(NumExpr::Number(fc * 4.0)),
                         lo: NumExpr::Number(0.05),
                         hi: NumExpr::Number(0.75),
                         ic: d,
@@ -784,7 +848,7 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                 wire_offsets: BTreeMap::new(),
                 groups: Vec::new(),
             };
-            (ir, "type2", fc)
+            (ir, "type3", fc)
         }
     };
 
@@ -800,9 +864,7 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
     ol_ir.elements.retain(|e| {
         !matches!(
             e,
-            Element::Compensator { .. }
-                | Element::Comparator { .. }
-                | Element::Sawtooth { .. }
+            Element::Compensator { .. } | Element::Comparator { .. } | Element::Sawtooth { .. }
         ) && !matches!(e, Element::Vsource { id, .. } if id == "VREF")
     });
     ol_ir.nodes.retain(|n| n != "vref");
@@ -831,7 +893,8 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
         .map(|n| pop_auto(&n).converged)
         .unwrap_or(false);
     let comp_res = if seed_pop_ok {
-        let refined = design_compensator_closed_loop(&ir, comp_type, target_fc, spec.target_pm_deg, spec.r1_ohm);
+        let refined =
+            design_compensator_closed_loop(&ir, comp_type, target_fc, spec.target_pm_deg, spec.r1_ohm);
         if refined.predicted_fc_hz.is_some() && refined.predicted_phase_margin_deg.is_some() {
             apply_compensator_to_ir(&mut ir, &refined.spec, None)?;
             refined
@@ -874,15 +937,31 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
     let (mc_res, mc_err) = if spec.run_monte_carlo {
         let mut tols = Vec::new();
         if ir.parameters.contains_key("L") {
-            tols.push(ParamTolerance { param: "L".into(), tolerance_pct: 10.0, distribution: "gaussian".into() });
+            tols.push(ParamTolerance {
+                param: "L".into(),
+                tolerance_pct: 10.0,
+                distribution: "gaussian".into(),
+            });
         } else if ir.parameters.contains_key("Lm") {
-            tols.push(ParamTolerance { param: "Lm".into(), tolerance_pct: 10.0, distribution: "gaussian".into() });
+            tols.push(ParamTolerance {
+                param: "Lm".into(),
+                tolerance_pct: 10.0,
+                distribution: "gaussian".into(),
+            });
         }
         if ir.parameters.contains_key("C") {
-            tols.push(ParamTolerance { param: "C".into(), tolerance_pct: 10.0, distribution: "gaussian".into() });
+            tols.push(ParamTolerance {
+                param: "C".into(),
+                tolerance_pct: 10.0,
+                distribution: "gaussian".into(),
+            });
         }
         if ir.parameters.contains_key("Rload") {
-            tols.push(ParamTolerance { param: "Rload".into(), tolerance_pct: 5.0, distribution: "gaussian".into() });
+            tols.push(ParamTolerance {
+                param: "Rload".into(),
+                tolerance_pct: 5.0,
+                distribution: "gaussian".into(),
+            });
         }
         let mc_req = MonteCarloRequest {
             tolerances: tols,
@@ -941,10 +1020,7 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
             id: "floquet".into(),
             label: "Floquet 周期稳定性".into(),
             target: "|λ|max < 1.0 & 无次谐波".into(),
-            actual: format!(
-                "{} (|λ|max={:.4})",
-                stab.overall_health, stab.max_floquet_mag
-            ),
+            actual: format!("{} (|λ|max={:.4})", stab.overall_health, stab.max_floquet_mag),
             passed: stab.floquet_stable && !stab.subharmonic_risk,
         },
     ];
@@ -995,10 +1071,7 @@ pub fn synthesize_converter(spec: &DesignSpec) -> Result<DesignSynthesisReport, 
                     id: "mc".into(),
                     label: "蒙特卡洛公差良率".into(),
                     target: ">= 90%".into(),
-                    actual: format!(
-                        "验证失败：{}",
-                        mc_err.as_deref().unwrap_or("蒙特卡洛未返回结果")
-                    ),
+                    actual: format!("验证失败：{}", mc_err.as_deref().unwrap_or("蒙特卡洛未返回结果")),
                     passed: false,
                 });
             }
@@ -1044,7 +1117,15 @@ fn build_bom(ir: &CircuitIR) -> (Vec<BomItem>, Option<RcNetworkBom>) {
                 value: ev(r).map(|v| fmt_si(v, "Ω")).unwrap_or_else(|| "—".into()),
                 notes: format!("{p} - {n}"),
             }),
-            Element::Capacitor { id, c, esr, esl, p, n, .. } => {
+            Element::Capacitor {
+                id,
+                c,
+                esr,
+                esl,
+                p,
+                n,
+                ..
+            } => {
                 let mut ns = vec![format!("{p} - {n}")];
                 if let Some(v) = esr.as_ref().and_then(ev) {
                     if v > 0.0 {
@@ -1063,7 +1144,15 @@ fn build_bom(ir: &CircuitIR) -> (Vec<BomItem>, Option<RcNetworkBom>) {
                     notes: ns.join(" · "),
                 });
             }
-            Element::Inductor { id, l, dcr, i_sat, p, n, .. } => {
+            Element::Inductor {
+                id,
+                l,
+                dcr,
+                i_sat,
+                p,
+                n,
+                ..
+            } => {
                 let mut ns = vec![format!("{p} - {n}")];
                 if let Some(v) = dcr.as_ref().and_then(ev) {
                     if v > 0.0 {
@@ -1082,7 +1171,9 @@ fn build_bom(ir: &CircuitIR) -> (Vec<BomItem>, Option<RcNetworkBom>) {
                     notes: ns.join(" · "),
                 });
             }
-            Element::Transformer { id, n_ratio, lm, dcr, .. } => bom.push(BomItem {
+            Element::Transformer {
+                id, n_ratio, lm, dcr, ..
+            } => bom.push(BomItem {
                 id: id.clone(),
                 kind: "Transformer".into(),
                 value: format!(
@@ -1096,7 +1187,14 @@ fn build_bom(ir: &CircuitIR) -> (Vec<BomItem>, Option<RcNetworkBom>) {
                     .map(|v| format!("DCR {}", fmt_si(v, "Ω")))
                     .unwrap_or_default(),
             }),
-            Element::PwlSwitch { id, on, t_rise, t_fall, c_oss, .. } => {
+            Element::PwlSwitch {
+                id,
+                on,
+                t_rise,
+                t_fall,
+                c_oss,
+                ..
+            } => {
                 let mut ns = Vec::new();
                 if let (Some(tr), Some(tf)) = (t_rise.as_ref().and_then(ev), t_fall.as_ref().and_then(ev)) {
                     ns.push(format!("tr/tf {}/{}", fmt_si(tr, "s"), fmt_si(tf, "s")));
@@ -1249,7 +1347,12 @@ pub fn generate_design_report(
             target: ">= 45°".into(),
             actual: ac_res
                 .phase_margin_deg
-                .map(|pm| format!("{pm:.1}° @ {}", ac_res.fc_hz.map(|f| fmt_si(f, "Hz")).unwrap_or_default()))
+                .map(|pm| {
+                    format!(
+                        "{pm:.1}° @ {}",
+                        ac_res.fc_hz.map(|f| fmt_si(f, "Hz")).unwrap_or_default()
+                    )
+                })
                 .unwrap_or_else(|| "—".into()),
             passed: ac_res.phase_margin_deg.map_or(false, |pm| pm >= 45.0),
         });
@@ -1284,7 +1387,11 @@ pub fn generate_design_report(
     }
     md.push_str(&format!(
         "**综合签核结论**: {} | **开关频率**: {} | **工作模式**: {} | **效率**: {:.2}%\n\n",
-        if all_passed { "PASS（全部达标）" } else { "REVIEW（存在待优化项）" },
+        if all_passed {
+            "PASS（全部达标）"
+        } else {
+            "REVIEW（存在待优化项）"
+        },
         fmt_si(fsw, "Hz"),
         pop.metrics.mode,
         pop.metrics.efficiency_pct
@@ -1335,7 +1442,9 @@ pub fn generate_design_report(
     md.push_str(&format!(
         "- **Floquet 特征值**: $|\\lambda|_{{\\max}} = {:.4}` · 阻尼比 $\\zeta = {}` · 次谐波风险 `{}`\n",
         stab.max_floquet_mag,
-        stab.dominant_damping_ratio.map(|z| format!("{z:.3}")).unwrap_or_else(|| "—".into()),
+        stab.dominant_damping_ratio
+            .map(|z| format!("{z:.3}"))
+            .unwrap_or_else(|| "—".into()),
         if stab.subharmonic_risk { "是" } else { "否" }
     ));
     if let Some(ref st) = step_res {
@@ -1371,9 +1480,14 @@ pub fn generate_design_report(
         }
     }
 
-    md.push_str("\n## 5. 主回路器件 BOM 清单\n\n| 位号 | 类型 | 主参数 | 备注 / 寄生参数 |\n|---|---|---|---|\n");
+    md.push_str(
+        "\n## 5. 主回路器件 BOM 清单\n\n| 位号 | 类型 | 主参数 | 备注 / 寄生参数 |\n|---|---|---|---|\n",
+    );
     for item in &bom {
-        md.push_str(&format!("| {} | {} | {} | {} |\n", item.id, item.kind, item.value, item.notes));
+        md.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            item.id, item.kind, item.value, item.notes
+        ));
     }
 
     // ── Print-ready Self-Contained HTML/PDF Report ──
@@ -1402,19 +1516,37 @@ pub fn generate_design_report(
         .collect();
 
     let rc_html = if let Some(ref rb) = rc_bom {
-        let mut rows = format!("<tr><td>R1</td><td><code>{}</code></td></tr>", fmt_si(rb.r1_ohm, "Ω"));
+        let mut rows = format!(
+            "<tr><td>R1</td><td><code>{}</code></td></tr>",
+            fmt_si(rb.r1_ohm, "Ω")
+        );
         if let Some(r2) = rb.r2_ohm {
-            rows.push_str(&format!("<tr><td>R2</td><td><code>{}</code></td></tr>", fmt_si(r2, "Ω")));
+            rows.push_str(&format!(
+                "<tr><td>R2</td><td><code>{}</code></td></tr>",
+                fmt_si(r2, "Ω")
+            ));
         }
         if let Some(r3) = rb.r3_ohm {
-            rows.push_str(&format!("<tr><td>R3</td><td><code>{}</code></td></tr>", fmt_si(r3, "Ω")));
+            rows.push_str(&format!(
+                "<tr><td>R3</td><td><code>{}</code></td></tr>",
+                fmt_si(r3, "Ω")
+            ));
         }
-        rows.push_str(&format!("<tr><td>C1</td><td><code>{}</code></td></tr>", fmt_si(rb.c1_f, "F")));
+        rows.push_str(&format!(
+            "<tr><td>C1</td><td><code>{}</code></td></tr>",
+            fmt_si(rb.c1_f, "F")
+        ));
         if let Some(c2) = rb.c2_f {
-            rows.push_str(&format!("<tr><td>C2</td><td><code>{}</code></td></tr>", fmt_si(c2, "F")));
+            rows.push_str(&format!(
+                "<tr><td>C2</td><td><code>{}</code></td></tr>",
+                fmt_si(c2, "F")
+            ));
         }
         if let Some(c3) = rb.c3_f {
-            rows.push_str(&format!("<tr><td>C3</td><td><code>{}</code></td></tr>", fmt_si(c3, "F")));
+            rows.push_str(&format!(
+                "<tr><td>C3</td><td><code>{}</code></td></tr>",
+                fmt_si(c3, "F")
+            ));
         }
         format!(
             "<h2>运放 RC 补偿网络 BOM ({})</h2><table><thead><tr><th>元件</th><th>计算值</th></tr></thead><tbody>{rows}</tbody></table>",
@@ -1517,17 +1649,26 @@ mod tests {
             r1_ohm: 10_000.0,
             run_monte_carlo: true,
             mc_samples: 12,
+            preferred_series: None,
             name: Some("test-wiz-buck".into()),
         };
         let rep = synthesize_converter(&spec).expect("synthesize buck");
         assert_eq!(rep.topology, "buck");
-        assert!((rep.metrics.vout_avg - 5.0).abs() < 0.05, "vout={}", rep.metrics.vout_avg);
+        assert!(
+            (rep.metrics.vout_avg - 5.0).abs() < 0.05,
+            "vout={}",
+            rep.metrics.vout_avg
+        );
         assert!(
             rep.stability.floquet_stable,
             "must be Floquet stable: max_mag={} ac={:?} comp={:?} vout={}",
             rep.stability.max_floquet_mag, rep.ac, rep.compensator.spec, rep.metrics.vout_avg
         );
-        assert!(rep.ac.phase_margin_deg.unwrap_or(0.0) > 45.0, "PM={:?}", rep.ac.phase_margin_deg);
+        assert!(
+            rep.ac.phase_margin_deg.unwrap_or(0.0) > 45.0,
+            "PM={:?}",
+            rep.ac.phase_margin_deg
+        );
         let doc = generate_design_report(&rep.circuit, None).expect("report");
         assert!(doc.markdown.contains("VeloPWL 电源工程设计评审报告"));
         assert!(doc.html.contains("<!doctype html>"));
@@ -1548,10 +1689,15 @@ mod tests {
             r1_ohm: 10_000.0,
             run_monte_carlo: false,
             mc_samples: 8,
+            preferred_series: None,
             name: Some("test-12v-5v-2a-step".into()),
         };
         let rep = synthesize_converter(&spec).expect("synthesize 12V->5V 2A buck");
-        let step_check = rep.checks.iter().find(|c| c.id == "step").expect("step check MUST always be present");
+        let step_check = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "step")
+            .expect("step check MUST always be present");
         assert!(
             rep.step_response.is_some(),
             "step_response must converge (step_error={:?})",
@@ -1562,7 +1708,11 @@ mod tests {
         assert_eq!(rep.all_passed, rep.checks.iter().all(|c| c.passed));
 
         let dv_target = (spec.vout * (spec.max_ripple_pct / 100.0)).max(2e-3);
-        let ripple = rep.checks.iter().find(|c| c.id == "ripple").expect("ripple check");
+        let ripple = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "ripple")
+            .expect("ripple check");
         assert!(
             ripple.target.contains(&format!("{:.2}%", spec.max_ripple_pct)),
             "ripple target must quote the user spec, got {}",
@@ -1583,12 +1733,16 @@ mod tests {
         );
         assert_eq!(
             pm.passed,
-            rep.ac
-                .phase_margin_deg
-                .map_or(false, |v| v >= spec.target_pm_deg),
+            rep.ac.phase_margin_deg.map_or(false, |v| v >= spec.target_pm_deg),
             "PM pass must use the original target_pm_deg, not target-8°: {:?}",
             rep.ac.phase_margin_deg
         );
         assert_eq!(rep.all_passed, rep.checks.iter().all(|c| c.passed));
     }
+}
+
+#[test]
+fn preferred_storage_values_cross_decades() {
+    assert!((preferred(99e-9, "E24") - 100e-9).abs() < 1e-16);
+    assert!((preferred(46.5e-6, "E96") - 46.4e-6).abs() < 1e-16);
 }

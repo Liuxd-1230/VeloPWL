@@ -50,6 +50,9 @@ impl PwlCurve {
 
     /// Evaluate y and slope at x (linear interpolation; extrapolation per policy).
     pub fn eval(&self, x: f64) -> Option<(f64, f64)> {
+        if self.points.is_empty() || !x.is_finite() {
+            return None;
+        }
         if self.points.len() == 1 {
             return Some((self.points[0].y, 0.0));
         }
@@ -81,5 +84,19 @@ impl PwlCurve {
         }
         let s = (pts[i + 1].y - pts[i].y) / (pts[i + 1].x - pts[i].x);
         Some((pts[i].y + s * (x - pts[i].x), s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_curve_has_no_value() {
+        let curve = PwlCurve {
+            points: vec![],
+            extrapolation: Extrapolation::Linear,
+        };
+        assert_eq!(curve.eval(0.0), None);
     }
 }

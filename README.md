@@ -2,17 +2,21 @@
 
 **简体中文** | [English](./README.en.md)
 
-基于 **Rust + React/TypeScript** 开发的 AI 原生高速分段线性（PWL）电力电子仿真器与实时交互式 Web EDA 工作台。
+VeloPWL 是用于电力电子设计的分段线性仿真器。你可以在原理图上修改参数、检查稳态与瞬态波形，并验证补偿器设计。求解器和波形计算使用 Rust，工作台使用 React 与 WebAssembly。
 
-> **开源许可声明（仅限非商业用途）**：本项目采用 **VeloPWL Non-Commercial Software License (v1.0)**（详见 [LICENSE](./LICENSE)）。允许免费用于个人学习、高校教学与非商业科研；**未经书面授权，严禁任何形式的商业使用**。
+> **源码可用（source-available）（仅限非商业用途）**：本项目采用 **VeloPWL Non-Commercial Software License (v1.0)**（详见 [LICENSE](./LICENSE)）。允许免费用于个人学习、高校教学与非商业科研；**未经书面授权，严禁任何形式的商业使用**。
+
+![VeloPWL · Buck 12 V → 5 V](docs/workbench.png)
+
+SIMPLIS、SIMetrix 等商标归各自权利人所有。格式兼容说明仅用于识别文件类型，不代表官方认可或完整兼容。
 
 ---
 
 ## 核心能力
 
 ### 1. 高速 PWL 电力电子仿真引擎（`velopwl-core`）
-- **事件驱动 PWL 瞬态引擎**：改进节点分析（MNA）结合后向欧拉（BE）/ 梯形法（TR）积分，精确事件二分定位开关切换与二极管过零点，多二极管 LCP 活动集求解。
-- **周期稳态（POP）求解**：阻尼牛顿打靶法毫秒级直达周期稳态，支持自定义展示周期数（默认 5 个开关周期），并同步提取精确 Floquet 单值矩阵。
+- **事件驱动 PWL 瞬态引擎**：改进节点分析（MNA）结合后向欧拉（BE）/ 梯形法（TR）积分，通过事件二分法定位开关切换与二极管过零点，多二极管 LCP 活动集求解。
+- **周期稳态（POP）求解**：阻尼牛顿打靶法迭代求解周期稳态，支持自定义展示周期数（默认 5 个开关周期），并同步提取 Floquet 单值矩阵。
 - **开关电路直接 AC 扫频**：基于采样数据 / Floquet 小信号线性化，直接扫描开环控制-输出 $G_{vd}(s)$、闭环参考-输出 $G_{vr}(s)$ 与闭环环路增益 $T(s)$，支持高信噪比双向相位解缠绕。
 - **定量稳定性与动态健康诊断**：提取 Floquet 特征值谱 $|\lambda|_{\max}$、主导阻尼比 $\zeta$、倍周期 / 次谐波振荡检测（$\lambda \to -1$）、单周期多跳颤振诊断及右半平面零点（RHPZ）识别。
 - **物理器件保真度**：
@@ -25,12 +29,29 @@
 - **多核并行分析引擎（`rayon`）**：
   - 参数扫描（`sweep_params`）、**蒙特卡洛（Monte Carlo）** 容差良率与最坏情况分析（`run_monte_carlo`）、汉宁窗 **Radix-2 FFT**（DC、基波 $f_1$、THD%、$f_1/2$ 次谐波分量）、波形 A/B 标尺测量与多参数**设计优化器**（`optimize_design`）。
 
+#### Linux / macOS
+
+准备 Rust、Node.js 20+ 和 npm。macOS 需安装 Xcode 命令行工具。Linux 桌面构建需要 GTK 和 WebKitGTK，以下依赖命令适用于 Ubuntu。
+
+```sh
+# Ubuntu only
+sudo apt-get install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+# Linux / macOS
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
+cargo build --release -p velopwl-desktop -p velopwl-server
+./target/release/VeloPWL
+# Browser
+./target/release/velopwl-server --host 127.0.0.1 --port 3001 --static-dir web/dist
+```
+
 ### 2. 现代 Web EDA 工作台（`web/` + `velopwl-server`）
 - **CAD 级自由绘制原理图编辑器**：
   - 支持 90° 旋转（`R`）、水平/垂直镜像（`X`/`Y`）、16 px 网格对齐、框选多选（`Shift+拖拽` 或框选开关）、对齐与等距分布、批量移动、复制粘贴（`Ctrl+C`/`Ctrl+V`/`Ctrl+D`）与批量删除。
   - **无线网络标签与全局电源端口（`Element::NetLabel`）**：支持 `Flag`、`VCC`、`GND`、`IN`、`OUT`，无须跨画布拉线即可清晰互连远端节点。
-  - **零打架通道自动布局布线（`autoRouter.ts` + `OrthogonalEdge`）**：控制级采用 Sugiyama 重心排序分层，功率级与控制级之间预留独立**中央/下方布线走廊**与区间轨道分配（16 px 轨道间距），反馈抽头自动从母线外延避障，异网正交交叉处自动绘制半圆跨线桥，支持画布一键 **`智能重排`** 与手动拖拽导线拐点。
-  - **层次化子电路宏封装**：框选 2 个及以上元件一键打包为可折叠/展开的 IC 宏模块，自动推导边界引脚并可存入本地**子电路宏库**跨工程复用，仿真时自动展平零精度损失。
+  - **通道自动布局布线（`autoRouter.ts` + `OrthogonalEdge`）**：控制级采用 Sugiyama 重心排序分层，功率级与控制级之间预留独立**中央/下方布线走廊**与区间轨道分配（16 px 轨道间距），反馈抽头自动从母线外延避障，异网正交交叉处自动绘制半圆跨线桥，支持画布一键 **`智能重排`** 与手动拖拽导线拐点。
+  - **层次化子电路宏封装**：框选 2 个及以上元件一键打包为可折叠/展开的 IC 宏模块，自动推导边界引脚并可存入本地**子电路宏库**跨工程复用，仿真时使用展平后的网表。
   - **SIMetrix / SIMPLIS（`.sxsch` / `.sxcmp` / `.wxsch`）与 SPICE / LTspice 双向互导**：支持直接导入真实 SIMetrix/SIMPLIS 原理图与 `.sxcmp` 子组件（同时支持 `Netnames` 与几何导线并查集重建 + 并联理想电容自动补齐 `1 mΩ` ESR），并支持导出为 `.sxsch`、`.sxcmp`、`.wxsch`、SPICE `.cir` 及 LTspice `.asc`（`export_netlist`）。
   - 垂直接地符号、T 型节点焊点、28+ 功率/端口/控制/逻辑矢量符号、撤销/重做、SVG 矢量图导出与本地工程库。
 - **电源设计向导（Spec-to-Circuit）与工程评审报告**：
@@ -39,10 +60,10 @@
 - **多窗口示波器、交互式波特图与稳定性 Dock**：
   - 支持分图/合图同步缩放 `uPlot` 波形窗、电压/电流/信号探针（`P`）、波形数学计算器（`ƒx`）、A/B 双标尺、FFT 频谱与 CSV 导出。
   - **交互式波特图零极点设计器与运放 RC 实时预览**：可在波特图上直接点击放置 `f_ugf / fz1 / fp1 / fz2 / fp2`，绿色虚线实时叠加预测补偿后的环路增益 $T_{\text{new}}(s)$，并同步预览运放 RC 电路与阻容参数，一键应用回原理图 `COMP` 模块。
-  - **零启动动态阶跃验证器**：基于 POP 稳态初始化的负载阶跃 / 线电压阶跃瞬态测试，自动统计下冲、过冲、恢复时间与电感峰值电流。
+  - **稳态起始的动态阶跃验证器**：基于 POP 稳态初始化的负载阶跃 / 线电压阶跃瞬态测试，自动统计下冲、过冲、恢复时间与电感峰值电流。
 - **实时 AI Agent（自动识别系统环境变量 API Key）与 MCP 画布桥**：
   - 内置 OpenAI 兼容 Tool-Calling Agent，通过服务端安全代理（`/api/llm/chat`）自动检测系统环境变量（`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY`、`VELOPWL_LLM_API_KEY` 等）并支持 `$ENV_VAR` 引用，密钥不暴露给浏览器前端。
-  - 内置 Agent 与外部 MCP 客户端共享 **100% 一致的 28 个工具**，可直接实时绘制原理图、改参、运行仿真与导出网表。
+  - 内置 Agent 与外部 MCP 客户端共享 **同一组工具**，可直接实时绘制原理图、改参、运行仿真与导出网表。
 
 ---
 
@@ -51,15 +72,17 @@
 ### 0. Windows 安装包与一键远程升级（推荐）
 
 前往 [GitHub Releases](https://github.com/Liuxd-1230/VeloPWL/releases) 下载 **`VeloPWL-Setup-vX.Y.Z-windows-x86_64.exe`**：
-- 默认用户级免 UAC 安装至 `%LOCALAPPDATA%\VeloPWL`，附带开始菜单、桌面快捷方式与标准卸载程序，双击即可无黑框自动拉起浏览器使用。
-- **内置远程 OTA 自动升级**：启动时自动检查 GitHub Releases（`GET /api/update/check`），在右上角 **`更多工具 → 远程更新`** 可一键下载并升级（`POST /api/update/apply`），全流程自带 **SHA-256 哈希校验**、防路径穿越安全解包、原子替换回滚保护与自动重启。
+- 默认用户级免 UAC 安装至 `%LOCALAPPDATA%\VeloPWL`，附带开始菜单、桌面快捷方式与标准卸载程序，双击启动 WebView2 桌面窗口。如果 WebView2 无法初始化，程序会提示原因并使用默认浏览器打开。也可运行 `VeloPWL.exe --browser` 直接使用浏览器。
+- 远程更新要求构建时固定 Ed25519 公钥，并验证版本、平台和 ZIP 的 SHA-256 签名。未配置公钥或验签失败时，请使用手动安装。
 - 本地打包发布命令：`pwsh -File packaging/build-release.ps1`（在 `dist-release/` 下生成 `.exe` 安装包、便携 `.zip`、`manifest.json` 与 `SHA256SUMS.txt`）。
 
 ### 1. 从源码编译并启动（单进程模式）
 
 ```powershell
 cargo build --release -p velopwl-server -p velopwl-mcp
-cd web; npm install; npm run build; cd ..
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
 .\target\release\velopwl-server.exe --host 127.0.0.1 --port 3001 --static-dir web\dist
 ```
 
@@ -135,15 +158,15 @@ cd web; npm install; npm run build; cd ..
 | `m7` | 4 端口耦合变压器（Flyback）、支路电流采样 `i(dev)`、PCMC 斜坡补偿、A/B 标尺与 CSV 导出 | PASS |
 | `m8` | 互补死区驱动（Sync Buck）、并行蒙特卡洛良率分析、Radix-2 FFT 与 SVG 矢量导出 | PASS |
 | `m9` | 统一 Type I/II/III 补偿器 + 交互式波特图零极点 RC 设计器、饱和电感、开关/$C_{\text{oss}}$ 损耗与人机统一工具 | PASS |
-| `m10` | 基于 POP 稳态的零启动负载/线电压阶跃验证器（`run_step_response`）与四合一分析弹窗 | PASS |
+| `m10` | 基于 POP 稳态的负载/线电压阶跃验证器（`run_step_response`）与四合一分析弹窗 | PASS |
 | `m11` | CAD 级原理图编辑器（旋转镜像、框选、复制粘贴、无线网络标签、导线拐点拖拽、可折叠子电路宏库、25 个统一工具） | PASS |
-| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 零打架通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（28 个统一工具） | PASS |
+| `m12` | 电源设计向导 + MD/PDF 工程评审报告、CAD 对齐分布、Sugiyama 通道布线与跨线桥、SIMetrix/SIMPLIS（`.sxsch`/`.sxcmp`/`.wxsch`）双向互导、环境变量 API Key 代理、Windows 安装包与远程 OTA 升级（28 个统一工具） | PASS |
 
 可通过 `cargo xtask gate m0` ... `cargo xtask gate m9` 运行任意门禁验证。
 
 ---
 
-## 开源许可（License）
+## 非商业许可（License）
 
 Copyright (c) 2026 VeloPWL Contributors.  
 本项目采用 **VeloPWL Non-Commercial Software License (v1.0)**（[LICENSE](./LICENSE)）。

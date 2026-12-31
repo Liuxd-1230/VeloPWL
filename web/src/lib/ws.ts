@@ -57,6 +57,12 @@ export class SimWsClient {
   private reconnectTimer: number | null = null;
   private closedByUser = false;
   private inFlight = false;
+  private discardInFlight = false;
+
+  public invalidate() {
+    this.queuedPayload = null;
+    this.discardInFlight = this.inFlight;
+  }
   private queuedPayload: string | null = null;
 
   constructor(
@@ -115,7 +121,10 @@ export class SimWsClient {
             return;
           }
           this.inFlight = false;
-          if (data.type === "result") {
+          if (this.discardInFlight || this.queuedPayload) {
+            // Drain the old response before sending the latest queued edit.
+            this.discardInFlight = false;
+          } else if (data.type === "result") {
             this.resultCb(data as WsSimResult);
           } else if (data.type === "error") {
             this.errorCb(data.message || "WebSocket simulation error");
@@ -148,6 +157,7 @@ export class SimWsClient {
 
   private sendRaw(payload: string): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.discardInFlight = false;
     this.inFlight = true;
     this.ws.send(payload);
     return true;

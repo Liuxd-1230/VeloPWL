@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Play, Shuffle, SlidersHorizontal, Sparkles, Zap } from "lucide-react";
 import type uPlot from "uplot";
 import { apiCanvasTool, apiMonteCarlo, apiSweep } from "../api";
@@ -9,10 +9,24 @@ import type {
   SweepResponse,
 } from "../types";
 import { formatFreq, formatSI, formatTime, paramUnitHint, parseSIInput } from "../lib/format";
+import { calculate } from "../lib/wave";
 import { ModalDialog } from "./ModalDialog";
 import { UplotChart, type ChartAxisSpec, type ChartSeriesSpec } from "./UplotChart";
 
 export type AnalysisDialogMode = "sweep" | "mc" | "step" | "optimize";
+
+function downloadTable(name: string, rows: unknown[][]) {
+  const text = rows.map(row => row.map(value => {
+    const raw = String(value ?? "");
+    const safe = typeof value === "string" && /^[=+@-]/.test(raw) ? "'" + raw : raw;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }).join(",")).join("\r\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob(["\uFEFF", text], { type: "text/csv;charset=utf-8" }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
 
 interface SweepDialogProps {
   open: boolean;
@@ -22,6 +36,11 @@ interface SweepDialogProps {
   themeKey: string;
   onApplyCircuit?: (next: CircuitIR) => void;
   onClose: () => void;
+}
+
+function settlingLabel(time: number | null) {
+  if (time === null) return "观测期内未稳定";
+  return time === 0 ? "始终在容差带内" : formatTime(time);
 }
 
 interface StepResData {
@@ -90,6 +109,23 @@ export function SweepDialog({
   useEffect(() => {
     if (open && initialMode) setMode(initialMode);
   }, [open, initialMode]);
+  // Expose literal parasitics as parameters only in the Monte Carlo request.
+  const parasitics = useMemo(() => {
+    const fields: { index: number; key: string; name: string; label: string; value: number }[] = [];
+    const used = new Set(Object.keys(circuit?.parameters ?? {}));
+    circuit?.elements.forEach((el, index) => {
+      const keys = el.kind === "capacitor" ? ["esr", "esl"] : el.kind === "inductor" ? ["dcr"] : [];
+      for (const key of keys) {
+        const value = el[key];
+        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+        let name = (el.id + "_" + key.toUpperCase()).replace(/[^a-zA-Z0-9_]/g, "_");
+        while (used.has(name)) name += "_";
+        used.add(name);
+        fields.push({index, key, name, label: el.id + " · " + key.toUpperCase(), value});
+      }
+    });
+    return fields;
+  }, [circuit]);
   const paramNames = useMemo(() => Object.keys(circuit?.parameters ?? {}), [circuit]);
 
   // ── 1. Sweep state ──
@@ -134,15 +170,15 @@ export function SweepDialog({
   useEffect(() => {
     if (paramNames.length > 0 && !paramNames.includes(param)) {
       const def = paramNames.includes("Rload") ? "Rload" : paramNames[0];
-      setParam(def);
+      fillPresetForParam(def);
     }
     const defaultActive = new Set(["L", "C", "Rload", "Resr", "Rdcr", "Lm"]);
     setMcTols(
-      paramNames.map((p, idx) => ({
+      [...paramNames, ...parasitics.map(f => f.name)].map((p, idx) => ({
         param: p,
         tolerancePct: p === "C" || p === "Resr" ? 20 : 10,
         distribution: "gaussian" as const,
-        enabled: defaultActive.has(p) || idx < 2,
+        enabled: idx < paramNames.length && (defaultActive.has(p) || idx < 2),
       }))
     );
     setMcRes(null);
@@ -184,11 +220,11 @@ export function SweepDialog({
       }
     }
     setOptParams(rows);
-  }, [circuit, paramNames, param]);
+  }, [circuit, paramNames, parasitics]);
 
   function fillPresetForParam(p: string) {
     setParam(p);
-    const base = circuit?.parameters?.[p];
+    const base = overrides?.[p] ?? circuit?.parameters?.[p];
     if (typeof base !== "number" || base <= 0) return;
     if (p.toLowerCase() === "rload") {
       setValuesText("5, 10, 20, 35, 50, 80");
@@ -200,23 +236,76 @@ export function SweepDialog({
     }
   }
 
+  const pending = useRef<AbortController | null>(null);
+  const running = busy || stepBusy || mcBusy || optBusy;
+  const [elapsed, setElapsed] = useState(0);
+  function begin() {
+    pending.current?.abort();
+    const task = new AbortController();
+    pending.current = task;
+    setElapsed(0);
+    return task.signal;
+  }
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setElapsed(s => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  useEffect(() => {
+    pending.current?.abort();
+    setResult(null);
+    setMcRes(null);
+    setStepRes(null);
+    setOptRes(null);
+    return () => pending.current?.abort();
+  }, [circuit, overrides]);
+  // Never offer stale curves or exports under newly edited analysis settings.
+  useEffect(() => {
+    pending.current?.abort();
+    setResult(null); setErr(null);
+  }, [param, valuesText, analysis]);
+  useEffect(() => {
+    pending.current?.abort();
+    setMcRes(null); setMcErr(null);
+  }, [mcTols, mcSamples, mcSeed, mcIncludeStab, mcVoutMin, mcVoutMax]);
+  useEffect(() => {
+    pending.current?.abort();
+    setStepRes(null); setStepErr(null);
+  }, [stepKind, stepDelta, stepWidth, stepEdge, stepBandPct]);
+  useEffect(() => {
+    pending.current?.abort();
+    setOptRes(null); setOptErr(null);
+  }, [optParams, optTargetVout, optMaxRippleMv, optMinPm, optMinEff]);
+
+  const histogram = useMemo(() => {
+    if (!mcRes) return [];
+    const values = mcRes.samples.filter(s => s.converged).map(s => s.voutAvg);
+    try {
+      return calculate<{ low: number; high: number; count: number }[]>({
+        op: "histogram", values, bins: Math.ceil(Math.sqrt(values.length)),
+      });
+    } catch { return []; }
+  }, [mcRes]);
+
   async function runSweep() {
     if (!circuit || !param) return;
     const vals = valuesText
       .split(/[\s,;]+/)
+      .filter(Boolean)
       .map((s) => parseSIInput(s))
       .filter((n): n is number => n !== null && Number.isFinite(n));
-    if (vals.length === 0) {
+    if (vals.length === 0 || vals.length !== valuesText.trim().split(/[\s,;]+/).length) {
       setErr("请提供至少一个有效数值（支持逗号分隔与 SI 后缀如 10u、47u、50）");
       return;
     }
+    setResult(null);
     setBusy(true);
     setErr(null);
     try {
-      const res = await apiSweep(circuit, param, vals, analysis);
+      const res = await apiSweep({ ...circuit, parameters: { ...circuit.parameters, ...overrides } }, param, vals, analysis, begin());
       setResult(res);
     } catch (e: any) {
-      setErr(String(e?.message ?? e));
+      setErr(e?.name === "AbortError" ? null : String(e?.message ?? e));
     } finally {
       setBusy(false);
     }
@@ -235,19 +324,29 @@ export function SweepDialog({
       setMcErr("请至少勾选一个带容差的参数");
       return;
     }
+    setMcRes(null);
     setMcBusy(true);
     setMcErr(null);
     try {
       const vmin = mcVoutMin.trim() ? Number(mcVoutMin) : undefined;
       const vmax = mcVoutMax.trim() ? Number(mcVoutMax) : undefined;
-      const res = await apiMonteCarlo(circuit, activeTols, mcSamples, mcSeed, mcIncludeStab, {
+      if ((vmin !== undefined && !Number.isFinite(vmin)) || (vmax !== undefined && !Number.isFinite(vmax)) ||
+          (vmin !== undefined && vmax !== undefined && vmin > vmax)) throw new Error("请检查输出电压上下限");
+      const parameters = { ...circuit.parameters, ...overrides };
+      const elements = circuit.elements.slice();
+      for (const {index,key,name,value} of parasitics) {
+        if (!activeTols.some(t => t.param === name)) continue;
+        parameters[name] = value;
+        elements[index] = {...elements[index], [key]: "$" + name};
+      }
+      const res = await apiMonteCarlo({ ...circuit, parameters, elements }, activeTols, mcSamples, mcSeed, mcIncludeStab, {
         voutMin: Number.isFinite(vmin) ? vmin : undefined,
         voutMax: Number.isFinite(vmax) ? vmax : undefined,
         requireStable: mcIncludeStab,
-      });
+      }, begin());
       setMcRes(res);
     } catch (e: any) {
-      setMcErr(String(e?.message ?? e));
+      setMcErr(e?.name === "AbortError" ? null : String(e?.message ?? e));
     } finally {
       setMcBusy(false);
     }
@@ -256,9 +355,15 @@ export function SweepDialog({
   async function runStep() {
     if (!circuit) return;
     const delta = parseSIInput(stepDelta);
-    const width = parseSIInput(stepWidth) ?? 300e-6;
-    const edge = parseSIInput(stepEdge) ?? 1e-6;
-    const band = Number(stepBandPct) || 1.0;
+    setStepRes(null);
+    const width = parseSIInput(stepWidth);
+    const edge = parseSIInput(stepEdge);
+    const band = Number(stepBandPct);
+    if (width === null || width < 20e-6 || width > 0.05 || edge === null ||
+        edge < 1e-9 || edge > width * 0.25 || !(band >= 0.1 && band <= 10)) {
+      setStepErr("脉宽需为 20 µs 至 50 ms，边沿需为 1 ns 至脉宽的 1/4，容差带需为 0.1% 至 10%");
+      return;
+    }
     if (delta === null || delta === 0) {
       setStepErr("请输入非零阶跃幅值（例如负载 +1.0 A 或输入 +3.0 V）");
       return;
@@ -276,10 +381,10 @@ export function SweepDialog({
         post_time_s: width,
         edge_time_s: edge,
         settle_band_pct: band,
-      });
+      }, begin());
       setStepRes(res as StepResData);
     } catch (e: any) {
-      setStepErr(String(e?.message ?? e));
+      setStepErr(e?.name === "AbortError" ? null : String(e?.message ?? e));
     } finally {
       setStepBusy(false);
     }
@@ -297,8 +402,8 @@ export function SweepDialog({
           : null;
       })
       .filter((x): x is { name: string; min: number; max: number; log_scale: boolean } => x !== null);
-    if (active.length === 0) {
-      setOptErr("请至少勾选一个有效范围（min < max）的优化参数");
+    if (active.length === 0 || active.length !== optParams.filter(row => row.enabled).length || active.some(row => row.log_scale && row.min <= 0)) {
+      setOptErr("请检查所有已选范围，最小值需低于最大值，对数范围须为正数");
       return;
     }
     setOptBusy(true);
@@ -308,6 +413,8 @@ export function SweepDialog({
       const mr = optMaxRippleMv.trim() ? Number(optMaxRippleMv) / 1000 : undefined;
       const pm = optMinPm.trim() ? Number(optMinPm) : undefined;
       const ef = optMinEff.trim() ? Number(optMinEff) : undefined;
+      if ([tv, mr, pm, ef].some(v => v !== undefined && (!Number.isFinite(v) || v <= 0)) ||
+          (ef !== undefined && ef > 100)) throw new Error("目标值须为正数，效率不能大于 100%");
       const res = await apiCanvasTool("optimize_design", {
         circuit,
         overrides,
@@ -318,10 +425,10 @@ export function SweepDialog({
         min_efficiency_pct: Number.isFinite(ef) && (ef as number) > 0 ? ef : undefined,
         max_iterations: 8,
         apply: false,
-      });
+      }, begin());
       setOptRes(res as OptResData);
     } catch (e: any) {
-      setOptErr(String(e?.message ?? e));
+      setOptErr(e?.name === "AbortError" ? null : String(e?.message ?? e));
     } finally {
       setOptBusy(false);
     }
@@ -420,40 +527,44 @@ export function SweepDialog({
       open={open}
       onClose={onClose}
       title="高级分析与设计优化"
-      subtitle="后端 rayon 并行求解 · 参数扫描 / 蒙特卡洛容差 / 稳态起跑动态阶跃 / 多参数自动优化"
+      subtitle="选择分析方式，当前画布的参数调整也会参与计算。"
       wide
     >
       <div className="seg" style={{ marginBottom: 12, flexWrap: "wrap" }}>
         <button
           type="button"
           className={mode === "sweep" ? "active" : ""}
-          onClick={() => setMode("sweep")}
+          disabled={running} onClick={() => setMode("sweep")}
         >
           <SlidersHorizontal size={13} /> 参数扫描
         </button>
         <button
           type="button"
           className={mode === "mc" ? "active" : ""}
-          onClick={() => setMode("mc")}
+          disabled={running} onClick={() => setMode("mc")}
         >
           <Shuffle size={13} /> 蒙特卡洛
         </button>
         <button
           type="button"
           className={mode === "step" ? "active" : ""}
-          onClick={() => setMode("step")}
+          disabled={running} onClick={() => setMode("step")}
         >
           <Zap size={13} /> 动态阶跃 (Load/Line)
         </button>
         <button
           type="button"
           className={mode === "optimize" ? "active" : ""}
-          onClick={() => setMode("optimize")}
+          disabled={running} onClick={() => setMode("optimize")}
         >
           <Sparkles size={13} /> 自动优化
         </button>
       </div>
 
+      {running && <div className="analysis-progress" role="status">
+        <progress /> 计算中 · {elapsed} s
+        <button type="button" className="btn" onClick={() => pending.current?.abort()}>取消计算</button>
+      </div>}
       {mode === "sweep" ? (
         <>
           <div className="form-grid">
@@ -513,6 +624,10 @@ export function SweepDialog({
             <div className="sweep-results">
               <div className="row">
                 <span className="muted">
+                    <button className="btn" onClick={() => downloadTable("sweep.csv", [
+                      [result.param + " [" + paramUnitHint(result.param) + "]", "converged", "Vout [V]", "Ripple [V]", "IL peak [A]", "IL valley [A]", "Gain [dB]", "fc [Hz]", "PM [deg]", "error"],
+                      ...result.results.map(r => [r.value,r.converged,r.voutAvg,r.voutRipplePp,r.ilPeak,r.ilValley,r.dcGainDb,r.fcHz,r.phaseMarginDeg,r.error])
+                    ])}>导出扫描 CSV</button>{" "}
                   参数 <b>${result.param}</b> · 共 {result.results.length} 点 · 总耗时{" "}
                   <b className="numeric">{result.elapsedMs.toFixed(2)} ms</b>
                 </span>
@@ -602,6 +717,7 @@ export function SweepDialog({
                 value={mcSamples}
                 onChange={(e) => setMcSamples(Number(e.target.value))}
               >
+                <option value={16}>16 次</option>
                 <option value={20}>20 次</option>
                 <option value={40}>40 次</option>
                 <option value={100}>100 次</option>
@@ -654,7 +770,7 @@ export function SweepDialog({
               type="button"
               className="btn primary"
               onClick={() => void runMc()}
-              disabled={mcBusy || !circuit || paramNames.length === 0}
+              disabled={mcBusy || !circuit || mcTols.length === 0}
             >
               <Play size={14} /> {mcBusy ? "并行容差计算中…" : "运行蒙特卡洛"}
             </button>
@@ -674,7 +790,7 @@ export function SweepDialog({
                     }
                   />
                   <span className="numeric" style={{ fontWeight: 600 }}>
-                    ${t.param}
+                    {parasitics.find(f => f.name === t.param)?.label ?? "$" + t.param}
                   </span>
                 </label>
                 <div className="btn-group">
@@ -722,6 +838,20 @@ export function SweepDialog({
 
           {mcRes && (
             <div className="sweep-results">
+              <button className="btn" onClick={() => {
+                const keys = Array.from(new Set(mcRes.samples.flatMap(s => Object.keys(s.params))));
+                downloadTable("monte-carlo.csv", [
+                  ["index","converged","passed","Vout [V]","Ripple [V]","Efficiency [%]","PM [deg]","failure",...keys],
+                  ...mcRes.samples.map(s => [s.index+1,s.converged,s.passed,s.voutAvg,s.voutRipplePp,s.efficiencyPct,s.worstPhaseMarginDeg,s.failReasons.join(" / "),...keys.map(k => s.params[k])])
+                ]);
+              }}>导出样本 CSV</button>
+              {histogram.length > 0 && <figure className="mc-histogram">
+                <figcaption>输出电压分布 · 已收敛样本数</figcaption>
+                <div>{histogram.map((b,i) => <span key={i}
+                  title={b.low.toFixed(5) + " – " + b.high.toFixed(5) + " V · " + b.count + " 个"}
+                  style={{ height: (b.count / Math.max(...histogram.map(h => h.count))) * 100 + "%" }}>{b.count}</span>)}</div>
+                <figcaption>{histogram[0].low.toFixed(4)} V<span>{histogram[histogram.length - 1].high.toFixed(4)} V</span></figcaption>
+              </figure>}
               <div className="stab-summary-grid">
                 <div className="metric-card">
                   <span className="m-label">良率 Yield / 耗时</span>
@@ -761,6 +891,14 @@ export function SweepDialog({
                 )}
               </div>
 
+              {mcRes.samples.some(s => !s.passed) && (
+                <details className="mc-failures" open>
+                  <summary>未通过的样本（{mcRes.samples.filter(s => !s.passed).length}）</summary>
+                  <ol>{mcRes.samples.filter(s => !s.passed).map(s =>
+                    <li key={s.index} value={s.index + 1}>{s.failReasons.join(" · ") || (s.converged ? "超出设计规格" : "稳态未收敛")}</li>
+                  )}</ol>
+                </details>
+              )}
               {mcChartData && (
                 <div className="sweep-chart-box">
                   <UplotChart
@@ -830,16 +968,18 @@ export function SweepDialog({
                   type="text"
                   className="input numeric"
                   style={{ width: 70 }}
+                  aria-label="边沿时间"
                   value={stepEdge}
                   onChange={(e) => setStepEdge(e.target.value)}
                 />
                 <input
                   type="number"
-                  step="0.2"
+                  step="0.1"
                   min={0.1}
                   max={10}
                   className="input numeric"
                   style={{ width: 64 }}
+                  aria-label="恢复容差 (%)"
                   value={stepBandPct}
                   onChange={(e) => setStepBandPct(e.target.value)}
                 />
@@ -849,7 +989,7 @@ export function SweepDialog({
 
           <div className="row" style={{ marginBottom: 8 }}>
             <span className="muted">
-              从 POP 周期稳态零启动直跑，自动量化突加下冲、卸荷过冲与恢复时间
+              从 POP 稳态开始。恢复时间按最后一次回到容差带计算，需持续至少一个开关周期至观测结束。
             </span>
             <button
               type="button"
@@ -885,13 +1025,11 @@ export function SweepDialog({
                 <div className="metric-card">
                   <span className="m-label">恢复时间 t_settle ({stepBandPct}%)</span>
                   <strong className="m-val numeric c2">
-                    {stepRes.settle_time_s !== null ? formatTime(stepRes.settle_time_s) : "未收敛"}
+                    {settlingLabel(stepRes.settle_time_s)}
                   </strong>
                   <span className="muted numeric">
                     卸荷恢复{" "}
-                    {stepRes.recovery_settle_time_s !== null
-                      ? formatTime(stepRes.recovery_settle_time_s)
-                      : "未收敛"}
+                    {settlingLabel(stepRes.recovery_settle_time_s)}
                   </span>
                 </div>
                 <div className="metric-card">

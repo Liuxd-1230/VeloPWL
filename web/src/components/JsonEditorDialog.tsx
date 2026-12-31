@@ -8,7 +8,7 @@ interface JsonEditorDialogProps {
   open: boolean;
   circuit: CircuitIR | null;
   onClose: () => void;
-  onApply: (next: CircuitIR) => void;
+  onApply: (next: CircuitIR) => boolean;
 }
 
 export function JsonEditorDialog({ open, circuit, onClose, onApply }: JsonEditorDialogProps) {
@@ -23,7 +23,7 @@ export function JsonEditorDialog({ open, circuit, onClose, onApply }: JsonEditor
       setParseErr(null);
       setDiags([]);
     }
-  }, [open, circuit]);
+  }, [open]);
 
   async function validateAndApply(applyAfter: boolean) {
     setParseErr(null);
@@ -38,7 +38,7 @@ export function JsonEditorDialog({ open, circuit, onClose, onApply }: JsonEditor
       const v = await apiValidate(parsed);
       setDiags(v.diagnostics ?? []);
       if (applyAfter && v.valid) {
-        onApply(parsed);
+        if (!onApply(parsed)) return;
         onClose();
       }
     } catch (e: any) {

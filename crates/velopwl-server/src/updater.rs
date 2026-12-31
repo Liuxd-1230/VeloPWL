@@ -71,7 +71,37 @@ struct ManifestArtifact {
     url: String,
     sha256: String,
     #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
     size: Option<u64>,
+}
+
+// The public key is pinned at build time. A mirror must never supply the
+// verification key. Bind the version and target to prevent relabelled bundles.
+fn verified_release(key: &str, version: &str, digest: &str, signature: &str) -> bool {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    let (Ok(key), Ok(sig)) = (STANDARD.decode(key), STANDARD.decode(signature)) else {
+        return false;
+    };
+    if !is_valid_sha256(digest) || key.len() != 32 || sig.len() != 64 {
+        return false;
+    }
+    let message = format!("VeloPWL/windows-x86_64\n{version}\n{digest}");
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(message.as_bytes(), &sig)
+        .is_ok()
+}
+
+fn trusted_artifact(version: &str, artifact: &ManifestArtifact) -> bool {
+    let key = option_env!("VELOPWL_UPDATE_PUBLIC_KEY").unwrap_or_default();
+    let hash = artifact.sha256.trim().to_ascii_lowercase();
+    verified_release(
+        key,
+        version,
+        &hash,
+        artifact.signature.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Parse a SemVer string like `"v0.2.1"` or `"0.2.0-beta.1"` into `(major, minor, patch, is_prerelease)`.
@@ -152,7 +182,10 @@ pub fn is_valid_sha256(raw: &str) -> bool {
 pub fn is_trusted_download_url(url: &str, repo: &str, custom_manifest_url: Option<&str>) -> bool {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
-    let gh_prefix = format!("https://github.com/{}/releases/download/", repo.to_ascii_lowercase());
+    let gh_prefix = format!(
+        "https://github.com/{}/releases/download/",
+        repo.to_ascii_lowercase()
+    );
     if lower.starts_with(&gh_prefix)
         || lower.starts_with("https://objects.githubusercontent.com/")
         || lower.starts_with("https://release-assets.githubusercontent.com/")
@@ -216,8 +249,7 @@ pub fn extract_zip_safely(zip_bytes: &[u8], dest_dir: &Path) -> Result<usize, St
         .map_err(|e| format!("failed to create staging dir {}: {e}", dest_dir.display()))?;
 
     let cursor = Cursor::new(zip_bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))?;
     let mut extracted = 0usize;
 
     for i in 0..archive.len() {
@@ -399,11 +431,7 @@ pub async fn check_for_updates() -> UpdateCheckResult {
         }
     };
 
-    let latest_ver = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    let latest_ver = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_version(CURRENT_VERSION, &latest_ver);
 
     // Prefer portable zip payload for seamless atomic self-update
@@ -413,6 +441,7 @@ pub async fn check_for_updates() -> UpdateCheckResult {
     });
 
     // Read BOTH manifest.json and SHA256SUMS.txt when present, and cross-verify their SHA-256 digests!
+    let mut signed = false;
     let mut manifest_sha: Option<String> = None;
     let mut sums_sha: Option<String> = None;
     let mut integrity_error: Option<String> = None;
@@ -427,6 +456,7 @@ pub async fn check_for_updates() -> UpdateCheckResult {
                 if let Ok(m) = r.json::<UpdateManifest>().await {
                     if let Some(win) = m.windows_x86_64 {
                         if is_valid_sha256(&win.sha256) {
+                            signed = trusted_artifact(&latest_ver, &win);
                             manifest_sha = Some(win.sha256.trim().to_ascii_lowercase());
                         }
                     }
@@ -465,7 +495,7 @@ pub async fn check_for_updates() -> UpdateCheckResult {
         .map(|u| is_trusted_download_url(u, &repo, None))
         .unwrap_or(false);
     // Fail-closed: self-update is ONLY enabled when a valid 64-hex SHA-256 digest AND trusted origin exist!
-    let can_self_update = writable && zip_asset.is_some() && sha256.is_some() && trusted_url;
+    let can_self_update = writable && signed && zip_asset.is_some() && sha256.is_some() && trusted_url;
 
     let status_msg = if let Some(err) = integrity_error {
         Some(err)
@@ -473,8 +503,12 @@ pub async fn check_for_updates() -> UpdateCheckResult {
         Some(format!(
             "发现新版本 v{latest_ver}，但远端 Release 缺少 SHA-256 校验清单（manifest.json / SHA256SUMS.txt），已出于安全策略禁止自动升级。"
         ))
+    } else if update_available && !signed {
+        Some("未配置发布公钥或 Ed25519 签名验证失败，已禁用自动安装。".into())
+    } else if update_available && !writable {
+        Some("安装目录不可写，请手动更新。".into())
     } else if update_available {
-        Some(format!("发现新版本 v{latest_ver}（SHA-256 强制校验就绪），可一键在线升级。"))
+        Some(format!("发现新版本 v{latest_ver}，发布签名已验证。"))
     } else {
         Some(format!("当前已是最新版本 v{CURRENT_VERSION}。"))
     };
@@ -567,11 +601,7 @@ async fn check_from_manifest_url(
         }
     };
 
-    let latest_ver = manifest
-        .version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    let latest_ver = manifest.version.trim().trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_version(CURRENT_VERSION, &latest_ver);
     let win = manifest.windows_x86_64;
     let valid_sha = win
@@ -582,7 +612,8 @@ async fn check_from_manifest_url(
         .as_ref()
         .map(|a| is_trusted_download_url(&a.url, &repo, Some(url)))
         .unwrap_or(false);
-    let can_self_update = writable && win.is_some() && valid_sha.is_some() && trusted_url;
+    let signed = win.as_ref().is_some_and(|a| trusted_artifact(&latest_ver, a));
+    let can_self_update = writable && signed && win.is_some() && valid_sha.is_some() && trusted_url;
 
     let msg = if update_available && valid_sha.is_none() {
         Some(format!(
@@ -592,8 +623,12 @@ async fn check_from_manifest_url(
         Some(format!(
             "发现新版本 v{latest_ver}，但下载地址不在受信任发布源列表中，已强制禁止自动升级。"
         ))
+    } else if update_available && !signed {
+        Some("未配置发布公钥或 Ed25519 签名验证失败，已禁用自动安装。".into())
+    } else if update_available && !writable {
+        Some("安装目录不可写，请手动更新。".into())
     } else if update_available {
-        Some(format!("发现新版本 v{latest_ver}（SHA-256 强制校验就绪），可一键在线升级。"))
+        Some(format!("发现新版本 v{latest_ver}，发布签名已验证。"))
     } else {
         Some(format!("当前已是最新版本 v{CURRENT_VERSION}。"))
     };
@@ -799,17 +834,15 @@ pub async fn api_update_apply() -> Result<Json<Value>, (StatusCode, Json<Value>)
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
         return Err(err(
             StatusCode::BAD_GATEWAY,
-            format!(
-                "更新包 SHA-256 校验失败（期望 {expected_sha}，实际 {actual_sha}），已强制中止升级。"
-            ),
+            format!("更新包 SHA-256 校验失败（期望 {expected_sha}，实际 {actual_sha}），已强制中止升级。"),
         ));
     }
     let sha_verified = true;
 
     let dir = install_dir();
     let staging = dir.join(".velopwl-update-staging");
-    let extracted_count = extract_zip_safely(&bytes, &staging)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let extracted_count =
+        extract_zip_safely(&bytes, &staging).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let Some(payload_root) = find_payload_root(&staging) else {
         let _ = std::fs::remove_dir_all(&staging);
@@ -966,6 +999,24 @@ mod tests {
         .await;
         assert!(res.update_available);
         assert!(res.sha256.is_none());
-        assert!(!res.can_self_update, "missing sha256 MUST disable self-update (fail closed)");
+        assert!(
+            !res.can_self_update,
+            "missing sha256 MUST disable self-update (fail closed)"
+        );
     }
+}
+
+#[test]
+fn release_signature_binds_digest_and_version() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    let key = STANDARD.encode(pair.public_key());
+    let digest = sha256_hex(b"test payload");
+    let message = format!("VeloPWL/windows-x86_64\n1.2.3\n{digest}");
+    let sig = STANDARD.encode(pair.sign(message.as_bytes()));
+    assert!(verified_release(&key, "1.2.3", &digest, &sig));
+    assert!(!verified_release(&key, "1.2.4", &digest, &sig));
+    assert!(!verified_release(&key, "1.2.3", &sha256_hex(b"changed"), &sig));
+    assert!(!verified_release("", "1.2.3", &digest, &sig));
 }

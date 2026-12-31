@@ -85,7 +85,8 @@ export function parseSIInput(raw: string): number | null {
   if (!Number.isFinite(base)) return null;
   const mult = siPrefixMultiplier(m[2] ?? "");
   if (mult === null) return null;
-  return base * mult;
+  const value = base * mult;
+  return Number.isFinite(value) ? value : null;
 }
 
 export function resolveNumExpr(

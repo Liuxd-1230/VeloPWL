@@ -352,6 +352,9 @@ pub enum Element {
         vol: f64,
         #[serde(default)]
         init_high: bool,
+        /// Optional minimum reset hold time, in seconds. Zero preserves ideal SR behavior.
+        #[serde(default, alias = "minOffTime")]
+        min_off_time: f64,
     },
     Deadtime {
         id: String,
