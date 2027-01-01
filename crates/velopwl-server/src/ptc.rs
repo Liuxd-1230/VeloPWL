@@ -172,6 +172,10 @@ fn execute_ptc_inner(state: AppState, code: String, t0: Instant) -> PtcExecution
             tool_calls.lock().unwrap().push(name.to_string());
             let v = crate::execute_canvas_tool_sync(&state, name, &args)?;
             let mut status = solver_status.lock().unwrap();
+            // A new document leaves the old circuit's failures behind.
+            if crate::agent_draft::creates_document(name, &v) {
+                status.clear();
+            }
             status.extend(crate::agent_draft::solver_checks(&v));
             drop(status);
             Ok(summarize_sim_value(v))
@@ -610,5 +614,25 @@ mod tests {
             "Detected transient fsw should be near 500 kHz, got {:.1} Hz",
             1.0 / per
         );
+    }
+
+    #[test]
+    fn new_document_forgets_the_old_circuit_solver_failures() {
+        let run = |code: &str| {
+            let out = execute_ptc_blocking(AppState::new(), code.to_owned());
+            assert!(out.ok, "{:?}", out.error);
+            out
+        };
+        let failed = run("velopwl.newSchematic('blank','old');velopwl.runPop();return 1;");
+        assert_eq!(failed.solver_checks.get("pop"), Some(&false));
+        assert_eq!(failed.converged, Some(false));
+        let fresh = run("velopwl.newSchematic('blank','old');velopwl.runPop();\
+            velopwl.newSchematic('blank','new');return 1;");
+        assert!(fresh.solver_checks.is_empty(), "{:?}", fresh.solver_checks);
+        assert_eq!(fresh.converged, None);
+        // Clearing happens before the new document's own results are merged.
+        let refailed = run("velopwl.newSchematic('blank','old');velopwl.runPop();\
+            velopwl.newSchematic('blank','new');velopwl.runPop();return 1;");
+        assert_eq!(refailed.solver_checks.get("pop"), Some(&false));
     }
 }
