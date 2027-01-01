@@ -1331,7 +1331,11 @@ async fn run_agent(
             } else {
                 failed_tools.remove(&fn_name);
                 // Solves can be retried through either PTC or the direct tool.
-                // A successful unrelated tool must never clear a failed analysis.
+                // A successful unrelated tool must never clear a failed analysis,
+                // but a new document leaves the old circuit's failures behind.
+                if crate::agent_draft::creates_document(&fn_name, &tool_val) {
+                    solver_checks.clear();
+                }
                 let checks = crate::agent_draft::solver_checks(&tool_val);
                 if let Some(ok) = converged.filter(|_| checks.is_empty() && req.target.is_none()) {
                     solver_checks.insert(fn_name.clone(),ok);

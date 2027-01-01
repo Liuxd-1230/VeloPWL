@@ -15,6 +15,12 @@ pub(crate) fn topology(value: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+// A tool whose success replaces the draft with a new document.
+pub(crate) fn creates_document(name: &str, value: &Value) -> bool {
+    name == "new_schematic" || (name == "run_ptc" &&
+        value["toolCalls"].as_array().is_some_and(|calls| calls.iter().any(|n| n=="new_schematic")))
+}
+
 // Only trusted solver fields count. Never inspect model-authored PTC result or logs.
 pub(crate) type SolverChecks = std::collections::BTreeMap<String, bool>;
 
@@ -73,8 +79,7 @@ impl Draft {
         let mut guides = Vec::new();
         if executed(&value) {
             let next = sandbox.canvas.read().unwrap().clone().ok_or("missing draft")?;
-            let creates = name == "new_schematic" || (name == "run_ptc" &&
-                value["toolCalls"].as_array().is_some_and(|calls| calls.iter().any(|n| n=="new_schematic")));
+            let creates = creates_document(name, &value);
             for (id, entry) in &self.circuit.layout {
                 if !creates && entry.pinned
                     && (json!(next.layout.get(id)) != json!(entry)

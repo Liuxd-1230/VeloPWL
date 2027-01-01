@@ -65,7 +65,7 @@ class LocalModel(BaseHTTPRequestHandler):
             delta = {"tool_calls":[dict(index=0,id=str(turn),function=dict(name=name,arguments=json.dumps({"value":value})))]}
             if prompt == "lie" or (prompt in ("ripple","interpolate") and turn):
                 delta = {"content":"已达标"}
-        elif prompt in ("v2cot_repair","v2cot_unresolved","v2cot_nested"):
+        elif prompt in ("v2cot_repair","v2cot_unresolved","v2cot_nested","v2cot_fresh"):
             step = sum(m["role"] == "tool" for m in messages)
             circuit = Path("examples/v2cot_buck_12v5v.circuit.json").read_text("utf8")
             actions = [("new_schematic",dict(template="blank",name="V²-COT")),
@@ -78,6 +78,8 @@ class LocalModel(BaseHTTPRequestHandler):
             if prompt=="v2cot_nested":
                 actions=[("run_ptc",dict(code="velopwl.newSchematic('blank','test');velopwl.runPop();"
                     +"velopwl.setSchematic("+circuit+");return velopwl.runPop();"))]
+            if prompt=="v2cot_fresh":
+                actions[2]=("new_schematic",dict(template="blank",name="divider"))
             delta={"content":"检查已结束。"}
             if step<len(actions):
                 name,args=actions[step]
@@ -269,7 +271,7 @@ def exercise(url, token, config):
                 assert first["execution_ok"] and not first["ok"]
         print("PASS",prompt,flush=True)
 
-    for prompt in ("v2cot_repair","v2cot_unresolved","v2cot_nested"):
+    for prompt in ("v2cot_repair","v2cot_unresolved","v2cot_nested","v2cot_fresh"):
         body=post("agent/pi/stream",dict(**config,prompt=prompt,circuit=base,request_id=prompt))
         events=[json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
         steps=[e for e in events if e["type"]=="tool_execution_end"]
@@ -280,6 +282,11 @@ def exercise(url, token, config):
         end=events[-1]
         if prompt=="v2cot_unresolved":
             assert end["type"]=="error" and "POP" in end["message"] and not end.get("proposal"),end
+        elif prompt=="v2cot_fresh":
+            # The failed POP belonged to the previous document.
+            assert steps[2]["ok"] and end["type"]=="agent_end",steps
+            assert end["proposal"]["new_document"] and end["proposal"]["valid"],end
+            assert end["proposal"]["circuit"]["meta"]["name"]=="divider",end
         else:
             assert steps[-1]["converged"] and end["type"]=="agent_end",steps
             assert end["proposal"]["new_document"] and end["proposal"]["valid"]
